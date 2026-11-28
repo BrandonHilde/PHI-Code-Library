@@ -326,6 +326,7 @@
       Object.defineProperty(this, "ports", { value: init.ports === undefined ? [] : Array.from(init.ports), enumerable: true, configurable: true });
     }
   }
+  Object.defineProperty(MessageEvent.prototype, Symbol.toStringTag, { value: "MessageEvent", configurable: true });
   hidden(global, "MessageEvent", MessageEvent);
 
   function deliver(target, data, origin, source) {
@@ -352,6 +353,7 @@
       this._other = null;
     }
   }
+  Object.defineProperty(MessagePort.prototype, Symbol.toStringTag, { value: "MessagePort", configurable: true });
   hidden(global, "MessagePort", MessagePort);
 
   class MessageChannel {
@@ -363,6 +365,7 @@
       Object.defineProperty(this, "port2", { value: b, enumerable: true, configurable: true });
     }
   }
+  Object.defineProperty(MessageChannel.prototype, Symbol.toStringTag, { value: "MessageChannel", configurable: true });
   hidden(global, "MessageChannel", MessageChannel);
 
   hidden(global, "postMessage", function postMessage(message, targetOrigin) {

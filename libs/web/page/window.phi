@@ -309,13 +309,9 @@ phi.PageWindow:Library
 		ptr<JsObj> doc: (JsV.AsObj: (PageBind.Wrap: p.doc.root));
 		call JsObjs.DefineZ: doc 'location' (JsV.Obj: loc) JsObjs.E | JsObjs.C;
 		ptr<JsObj> h: (JsObjs.NewObject);
-		call Js.Define: h 'length' (JsV.Int: 1) JsObjs.E;
-		call Js.Define: h 'state' JsV.NULL JsObjs.WEC;
-		call Js.DefineNative: h 'back' addr PageBind.Nothing 0;
-		call Js.DefineNative: h 'forward' addr PageBind.Nothing 0;
-		call Js.DefineNative: h 'go' addr PageBind.Nothing 0;
-		call Js.DefineNative: h 'pushState' addr PageBind.Nothing 3;
-		call Js.DefineNative: h 'replaceState' addr PageBind.Nothing 3;
+		# (length, state, pushState and the rest are platform.js's, on History.prototype; it takes
+		# this away: the page's URL changed without going anywhere)
+		call Js.DefineNative: h '%setURL' addr HistoryURL 1;
 		call JsObjs.DefineZ: JsRt.r.global 'history' (JsV.Obj: h) JsObjs.E | JsObjs.C;
 	[end]
 
@@ -344,6 +340,43 @@ phi.PageWindow:Library
 		call b.Free;
 		call full.Free;
 	[end: JsV.UNDEF]
+
+	# history.pushState's and replaceState's URL (and back's and forward's): resolved against the
+	# page's, and made the page's if it's of the same origin, without going there; its href, or
+	# null if it's of another origin (platform.js throws the SecurityError)
+	[HistoryURL: ptr<u64> args: 0; int argc: 0;]
+		ptr<Page> p: Page.current;
+		if p is 0 or p.url is 0
+			return JsV.NULL;
+		;;
+		WlBuf b;
+		call Js.TextOf: (Js.Arg: args argc 0) addr b;
+		WlBuf full;
+		call Page.Resolve: p b.data b.len addr full;
+		call b.Free;
+		WlBuf now_;
+		WlBuf then_;
+		call Origin: p.url addr now_;
+		call Origin: full.data addr then_;
+		bln same: (WlText.Eq: now_.data now_.len then_.data then_.len);
+		call now_.Free;
+		call then_.Free;
+		if not same
+			call full.Free;
+			return JsV.NULL;
+		;;
+		u32 len: (WlText.LenZ: full.data);
+		free p.url;
+		p.url is (WlText.Dup: full.data len);
+		if p.doc is not 0
+			if p.doc.url is not 0
+				free p.doc.url;
+			;;
+			p.doc.url is (WlText.Dup: full.data len);
+		;;
+		p.base_known is false;
+		call full.Free;
+	[end: (Js.NewStringZ: p.url)]
 
 	# scheme://host:port/path?query#hash, read off the URL when asked
 	[LocationPartGet: ptr<u64> args: 0; int argc: 0;]

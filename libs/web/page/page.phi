@@ -35,6 +35,7 @@ use page.socket;
 use page.realm;
 use page.scroll;
 use page.media;
+use page.worker;
 
 # what's asked of PageHost.load
 enum.PageLoad
@@ -56,6 +57,9 @@ struct.PageHost
 	method<ptr<Page> ptr<u8> PageLoad u32> load;
 	# console.logger and the like, and scripts' uncaught errors: text, length, level (0 log, 1 warning, 2 error)
 	method<ptr<Page> ptr<u8> u32 int> logger;
+	# a script's bytes at once, for a worker's importScripts (Page, absolute URL, into the buffer: the
+	# HTTP status, or 0 if it can't be had). Without it, importScripts fails.
+	method<ptr<Page> ptr<u8> ptr<WlBuf>: int> load_now;
 	# something changed that may show: a good time to run the frame
 	method<ptr<Page>> invalidate;
 	# the page asked to go somewhere: location.href = ..., a link followed
@@ -134,6 +138,8 @@ struct.PageRequest
 	u64 a;                  # resolve
 	u64 b;                  # reject
 	ptr<u8> url;
+	ptr<Page> for_page;     # a worker's request its owner made for it (page/worker.phi): the answer goes there
+	u32 for_id;
 	int policy;             # its referrer policy (PageReferrer's numbers, 0 the default), fixed as it's made:
 	                        # its element's referrerpolicy, fetch's referrerPolicy, or the document's then
 	# what fetch and XMLHttpRequest send (the host reads them in PageHost.load, through Page.Find):
@@ -255,6 +261,7 @@ struct.Page
 
 	u32 activations;        # how many times a key (but Escape) or the mouse was pressed: user activation
 	ptr<DomNode> top_modal; # the modal dialog on top (%blocking): what's outside it is inert
+	ptr<PageWorkerRec> worker; # what this page is, if it's a worker's (page/worker.phi)
 	u64 keep;
 	u64 window_location;
 	u64 storage;
@@ -295,6 +302,7 @@ phi.Page:Library
 		if host is not 0
 			p.host.load is host.load;
 			p.host.logger is host.logger;
+			p.host.load_now is host.load_now;
 			p.host.invalidate is host.invalidate;
 			p.host.navigate is host.navigate;
 			p.host.post is host.post;
@@ -483,6 +491,7 @@ phi.Page:Library
 	[end]
 
 	[Free: ptr<Page> p: 0;]
+		call PageWorker.Forget: p;
 		call PageAnim.Forget: p;
 		call PageElements.Forget;
 		if PageMedia.owner is p
@@ -710,6 +719,7 @@ phi.Page:Library
 	[ReportException: ptr<Page> p: 0;]
 		WlBuf b;
 		call b.AddZ: 'Uncaught ';
+		u64 exc: Js.exception;
 		# an error's stack says what it is and where it came from
 		u64 shown: Js.exception;
 		if (JsV.IsObj: shown)
@@ -727,6 +737,9 @@ phi.Page:Library
 		call Log: p b.data b.len 2;
 		call b.Free;
 		Js.failed is false;
+		if p.worker is not 0
+			call PageWorker.Uncaught: p exc;
+		;;
 	[end]
 
 	[Log: ptr<Page> p: 0; ptr<u8> text: 0; u32 n: 0; int level: 0;]
@@ -808,7 +821,8 @@ phi.Page:Library
 
 	# a request for the host to answer; a fetch's can say its verb (method), header lines and body (all copied)
 	[Request: ptr<Page> p: 0; ptr<u8> url: 0; u32 n: 0; PageLoad kind: PageLoad.FETCH; ptr<DomNode> node: 0; u64 a: 0; u64 b: 0; ptr<CssImport> import: 0;
-			ptr<u8> verb: 0; ptr<u8> headers: 0; ptr<u8> body: 0; u32 body_len: 0; int policy: 0;]
+			ptr<u8> verb: 0; ptr<u8> headers: 0; ptr<u8> body: 0; u32 body_len: 0; int policy: 0;
+			ptr<Page> for_page: 0; u32 for_id: 0;]
 		if p.requests.len >= p.requests.max
 			call Compact: p;
 			if p.requests.len >= p.requests.max
@@ -834,6 +848,8 @@ phi.Page:Library
 		p.requests:at_.body_len is 0;
 		p.requests:at_.answer_headers is 0;
 		p.requests:at_.blocks is false;
+		p.requests:at_.for_page is for_page;
+		p.requests:at_.for_id is for_id;
 		if policy is PageReferrer.UNSET
 			policy is (ElementPolicy: p node false);
 		;;
@@ -915,6 +931,12 @@ phi.Page:Library
 	[AnswerHeaders: ptr<Page> p: 0; u32 id: 0; ptr<u8> text: 0; u32 n: 0;]
 		ptr<PageRequest> r: (Find: p id);
 		if r is 0 or r.done return;
+		if r.for_page is not 0
+			if (PageWorker.Alive: r.for_page)
+				call AnswerHeaders: r.for_page r.for_id text n;
+			;;
+			return;
+		;;
 		if r.answer_headers is not 0
 			free r.answer_headers;
 		;;
@@ -1062,6 +1084,14 @@ phi.Page:Library
 
 	[DeliverNow: ptr<Page> p: 0; ptr<PageRequest> r: 0; int status: 0; ptr<u8> bytes: 0; u32 n: 0;]
 		r.done is true;
+		# (a worker's, which its owner asked for: the answer is the worker's)
+		if r.for_page is not 0
+			if (PageWorker.Alive: r.for_page)
+				call Delivered: r.for_page r.for_id status bytes n;
+			;;
+			call Use: p;
+			return;
+		;;
 		bln ok: status >= 200 and status < 300;
 		when r.kind
 			is PageLoad.SCRIPT
@@ -1541,6 +1571,7 @@ phi.Page:Library
 		;;
 		call RunJobs: p;
 		call Settle: p;
+		call PageWorker.Tick: p now;
 	[end]
 
 	# requestAnimationFrame's callbacks, once each

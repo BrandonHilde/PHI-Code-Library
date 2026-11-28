@@ -1,0 +1,66 @@
+# Dedicated workers (page/worker.phi, platform.js's Worker), checked against Brave on the same files
+# (tests/page/worker, served the same way): a worker's global (no window or document, self,
+# name, DedicatedWorkerGlobalScope), messages both ways with what structured clone keeps (Date,
+# Map, Set, typed arrays and DataView, BigInt, NaN and -0, undefined, RegExp, errors, cycles,
+# holes, wrappers), what can't be cloned (DataCloneError), a transferred ArrayBuffer detached,
+# timers and fetch in a worker, terminate, an uncaught error (an ErrorEvent with where it was), a
+# script that isn't there (a plain error event), a worker from a blob: URL, importScripts (through
+# PageHost.load_now), and close() (what was posted before the task ended still comes).
+use weblib;
+
+phi.TestPageWorker:Program
+{
+	call Weblib.Start: 900000;
+	call Js.SetClockHook: addr Clock;
+	PageHost host;
+	host.logger is addr Print;
+	host.load is addr Load;
+	host.load_now is addr LoadNow;
+	int size: (OS.FileSize: 'tests/page/worker/worker.html');
+	ptr<u8> html: new u8[size + 1];
+	int got: (OS.ReadFile: 'tests/page/worker/worker.html' html size);
+	ptr<Page> page: (Page.New: addr host 800.0 600.0);
+	call Page.Load: page html got as u32 'http://test.example/tests/page/worker/worker.html';
+	# three seconds of the page's life, 10 ms at a time
+	while int ms: 0; ms <= 3000; ms is ms + 10;
+		now is 1700000000000.0 + ms as f64;
+		call Page.Tick: page ms as f64;
+	;;
+	call Page.Free: page;
+	exit 0;
+
+	f64 now: 1700000000000.0;
+
+	[Clock: : f64]
+	[end: now]
+
+	# what the page logs (its errors are ours, not what Brave's page logged)
+	[Print: ptr<Page> p: 0; ptr<u8> text: 0; u32 n: 0; int level: 0;]
+		if level is 0
+			log text '\n';
+		;;
+	[end]
+
+	# a request: the file under tests/page for its path, answered at once
+	[Load: ptr<Page> p: 0; ptr<u8> url: 0; PageLoad kind: PageLoad.FETCH; u32 id: 0;]
+		WlBuf b;
+		int status: (Read: url addr b);
+		call Page.Delivered: p id status b.data b.len;
+		call b.Free;
+	[end]
+
+	[LoadNow: ptr<Page> p: 0; ptr<u8> url: 0; ptr<WlBuf> got_: 0; : int]
+	[end: (Read: url got_)]
+
+	[Read: ptr<u8> url: 0; ptr<WlBuf> got_: 0; : int]
+		str path: 'tests/page/';
+		ptr<u8> rest: url + 30;    # after http://test.example/tests/page/
+		path++ rest;
+		int n: (OS.FileSize: addr path:0);
+		if n < 0 return 404;
+		ptr<u8> bytes: new u8[n + 1];
+		int read: (OS.ReadFile: addr path:0 bytes n);
+		call got_.AddN: bytes n as u32;
+		free bytes;
+	[end: 200]
+}

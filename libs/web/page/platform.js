@@ -1785,6 +1785,296 @@
       }
     });
   })();
+  // ---- Worker ----
+  // A dedicated worker is a page of its own (page/worker.phi): its own runtime, run by the page
+  // that made it between that page's turns. %workerStart (below, run in the new page) makes its
+  // global a DedicatedWorkerGlobalScope. Messages between the two are bytes: pack makes one
+  // ArrayBuffer of a value's structured clone (JSON with tags for what JSON can't say, then the
+  // bytes of its ArrayBuffers), unpack makes the value again on the other side, as Chrome's
+  // structured clone does: Date, RegExp, Map, Set, ArrayBuffers and views (two views of one buffer
+  // stay so), errors, wrappers, Blob, File, ImageData, cycles; a function, symbol or node can't be.
+  // A transferred ArrayBuffer is detached once it's sent.
+  (function () {
+    var workerNew = global["%workerNew"], workerPost = global["%workerPost"], workerEnd = global["%workerEnd"];
+    var toOwner = global["%toOwner"], closeSelf = global["%closeSelf"], importNow = global["%importNow"], runScript = global["%runScript"];
+    ["%workerNew", "%workerPost", "%workerEnd", "%toOwner", "%closeSelf", "%importNow", "%runScript"].forEach(function (k) { delete global[k]; });
+    if (!workerNew) return;
+    var cannot = function (where, what) {
+      return new global.DOMException("Failed to execute 'postMessage' on '" + where + "': " + what + " could not be cloned.", "DataCloneError");
+    };
+    var ERRORS = ["Error", "EvalError", "RangeError", "ReferenceError", "SyntaxError", "TypeError", "URIError"];
+    var pack = function (value, transfer, where) {
+      var seen = new Map(), bufs = [], count = 0;
+      var buffer = function (b) {
+        if (seen.has(b)) return ["r", seen.get(b)];
+        if (b.detached) throw cannot(where, "An ArrayBuffer is detached and");
+        var id = count++;
+        seen.set(b, id);
+        bufs.push(b);
+        return ["B", id, bufs.length - 1];
+      };
+      var enc = function (v) {
+        var t = typeof v;
+        if (v === null || t === "boolean" || t === "string") return v;
+        if (t === "number") {
+          if (v !== v) return ["n", "NaN"];
+          if (v === Infinity) return ["n", "Infinity"];
+          if (v === -Infinity) return ["n", "-Infinity"];
+          if (v === 0 && 1 / v < 0) return ["n", "-0"];
+          return v;
+        }
+        if (t === "undefined") return ["u"];
+        if (t === "bigint") return ["g", v.toString()];
+        if (t === "symbol") throw cannot(where, String(v));
+        if (t === "function") throw cannot(where, Function.prototype.toString.call(v));
+        if (seen.has(v)) return ["r", seen.get(v)];
+        if (v instanceof ArrayBuffer) return buffer(v);
+        var id = count++, i, out;
+        seen.set(v, id);
+        if (Array.isArray(v)) {
+          var keys = Object.keys(v);
+          if (keys.length === v.length) {
+            out = ["A", id];
+            for (i = 0; i < v.length; i++) out.push(enc(v[i]));
+            return out;
+          }
+          out = ["a", id, v.length];
+          for (i = 0; i < keys.length; i++) out.push(keys[i], enc(v[keys[i]]));
+          return out;
+        }
+        if (v instanceof Date) return ["D", id, enc(v.getTime())];
+        if (v instanceof RegExp) return ["R", id, v.source, v.flags];
+        if (v instanceof Map) { out = ["M", id]; v.forEach(function (val, key) { out.push(enc(key), enc(val)); }); return out; }
+        if (v instanceof Set) { out = ["S", id]; v.forEach(function (val) { out.push(enc(val)); }); return out; }
+        if (ArrayBuffer.isView(v)) {
+          var dv = v instanceof DataView, kind = dv ? "DataView" : Object.prototype.toString.call(v).slice(8, -1);
+          return ["T", id, kind, buffer(v.buffer), v.byteOffset, dv ? v.byteLength : v.length];
+        }
+        if (v instanceof Error) {
+          var name = ERRORS.indexOf(v.name) >= 0 ? v.name : "Error";
+          return ["E", id, name, v.message === undefined ? "" : String(v.message), v.stack === undefined ? null : String(v.stack)];
+        }
+        if (v instanceof Boolean) return ["b", id, v.valueOf()];
+        if (v instanceof Number) return ["N", id, enc(v.valueOf())];
+        if (v instanceof String) return ["Z", id, v.valueOf()];
+        if (global.File && v instanceof global.File) return ["F", id, buffer(new Uint8Array(v._bytes).buffer), v.name, v.type, v.lastModified];
+        if (global.Blob && v instanceof global.Blob) return ["L", id, buffer(new Uint8Array(v._bytes).buffer), v.type];
+        if (global.ImageData && v instanceof global.ImageData) return ["I", id, v.width, v.height, enc(v.data)];
+        if ((global.Node && v instanceof global.Node) || (global.EventTarget && v instanceof global.EventTarget) ||
+            v instanceof WeakMap || v instanceof WeakSet || v instanceof Promise || v === global)
+          throw cannot(where, Object.prototype.toString.call(v));
+        out = ["o", id];
+        var ks = Object.keys(v);
+        for (i = 0; i < ks.length; i++) out.push(ks[i], enc(v[ks[i]]));
+        return out;
+      };
+      // (what's to be transferred: ArrayBuffers, each once and not detached; a port isn't kept)
+      for (var t = 0; t < transfer.length; t++) {
+        var x = transfer[t];
+        if (!(x instanceof ArrayBuffer)) {
+          if (global.MessagePort && x instanceof global.MessagePort) continue;
+          throw new TypeError("Failed to execute 'postMessage' on '" + where + "': Value at index " + t + " does not have a transferable type.");
+        }
+        if (transfer.indexOf(x) !== t) throw new global.DOMException("Failed to execute 'postMessage' on '" + where + "': ArrayBuffer at index " + t + " is a duplicate of an earlier ArrayBuffer.", "DataCloneError");
+        if (x.detached) throw new global.DOMException("Failed to execute 'postMessage' on '" + where + "': ArrayBuffer at index " + t + " is already detached.", "DataCloneError");
+      }
+      var text = new TextEncoder().encode(JSON.stringify(enc(value)));
+      var size = 8 + bufs.length * 4 + text.length, k;
+      for (k = 0; k < bufs.length; k++) size += bufs[k].byteLength;
+      var all = new Uint8Array(size), view = new DataView(all.buffer);
+      view.setUint32(0, text.length, true);
+      view.setUint32(4, bufs.length, true);
+      for (k = 0; k < bufs.length; k++) view.setUint32(8 + k * 4, bufs[k].byteLength, true);
+      var at = 8 + bufs.length * 4;
+      all.set(text, at);
+      at += text.length;
+      for (k = 0; k < bufs.length; k++) { all.set(new Uint8Array(bufs[k]), at); at += bufs[k].byteLength; }
+      return all.buffer;
+    };
+    var unpack = function (bytes) {
+      var view = new DataView(bytes), n = view.getUint32(0, true), nb = view.getUint32(4, true), at = 8 + nb * 4, bufs = [], k;
+      var json = new TextDecoder().decode(new Uint8Array(bytes, at, n));
+      at += n;
+      for (k = 0; k < nb; k++) {
+        var len = view.getUint32(8 + k * 4, true);
+        bufs.push(bytes.slice(at, at + len));
+        at += len;
+      }
+      var refs = [];
+      var put = function (o, key, val) {
+        if (key === "__proto__") Object.defineProperty(o, key, { value: val, writable: true, enumerable: true, configurable: true });
+        else o[key] = val;
+      };
+      var dec = function (x) {
+        if (x === null || typeof x !== "object") return x;
+        var id = x[1], out, i;
+        switch (x[0]) {
+          case "n": return Number(id);
+          case "u": return undefined;
+          case "g": return BigInt(id);
+          case "r": return refs[id];
+          case "B": return (refs[id] = bufs[x[2]]);
+          case "A": out = refs[id] = []; for (i = 2; i < x.length; i++) out.push(dec(x[i])); return out;
+          case "a": out = refs[id] = new Array(x[2]); for (i = 3; i < x.length; i += 2) put(out, x[i], dec(x[i + 1])); return out;
+          case "o": out = refs[id] = {}; for (i = 2; i < x.length; i += 2) put(out, x[i], dec(x[i + 1])); return out;
+          case "D": return (refs[id] = new Date(dec(x[2])));
+          case "R": return (refs[id] = new RegExp(x[2], x[3]));
+          case "M": out = refs[id] = new Map(); for (i = 2; i < x.length; i += 2) out.set(dec(x[i]), dec(x[i + 1])); return out;
+          case "S": out = refs[id] = new Set(); for (i = 2; i < x.length; i++) out.add(dec(x[i])); return out;
+          case "T": {
+            var C = x[2] === "DataView" ? DataView : global[x[2]];
+            var b = dec(x[3]);
+            return (refs[id] = new C(b, x[4], x[5]));
+          }
+          case "E": {
+            var E = global[x[2]] || Error;
+            out = refs[id] = new E(x[3]);
+            if (x[4] !== null) Object.defineProperty(out, "stack", { value: x[4], writable: true, configurable: true });
+            return out;
+          }
+          case "b": return (refs[id] = new Boolean(x[2]));
+          case "N": return (refs[id] = new Number(dec(x[2])));
+          case "Z": return (refs[id] = new String(x[2]));
+          case "L": return (refs[id] = new global.Blob([dec(x[2])], { type: x[3] }));
+          case "F": return (refs[id] = new global.File([dec(x[2])], x[3], { type: x[4], lastModified: x[5] }));
+          case "I": return (refs[id] = new global.ImageData(dec(x[4]), x[2], x[3]));
+        }
+        return undefined;
+      };
+      return dec(JSON.parse(json));
+    };
+    // postMessage(message, transfer) or postMessage(message, { transfer })
+    var transferList = function (transfer) {
+      if (transfer === undefined || transfer === null) return [];
+      if (typeof transfer === "object" && !(Symbol.iterator in transfer)) transfer = transfer.transfer;
+      return transfer === undefined || transfer === null ? [] : Array.from(transfer);
+    };
+    var detach = function (list) {
+      for (var i = 0; i < list.length; i++) if (list[i] instanceof ArrayBuffer && !list[i].detached) list[i].transfer();
+    };
+    var message = function (target, bytes) {
+      var data;
+      try { data = unpack(bytes); } catch (e) { target.dispatchEvent(new global.MessageEvent("messageerror")); return; }
+      target.dispatchEvent(new global.MessageEvent("message", { data: data }));
+    };
+
+    // the page's side
+    var workers = {};
+    class Worker extends global.EventTarget {
+      constructor(url, options) {
+        super();
+        if (arguments.length < 1) throw new TypeError("Failed to construct 'Worker': 1 argument required, but only 0 present.");
+        options = options === undefined || options === null ? {} : options;
+        var base = (global.document && global.document.baseURI) || global.location.href, u;
+        try { u = new global.URL(String(url), base); }
+        catch (e) { throw new global.DOMException("Failed to construct 'Worker': The URL '" + url + "' is invalid.", "SyntaxError"); }
+        var text = null;
+        if (u.protocol === "blob:") {
+          var blob = blobs.get(u.href);
+          if (blob) text = new TextDecoder().decode(blob._bytes);
+        }
+        else if (u.protocol !== "data:" && global.location && global.location.origin !== "null" && u.origin !== global.location.origin)
+          throw new global.DOMException("Failed to construct 'Worker': Script at '" + u.href + "' cannot be accessed from origin '" + global.location.origin + "'.", "SecurityError");
+        hidden(this, "_id", workerNew(u.href, options.name === undefined ? "" : String(options.name), options.type === "module", text));
+        this.onmessage = null;
+        this.onmessageerror = null;
+        this.onerror = null;
+        if (this._id) workers[this._id] = this;
+      }
+      postMessage(message, transfer) {
+        var list = transferList(transfer);
+        var bytes = pack(message, list, "Worker");
+        if (this._id) workerPost(this._id, bytes);
+        detach(list);
+      }
+      terminate() {
+        if (!this._id) return;
+        workerEnd(this._id);
+        delete workers[this._id];
+        this._id = 0;
+      }
+    }
+    Object.defineProperty(Worker.prototype, Symbol.toStringTag, { value: "Worker", configurable: true });
+    define("Worker", Worker);
+    // what a worker sent (page/worker.phi): a message, an uncaught error, or its script not had
+    hidden(global, "%workerEvent", function (id, kind, bytes) {
+      var w = workers[id];
+      if (!w) return;
+      if (kind === 1) message(w, bytes);
+      else if (kind === 2) {
+        var info = unpack(bytes);
+        w.dispatchEvent(new global.ErrorEvent("error", { message: info.message, filename: info.filename, lineno: info.lineno, colno: info.colno, cancelable: true }));
+      }
+      else if (kind === 3) w.dispatchEvent(new global.Event("error"));
+    });
+
+    // the worker's side: the page made for it becomes a DedicatedWorkerGlobalScope, with no
+    // window or document, and its script runs (fetched, or the text a blob: URL had)
+    hidden(global, "%workerStart", function (url, name, module, text) {
+      var g = global;
+      ["window", "document", "localStorage", "sessionStorage", "alert", "confirm", "prompt", "print", "parent", "top",
+       "frames", "opener", "frameElement", "customElements", "history", "getComputedStyle", "matchMedia", "focus", "blur",
+       "innerWidth", "innerHeight", "outerWidth", "outerHeight", "screen", "scrollX", "scrollY", "pageXOffset", "pageYOffset",
+       "scrollTo", "scrollBy", "scroll", "devicePixelRatio", "%workerStart"].forEach(function (k) {
+        try { delete g[k]; } catch (e) { }
+      });
+      var illegal = function () { throw new TypeError("Illegal constructor"); };
+      var WorkerGlobalScope = function WorkerGlobalScope() { illegal(); };
+      var DedicatedWorkerGlobalScope = function DedicatedWorkerGlobalScope() { illegal(); };
+      WorkerGlobalScope.prototype = Object.create(g.EventTarget.prototype);
+      DedicatedWorkerGlobalScope.prototype = Object.create(WorkerGlobalScope.prototype);
+      Object.setPrototypeOf(DedicatedWorkerGlobalScope, WorkerGlobalScope);
+      hidden(WorkerGlobalScope.prototype, "constructor", WorkerGlobalScope);
+      hidden(DedicatedWorkerGlobalScope.prototype, "constructor", DedicatedWorkerGlobalScope);
+      Object.defineProperty(WorkerGlobalScope.prototype, Symbol.toStringTag, { value: "WorkerGlobalScope", configurable: true });
+      Object.defineProperty(DedicatedWorkerGlobalScope.prototype, Symbol.toStringTag, { value: "DedicatedWorkerGlobalScope", configurable: true });
+      hidden(g, "WorkerGlobalScope", WorkerGlobalScope);
+      hidden(g, "DedicatedWorkerGlobalScope", DedicatedWorkerGlobalScope);
+      Object.setPrototypeOf(g, DedicatedWorkerGlobalScope.prototype);
+      Object.defineProperty(g, "self", { value: g, writable: true, enumerable: true, configurable: true });
+      Object.defineProperty(g, "name", { value: name, writable: true, enumerable: true, configurable: true });
+      g.onmessage = null;
+      g.onmessageerror = null;
+      g.onerror = null;
+      hidden(g, "postMessage", function postMessage(message, transfer) {
+        var list = transferList(transfer);
+        var bytes = pack(message, list, "DedicatedWorkerGlobalScope");
+        toOwner(1, bytes);
+        detach(list);
+      });
+      hidden(g, "close", function close() { closeSelf(); });
+      hidden(g, "importScripts", function importScripts() {
+        var urls = [], i;
+        for (i = 0; i < arguments.length; i++) urls.push(new g.URL(String(arguments[i]), g.location.href).href);
+        for (i = 0; i < urls.length; i++) {
+          var t = importNow(urls[i]);
+          if (t === null) throw new g.DOMException("Failed to execute 'importScripts' on 'WorkerGlobalScope': The script at '" + urls[i] + "' failed to load.", "NetworkError");
+          (0, eval)(t);
+        }
+      });
+      hidden(g, "%ownerEvent", function (kind, bytes) { if (kind === 1) message(g, bytes); });
+      // (an uncaught error, as the owner's error event has it: Page.ReportException)
+      hidden(g, "%workerError", function (e) {
+        var text;
+        try { text = String(e); } catch (x) { text = "an error"; }
+        var filename = "", lineno = 0, colno = 0, stack = "";
+        try { stack = e && e.stack ? String(e.stack) : ""; } catch (x) { }
+        var m = /at (?:[^\n(]*\()?(\S+?):(\d+)(?::(\d+))?\)?[ \t]*(?:\n|$)/.exec(stack);
+        if (m) { filename = m[1]; lineno = +m[2]; colno = m[3] ? +m[3] : 0; }
+        else filename = url;
+        toOwner(2, pack({ message: "Uncaught " + text, filename: filename, lineno: lineno, colno: colno }, [], "Worker"));
+      });
+      if (text !== null) { runScript(text, url); return; }
+      if (module) {
+        import(url).catch(function (e) { if (e instanceof Error && !(e instanceof TypeError && /fetch|load/i.test(e.message))) g["%workerError"](e); else toOwner(3, null); });
+        return;
+      }
+      g.fetch(url).then(function (r) {
+        if (!r.ok) throw new Error("not found");
+        return r.text();
+      }).then(function (t) { runScript(t, url); }, function () { toOwner(3, null); });
+    });
+  })();
   eventClass("StorageEvent", global.Event, { key: null, oldValue: null, newValue: null, url: "", storageArea: null });
   eventClass("CompositionEvent", global.UIEvent || global.Event, { data: "" });
   eventClass("ClipboardEvent", global.Event, { clipboardData: null });
@@ -2416,6 +2706,71 @@
     hidden(global, name, C);
   }
   nameClass("History", global.history);
+
+  // ---- history: the page's own list of entries ----
+  //
+  // pushState adds one after the current (dropping any after it), replaceState changes the current;
+  // each has its state (copied, as structuredClone copies) and its URL, which becomes the page's
+  // without going there (another origin's is a SecurityError). back, forward and go move along the
+  // list later, not at once: the page's URL becomes the entry's and popstate is fired with its
+  // state (hashchange too, if only the hash changed). The methods are History.prototype's.
+  (function () {
+    var h = global.history;
+    if (!h) return;
+    var setURL = h["%setURL"];
+    delete h["%setURL"];
+    var proto = Object.getPrototypeOf(h);
+    var entries = [{ state: null, url: String(global.location.href) }];
+    var at = 0;
+    function copy(v) {
+      if (v === undefined) return null;
+      return typeof global.structuredClone === "function" ? global.structuredClone(v) : v;
+    }
+    function change(state, url, push) {
+      state = copy(state);
+      var href = String(global.location.href);
+      if (url !== undefined && url !== null) {
+        var to = setURL(String(url));
+        if (to === null) throw new DOMException("A history state object with URL '" + url + "' cannot be created in a document with origin '" + global.location.origin + "'.", "SecurityError");
+        href = to;
+      }
+      if (push) {
+        entries.length = at + 1;
+        entries.push({ state: state, url: href });
+        at++;
+      } else {
+        entries[at] = { state: state, url: href };
+      }
+    }
+    function hashless(u) { var i = u.indexOf("#"); return i < 0 ? u : u.slice(0, i); }
+    Object.defineProperty(proto, "state", { get: function () { return entries[at].state; }, enumerable: true, configurable: true });
+    Object.defineProperty(proto, "length", { get: function () { return entries.length; }, enumerable: true, configurable: true });
+    var restore = "auto";
+    Object.defineProperty(proto, "scrollRestoration", {
+      get: function () { return restore; },
+      set: function (v) { v = String(v); if (v === "auto" || v === "manual") restore = v; },
+      enumerable: true, configurable: true
+    });
+    hidden(proto, "pushState", function pushState(state, unused, url) { change(state, url, true); });
+    hidden(proto, "replaceState", function replaceState(state, unused, url) { change(state, url, false); });
+    hidden(proto, "go", function go(delta) {
+      delta = Number(delta) | 0;
+      if (delta === 0) return;
+      setTimeout(function () {
+        var to = at + delta;
+        if (to < 0 || to >= entries.length) return;
+        var was = String(global.location.href);
+        at = to;
+        var now = setURL(entries[to].url) || was;
+        global.dispatchEvent(new PopStateEvent("popstate", { state: entries[to].state }));
+        if (now !== was && hashless(now) === hashless(was)) {
+          global.dispatchEvent(new HashChangeEvent("hashchange", { oldURL: was, newURL: now }));
+        }
+      }, 0);
+    });
+    hidden(proto, "back", function back() { this.go(-1); });
+    hidden(proto, "forward", function forward() { this.go(1); });
+  })();
   nameClass("Location", global.location);
   nameClass("Navigator", global.navigator);
   nameClass("Screen", global.screen);
@@ -2430,14 +2785,13 @@
       if (defaultSelected) o.setAttribute("selected", "");
       return o;
     });
+    // (as Chrome's: Option.prototype is HTMLOptionElement's, so a new Option() is instanceof Option)
+    if (global.HTMLOptionElement) global.Option.prototype = global.HTMLOptionElement.prototype;
   }
-  if (typeof global.Audio === "undefined") {
-    hidden(global, "Audio", function Audio(src) {
-      var a = global.document.createElement("audio");
-      if (src !== undefined) a.setAttribute("src", String(src));
-      return a;
-    });
-  }
+  // (and the native Image's is HTMLImageElement's)
+  if (typeof global.Image === "function" && global.HTMLImageElement && !Object.prototype.hasOwnProperty.call(global.Image, "prototype"))
+    Object.defineProperty(global.Image, "prototype", { value: global.HTMLImageElement.prototype });
+  // (new Audio(src) is the media section's, below)
   if (typeof global.visualViewport === "undefined") {
     var vv = new EventTarget();
     Object.defineProperties(vv, {
@@ -3352,15 +3706,17 @@
       }
     }
   }
-  class DocumentTimeline {
-    constructor() { }
+  class AnimationTimeline {
     get currentTime() { return now(); }
+  }
+  class DocumentTimeline extends AnimationTimeline {
+    constructor() { super(); }
   }
   define("AnimationPlaybackEvent", AnimationPlaybackEvent);
   define("AnimationEffect", AnimationEffect);
   define("KeyframeEffect", KeyframeEffect);
   define("Animation", Animation);
-  define("AnimationTimeline", DocumentTimeline);
+  define("AnimationTimeline", AnimationTimeline);
   define("DocumentTimeline", DocumentTimeline);
   if (global.Element && !global.Element.prototype.animate) {
     hidden(global.Element.prototype, "animate", function animate(keyframes, options) {
@@ -4113,4 +4469,22 @@
     }
     return new global.ClipboardEvent(type, { bubbles: true, cancelable: true, composed: true, clipboardData: dt });
   });
+  // ---- every interface's name ----
+  // In Chrome each Web API class's prototype has its own Symbol.toStringTag, so
+  // Object.prototype.toString says "[object FormData]", "[object Event]" ... (libraries test
+  // for types that way). Those of ours that haven't one get theirs here; JS's own (which mostly
+  // haven't one in Chrome either), the old aliases (webkit..., Image, Audio, Option) and what
+  // takes its prototype from another are left as they are.
+  (function () {
+    var own = /^(Object|Function|Array|Number|Boolean|String|Symbol|BigInt|Date|RegExp|Promise|Proxy|Map|Set|WeakMap|WeakSet|WeakRef|FinalizationRegistry|Iterator|ArrayBuffer|SharedArrayBuffer|DataView|DisposableStack|AsyncDisposableStack|Image|Audio|Option|Error|AggregateError|EvalError|RangeError|ReferenceError|SyntaxError|TypeError|URIError|SuppressedError|InternalError|.*Array|WebKit.*)$/;
+    Object.getOwnPropertyNames(global).forEach(function (k) {
+      if (!/^[A-Z]/.test(k) || own.test(k)) return;
+      var d = Object.getOwnPropertyDescriptor(global, k), C = d && d.value;
+      if (typeof C !== "function") return;
+      var P = C.prototype;
+      if (!P || typeof P !== "object" || Object.prototype.hasOwnProperty.call(P, Symbol.toStringTag)) return;
+      if (Object.prototype.hasOwnProperty.call(P, "constructor") && P.constructor !== C) return;
+      Object.defineProperty(P, Symbol.toStringTag, { value: k, configurable: true });
+    });
+  })();
 })(this);

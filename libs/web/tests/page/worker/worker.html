@@ -1,0 +1,62 @@
+<!doctype html><meta charset=utf-8><title>workers</title>
+<script>
+window.__log=[];function L(s){__log.push(s);console.log(s);}
+function next(w){return new Promise(function(res){w.addEventListener("message",function f(e){w.removeEventListener("message",f);res(e);});});}
+function failed(w){return new Promise(function(res){w.addEventListener("error",function f(e){w.removeEventListener("error",f);res(e);});});}
+L("kinds: "+typeof Worker+" "+typeof WorkerGlobalScope+" "+typeof DedicatedWorkerGlobalScope);
+var w=new Worker("w1.js",{name:"one"});
+L("made: "+Object.prototype.toString.call(w)+" "+(w instanceof EventTarget)+" "+typeof w.postMessage+" "+typeof w.terminate+" "+w.onmessage);
+next(w).then(function(e){
+ L("first: "+e.data+" "+Object.prototype.toString.call(e)+" origin="+JSON.stringify(e.origin)+" source="+e.source);
+ var cyc={name:"c"};cyc.self=cyc;
+ w.postMessage({a:1,s:"hé 😀",arr:[1,2,{x:null}],d:new Date(0),m:new Map([[1,"one"]]),set:new Set([2]),buf:new Uint8Array([1,2,3]),big:10n,nan:NaN,neg0:-0,u:undefined,re:/x/gi,err:new TypeError("bad"),cyc:cyc,f32:new Float32Array([1.5]),dv:new DataView(new ArrayBuffer(4)),bool:new Boolean(false),sparse:[1,,3]});
+ return next(w);
+}).then(function(e){
+ L("echo: "+e.data);
+ try{w.postMessage(function(){});L("function: sent");}catch(x){L("function: "+x.name+" "+(x instanceof DOMException));}
+ try{w.postMessage({s:Symbol("q")});L("symbol: sent");}catch(x){L("symbol: "+x.name);}
+ var ab=new ArrayBuffer(8);
+ w.postMessage({ab:ab},[ab]);
+ L("transferred: "+ab.byteLength);
+ return next(w);
+}).then(function(e){
+ L("transfer echo: "+e.data);
+ w.postMessage("time");
+ return next(w);
+}).then(function(e){
+ L("timer: "+e.data);
+ w.postMessage("fetch");
+ return next(w);
+}).then(function(e){
+ L("worker fetch: "+e.data);
+ w.terminate();
+ w.postMessage("ping");
+ setTimeout(function(){
+  L("after terminate: quiet");
+  var w2=new Worker("w2.js");
+  return failed(w2).then(function(e){
+   L("error: "+Object.prototype.toString.call(e)+" "+e.message+" "+e.filename.split("/").pop()+" "+e.lineno+" cancelable="+e.cancelable);
+   e.preventDefault();
+   var w3=new Worker("nope.js");
+   return failed(w3);
+  }).then(function(e){
+   L("missing: "+Object.prototype.toString.call(e)+" "+e.type+" "+(e.message===undefined));
+   var src="postMessage([typeof importScripts, typeof document, typeof window, self instanceof WorkerGlobalScope, location.protocol, typeof fetch, typeof setTimeout, typeof TextEncoder, typeof localStorage].join(' '))";
+   var w4=new Worker(URL.createObjectURL(new Blob([src],{type:"text/javascript"})));
+   return next(w4);
+  }).then(function(e){
+   L("blob: "+e.data);
+   var w5=new Worker("w3.js");
+   return next(w5);
+  }).then(function(e){
+   L("import: "+e.data);
+   var w6=new Worker("w4.js"),got=[];
+   w6.onmessage=function(e){got.push(e.data);};
+   return new Promise(function(res){setTimeout(function(){res(got);},300);});
+  }).then(function(got){
+   L("closed: "+got.join(", "));
+   L("done");
+  });
+ },300);
+});
+</script>
