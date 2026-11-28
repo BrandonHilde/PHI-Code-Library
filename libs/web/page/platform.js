@@ -3713,10 +3713,11 @@
   // gives the focus back and fires close, which Chrome sends at the next animation frame; Escape
   // (Page.KeyDefault through %dialogHook) and requestClose fire cancel first. A cancel from Escape
   // can be canceled only if the user has pressed a key or the mouse since it was shown (or since
-  // the last one that could), as in Chrome. Not kept: what's outside a modal dialog being inert,
-  // and closedby="any"'s light dismiss.
-  var dialogNative = global["%dialog"], dialogHook = global["%dialogHook"], activations = global["%activations"];
-  delete global["%dialog"]; delete global["%dialogHook"]; delete global["%activations"];
+  // the last one that could), as in Chrome. What's outside the modal dialog on top is inert
+  // (%blocking: Page.Inert), as is what's in an element with the inert attribute. Not kept:
+  // closedby="any"'s light dismiss.
+  var dialogNative = global["%dialog"], dialogHook = global["%dialogHook"], activations = global["%activations"], blocking = global["%blocking"];
+  delete global["%dialog"]; delete global["%dialogHook"]; delete global["%activations"]; delete global["%blocking"];
   if (global.HTMLDialogElement && !global.HTMLDialogElement.prototype.showModal) {
     var dlp = global.HTMLDialogElement.prototype;
     var dialogState = new WeakMap();
@@ -3745,7 +3746,7 @@
       st.modal = modal;
       st.acts = activations();
       if (!d.hasAttribute("open")) d.setAttribute("open", "");
-      if (modal) { modals.push(d); dialogNative(d, true); }
+      if (modal) { modals.push(d); dialogNative(d, true); block(); }
       var to = focusDelegate(d) || d;
       if (to.focus) to.focus();
     };
@@ -3753,6 +3754,12 @@
       var i = modals.indexOf(d);
       if (i >= 0) modals.splice(i, 1);
       dialogNative(d, false);
+      block();
+    };
+    // (the modal dialog on top: the last still in the document)
+    var block = function () {
+      for (var i = modals.length - 1; i >= 0; i--) if (modals[i].isConnected) return blocking(modals[i]);
+      blocking(null);
     };
     var later = global.requestAnimationFrame ? function (f) { global.requestAnimationFrame(f); } : function (f) { setTimeout(f, 0); };
     var closeDialog = function (d, result) {

@@ -3393,27 +3393,30 @@ phi.JsParse:Library
 	bln module_mode: false;
 	ptr<JsPCtx> module_ctx: 0;
 	ptr<JsStr> unit_name: 0;             # the address of what's being compiled: import()'s base
-	ptr<JsStr> requests[256];
-	u32 request_count: 0;
-	ptr<JsStr> export_names[1024];
-	ptr<JsStr> export_locals[1024];
-	u32 export_count: 0;
-	u32 reexport_request[512];
-	ptr<JsStr> reexport_imported[512];   # 0: the namespace itself (export * as x from)
-	ptr<JsStr> reexport_names[512];
-	u32 reexport_count: 0;
-	u32 star_request[128];
-	u32 star_count: 0;
+	# (lists that grow: a bundle can export thousands of names)
+	JsList requests;                    # ptr<JsStr>s
+	JsList export_names;                # ptr<JsStr>s
+	JsList export_locals;
+	JsList reexport_request;            # numbers
+	JsList reexport_imported;           # ptr<JsStr>s, 0: the namespace itself (export * as x from)
+	JsList reexport_names;
+	JsList star_request;                # numbers
+	JsList clause_locals;               # (an export { ... } clause's, until it's known whether from follows)
+	JsList clause_names;
+	JsList clause_plain;
 
 	[Module]
 		ptr<JsPCtx> c: (arena.Alloc: sizeof JsPCtx) as ptr<JsPCtx>;
 		ctx is c;
 		no_in is false;
 		cover_err_msg is 0;
-		request_count is 0;
-		export_count is 0;
-		reexport_count is 0;
-		star_count is 0;
+		requests.n is 0;
+		export_names.n is 0;
+		export_locals.n is 0;
+		reexport_request.n is 0;
+		reexport_imported.n is 0;
+		reexport_names.n is 0;
+		star_request.n is 0;
 		JsLex.strict is true;
 		call JsLex.Next;
 		ptr<JsNode> script: (Node: JsN.FUNC);
@@ -3442,10 +3445,10 @@ phi.JsParse:Library
 		ctx is c;
 		module_ctx is 0;
 		# the exports of its own names, first
-		u32 i: export_count;
+		u32 i: export_names.n;
 		while i > 0
 			i--;
-			ptr<JsNode> g: (ExportGetter: export_names:i export_locals:i);
+			ptr<JsNode> g: (ExportGetter: (export_names.Str: i) (export_locals.Str: i));
 			g.next is head;
 			head is g;
 		;;
@@ -3455,7 +3458,7 @@ phi.JsParse:Library
 		m.a is p;
 		ptr<JsNode> q: (Ident: (JsStrs.InternZ: '%meta'));
 		p.next is q;
-		while u32 k: 0; k < request_count; k++;
+		while u32 k: 0; k < requests.n; k++;
 			ptr<JsNode> r: (Ident: (RequestParam: k));
 			q.next is r;
 			q is r;
@@ -3501,15 +3504,11 @@ phi.JsParse:Library
 
 	# which request a specifier is (each different one once)
 	[Request: ptr<JsStr> spec: 0;]
-		while u32 i: 0; i < request_count; i++;
-			if requests:i is spec return i;
+		while u32 i: 0; i < requests.n; i++;
+			if (requests.Str: i) is spec return i;
 		;;
-		if request_count >= 256
-			call Fail: 'A module may import from at most 256 others';
-		;;
-		requests:request_count is spec;
-		request_count++;
-	[end: request_count - 1]
+		call requests.Add: spec as u64;
+	[end: requests.n - 1]
 
 	[ModuleItem]
 		u32 k: JsLex.tok.kind;
@@ -3651,42 +3650,34 @@ phi.JsParse:Library
 	[end]
 
 	[AddExport: ptr<JsStr> name: 0; ptr<JsStr> local: 0;]
-		while u32 i: 0; i < export_count; i++;
-			if export_names:i is name
+		while u32 i: 0; i < export_names.n; i++;
+			if (export_names.Str: i) is name
 				call Fail: 'Duplicate export';
 			;;
 		;;
-		while u32 j: 0; j < reexport_count; j++;
-			if reexport_names:j is name
+		while u32 j: 0; j < reexport_names.n; j++;
+			if (reexport_names.Str: j) is name
 				call Fail: 'Duplicate export';
 			;;
 		;;
-		if export_count >= 1024
-			call Fail: 'Too many exports';
-		;;
-		export_names:export_count is name;
-		export_locals:export_count is local;
-		export_count++;
+		call export_names.Add: name as u64;
+		call export_locals.Add: local as u64;
 	[end]
 
 	[AddReexport: u32 k: 0; ptr<JsStr> imported: 0; ptr<JsStr> name: 0;]
-		while u32 i: 0; i < export_count; i++;
-			if export_names:i is name
+		while u32 i: 0; i < export_names.n; i++;
+			if (export_names.Str: i) is name
 				call Fail: 'Duplicate export';
 			;;
 		;;
-		while u32 j: 0; j < reexport_count; j++;
-			if reexport_names:j is name
+		while u32 j: 0; j < reexport_names.n; j++;
+			if (reexport_names.Str: j) is name
 				call Fail: 'Duplicate export';
 			;;
 		;;
-		if reexport_count >= 512
-			call Fail: 'Too many exports';
-		;;
-		reexport_request:reexport_count is k;
-		reexport_imported:reexport_count is imported;
-		reexport_names:reexport_count is name;
-		reexport_count++;
+		call reexport_request.Add: k as u64;
+		call reexport_imported.Add: imported as u64;
+		call reexport_names.Add: name as u64;
 	[end]
 
 	# the names a declaration's target binds
@@ -3735,11 +3726,7 @@ phi.JsParse:Library
 			;;
 			u32 r: (FromClause);
 			if as_name is 0
-				if star_count >= 128
-					call Fail: 'Too many export *';
-				;;
-				star_request:star_count is r;
-				star_count++;
+				call star_request.Add: r as u64;
 			;;
 			else
 				call AddReexport: r 0 as_name;
@@ -3794,37 +3781,36 @@ phi.JsParse:Library
 		;;
 		if k is JsT.LBRACE
 			call Next;
-			ptr<JsStr> locals[256];
-			ptr<JsStr> names[256];
-			bln plain[256];
-			u32 n: 0;
+			clause_locals.n is 0;
+			clause_names.n is 0;
+			clause_plain.n is 0;
 			while JsLex.tok.kind is not JsT.RBRACE
-				if n >= 256
-					call Fail: 'Too many names in one export';
-				;;
-				plain:n is (JsLex.tok.kind is JsT.IDENT);
-				locals:n is (ExportName);
-				names:n is locals:n;
+				bln plain: JsLex.tok.kind is JsT.IDENT;
+				ptr<JsStr> local: (ExportName);
+				ptr<JsStr> name: local;
 				if (IsContextual: JsRt.A.as_)
 					call Next;
-					names:n is (ExportName);
+					name is (ExportName);
 				;;
-				n++;
+				call clause_plain.Add: plain as u64;
+				call clause_locals.Add: local as u64;
+				call clause_names.Add: name as u64;
 				if not (Eat: JsT.COMMA) break;
 			;;
 			call Expect: JsT.RBRACE;
+			u32 n: clause_names.n;
 			if (IsContextual: JsRt.A.from)
 				u32 r2: (FromClause);
 				while u32 i: 0; i < n; i++;
-					call AddReexport: r2 locals:i names:i;
+					call AddReexport: r2 (clause_locals.Str: i) (clause_names.Str: i);
 				;;
 			;;
 			else
 				while u32 j: 0; j < n; j++;
-					if not plain:j
+					if (clause_plain.At: j) is 0
 						call Fail: 'A string or a keyword can only be exported from another module';
 					;;
-					call AddExport: names:j locals:j;
+					call AddExport: (clause_names.Str: j) (clause_locals.Str: j);
 				;;
 			;;
 			call Semicolon;
@@ -3907,4 +3893,43 @@ struct.JsNameLink
 {
 	ptr<JsNameLink> next;
 	ptr<JsStr> name;
+}
+
+# A list that grows, of pointers or numbers kept as u64s: what the parser keeps of a module (its
+# requests and exports), which the loader reads after (js.phi's ModuleThrowing). Never freed: it's
+# used again for each module.
+struct.JsList
+{
+	ptr<u64> v;
+	u32 n;
+	u32 room;
+
+	[Add: u64 x: 0;]
+		if n >= room
+			u32 more: room * 2;
+			if more < 32
+				more is 32;
+			;;
+			ptr<u64> w: new u64[more];
+			if w is 0
+				throw 'out of memory growing a list to ' more;
+			;;
+			while u32 i: 0; i < n; i++;
+				w:i is v:i;
+			;;
+			if v is not 0
+				free v;
+			;;
+			v is w;
+			room is more;
+		;;
+		v:n is x;
+		n++;
+	[end]
+
+	[At: u32 i: 0; : u64]
+	[end: v:i]
+
+	[Str: u32 i: 0; : ptr<JsStr>]
+	[end: v:i as ptr<JsStr>]
 }

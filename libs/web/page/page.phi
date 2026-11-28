@@ -254,6 +254,7 @@ struct.Page
 	bln custom_elements;    # a custom element is defined (page/elements.phi)
 
 	u32 activations;        # how many times a key (but Escape) or the mouse was pressed: user activation
+	ptr<DomNode> top_modal; # the modal dialog on top (%blocking): what's outside it is inert
 	u64 keep;
 	u64 window_location;
 	u64 storage;
@@ -2060,6 +2061,51 @@ phi.Page:Library
 		;;
 	[end: v]
 
+	# whether n has a box, as its style says (Page.UpdateStyle first): not display none, nor in
+	# what is, nor visibility hidden; what takes the focus has to have (Chrome)
+	[Rendered: ptr<DomNode> n: 0; : bln]
+		ptr<CssComputed> s: n.style as ptr<CssComputed>;
+		if s is not 0
+			u32 v: (s.Visibility);
+			if v is CssK.HIDDEN or v is CssK.COLLAPSE return false;
+		;;
+		ptr<DomNode> up: n;
+		while up is not 0
+			s is up.style as ptr<CssComputed>;
+			if up.type is DomType.ELEMENT and s is not 0 and (s.Display) is CssK.NONE
+				return false;
+			;;
+			up is (Dom.FlatParent: up);
+		;;
+	[end: true]
+
+	# whether n is inert, as Chrome has it: in (or) an element with the inert attribute, or outside
+	# the modal dialog on top (p's, when n is in its document). It takes no focus, and the mouse
+	# goes through it (the browser's hit test), as with pointer-events none.
+	[Inert: ptr<Page> p: 0; ptr<DomNode> n: 0; : bln]
+		if n is 0 return false;
+		ptr<DomNode> b: 0;
+		if p is not 0
+			b is p.top_modal;
+			if b is not 0
+				if b.doc is not n.doc or (b.flags & Dom.MODAL) is 0 or not (Dom.IsConnected: b)
+					b is 0;
+				;;
+			;;
+		;;
+		bln inside: b is 0;
+		ptr<DomNode> up: n;
+		while up is not 0
+			if up is b
+				inside is true;
+			;;
+			if up.type is DomType.ELEMENT and (Dom.AttrValue: up 'inert') is not 0
+				return true;
+			;;
+			up is (Dom.FlatParent: up);
+		;;
+	[end: not inside]
+
 	# what the mouse pressed on node gives the focus to: it or the nearest it's in that can have it
 	# (0: none, so the focus goes)
 	[FocusableFrom: ptr<DomNode> node: 0; : ptr<DomNode>]
@@ -2074,6 +2120,8 @@ phi.Page:Library
 	# asks that it be shown, display not none; not yet here.)
 	[Focusable: ptr<DomNode> n: 0; : bln]
 		if n is 0 or n.type is not DomType.ELEMENT return false;
+		if (Inert: current n) return false;
+		if not (Rendered: n) return false;
 		if (TabIndex: n) is not NO_TABINDEX return true;
 		ptr<u8> ce: (Dom.AttrValue: n 'contenteditable');
 		if ce is not 0 and not (WlText.EqNoCaseZ: ce (WlText.LenZ: ce) 'false') return true;
@@ -2288,6 +2336,7 @@ phi.Page:Library
 	[TabFocus: ptr<Page> p: 0; bln back: false; : bln]
 		ptr<DomNode> root: (Dom.DocumentElement: p.doc);
 		if root is 0 return false;
+		bln styled: (UpdateStyle: p);
 		ptr<DomNode> me: (Focused: p);
 		if me is 0
 			me is p.start_point;
@@ -2346,7 +2395,15 @@ phi.Page:Library
 			pos++;
 			n is (Dom.Next: n root);
 		;;
-		if best is 0 return false;
+		# (past the last, the focus leaves the page, for the browser's own; the next Tab is from
+		# the page's start, as in Chrome)
+		if best is 0
+			p.start_point is 0;
+			if (Focused: p) is not 0
+				call MoveFocus: p 0 as ptr<DomNode> false;
+			;;
+			return false;
+		;;
 		p.mouse_focus is false;
 		# (Tab to an input one types into selects what's in it, as Chrome does, before its focus
 		# event; a textarea keeps its caret where it was)
