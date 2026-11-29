@@ -57,3 +57,5 @@ well.
 ## Contributing
 
 [docs/conventions.md](docs/conventions.md) has the rules every library follows, and how to add one.
+[docs/testing.md](docs/testing.md) has how the tests work: what a test is, the one-program suite, how to
+add a test, and what to run when.

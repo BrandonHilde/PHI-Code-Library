@@ -173,6 +173,153 @@ if (-not $Test) {
 
 $results = New-Object System.Collections.Generic.List[object]
 
+# A folder whose tests are one program (suite.phi: tools/suite.py makes it from test_*.phi) is built
+# once for each system this computer runs programs for, not once a test: macOS here, and Linux's two
+# when PHI_LINUX_RUN names a Linux machine (or Linux's two on Linux). It runs once, and what it prints
+# is split at its "=== suite begin NAME" and "=== suite end NAME" lines into each test's part, which
+# is checked against NAME.expected as `phi test` checks a program's (each line's trailing spaces and
+# the blank lines at the ends don't count; what differs is saved to NAME.SYSTEM.actual). A test that
+# fails runs once more by itself; one that stops the program is reported, and the tests after it run
+# in another start.
+function Get-SuiteSystems {
+	$systems = @()
+	if ($IsMacOS) {
+		$systems += 'macos'
+		if ($env:PHI_LINUX_RUN) { $systems += 'linux64', 'linux' }
+	}
+	elseif ($IsLinux) { $systems += 'linux64', 'linux' }
+	elseif ($IsWindows) { $systems += 'windows64', 'windows' }
+	return $systems
+}
+
+function Get-SuiteNormal {
+	param([string]$Text)
+	$lines = ($Text -replace "`r", '') -split "`n" | ForEach-Object { $_.TrimEnd() }
+	return ($lines -join "`n").Trim("`n")
+}
+
+# runs the suite (its arguments, a time limit): what it printed, and how it ended
+function Invoke-SuiteProgram {
+	param([string]$System, [string]$Program, [string[]]$Arguments, [int]$Seconds)
+	$command = $Program
+	$before = @()
+	if ($System -like 'linux*' -and $IsMacOS) {
+		$parts = @($env:PHI_LINUX_RUN -split ' ' | Where-Object { $_ -ne '' })
+		$command = $parts[0]
+		$before = @($parts | Select-Object -Skip 1) + $Program
+	}
+	$info = New-Object System.Diagnostics.ProcessStartInfo
+	$info.FileName = $command
+	foreach ($a in $before + $Arguments) { $info.ArgumentList.Add($a) }
+	$info.RedirectStandardOutput = $true
+	$info.RedirectStandardError = $true
+	$info.UseShellExecute = $false
+	$info.WorkingDirectory = (Get-Location).Path
+	$process = [System.Diagnostics.Process]::Start($info)
+	$out = $process.StandardOutput.ReadToEndAsync()
+	$err = $process.StandardError.ReadToEndAsync()
+	$timedOut = -not $process.WaitForExit($Seconds * 1000)
+	if ($timedOut) {
+		$process.Kill($true)
+		$process.WaitForExit()
+	}
+	return [pscustomobject]@{ Output = $out.Result + $err.Result; Code = $(if ($timedOut) { -1 } else { $process.ExitCode }); TimedOut = $timedOut }
+}
+
+function Invoke-Suite {
+	param([string[]]$Filters)
+	$names = @(Get-ChildItem . -Filter 'test_*.phi' | ForEach-Object { $_.BaseName } | Sort-Object |
+		Where-Object { $n = $_; @($Filters | Where-Object { $n.StartsWith($_) }).Count -gt 0 })
+	if ($names.Count -eq 0) { return [pscustomobject]@{ Code = 0; Ran = 0 } }
+	$code = 0
+	$total = 0
+	$passed = 0
+	foreach ($system in Get-SuiteSystems) {
+		$started = Get-Date
+		$outDir = Join-Path 'build' "suite.$system"
+		$build = Invoke-Phi @('build', 'suite.phi', '-o', $outDir, '--target', $system)
+		$program = Join-Path (Resolve-Path $outDir).Path 'suite'
+		if ($system -like 'windows*') { $program += '.exe' }
+		if ($build.Code -ne 0 -or -not (Test-Path $program)) {
+			Write-Host "FAIL the suite ($system): it didn't build" -ForegroundColor Red
+			$code = 1
+			$total += $names.Count
+			continue
+		}
+		$built = Get-Date
+		# each test's part, from as many starts as it takes
+		$parts = @{}
+		$stopped = @{}
+		$left = $names
+		$seconds = [Math]::Max(600, $Timeout * $names.Count)
+		while ($left.Count -gt 0) {
+			# (all of them: no parameters; otherwise the ones left, by name)
+			$arguments = @($left)
+			if ($left.Count -eq $names.Count -and $Only.Count -eq 0) { $arguments = @() }
+			$run = Invoke-SuiteProgram $system $program $arguments $seconds
+			$text = $run.Output -replace "`r", ''
+			$current = $null
+			$buffer = New-Object System.Text.StringBuilder
+			$seen = @()
+			foreach ($line in $text -split "`n") {
+				if ($line -match '^=== suite begin (\S+)$') { $current = $Matches[1]; [void]$buffer.Clear(); continue }
+				if ($line -match '^=== suite end (\S+)$') {
+					if ($current -eq $Matches[1]) { $parts[$current] = $buffer.ToString(); $seen += $current }
+					$current = $null
+					continue
+				}
+				if ($current) { [void]$buffer.Append($line).Append("`n") }
+			}
+			if ($current) {
+				# (it stopped in this one)
+				$why = if ($run.TimedOut) { "timed out after $seconds s" } else { "the program ended with $($run.Code)" }
+				$stopped[$current] = "$why in it:`n" + $buffer.ToString()
+				$seen += $current
+			}
+			$next = @($left | Where-Object { $seen -notcontains $_ })
+			if ($next.Count -eq $left.Count) {
+				foreach ($n in $left) { $stopped[$n] = "it didn't start: $($run.Output.Trim())" }
+				break
+			}
+			$left = $next
+		}
+		# each test's part, against what it should be; one that's different runs once more by itself
+		foreach ($name in $names) {
+			$total++
+			$actualFile = "$name.$system.actual"
+			if (Test-Path $actualFile) { Remove-Item $actualFile }
+			$expected = Get-SuiteNormal (Get-Content -Raw "$name.expected" -ErrorAction SilentlyContinue)
+			$got = if ($stopped.ContainsKey($name)) { $null } else { Get-SuiteNormal $parts[$name] }
+			if ($got -ne $expected -and -not $stopped.ContainsKey($name)) {
+				$again = Invoke-SuiteProgram $system $program @($name) $Timeout
+				$text = $again.Output -replace "`r", ''
+				$m = [regex]::Match($text, "(?s)=== suite begin $name`n(.*?)`n=== suite end $name")
+				if ($m.Success) { $got = Get-SuiteNormal $m.Groups[1].Value }
+			}
+			if ($stopped.ContainsKey($name)) {
+				Write-Host "FAIL $name ($system)" -ForegroundColor Red
+				Write-Host "     $($stopped[$name] -replace "`n", "`n     ")"
+				[IO.File]::WriteAllText((Join-Path (Get-Location).Path $actualFile), $stopped[$name])
+				$code = 1
+			}
+			elseif ($got -ne $expected) {
+				Write-Host "FAIL $name ($system)" -ForegroundColor Red
+				Write-Host "     output did not match (saved to $actualFile)"
+				[IO.File]::WriteAllText((Join-Path (Get-Location).Path $actualFile), $got)
+				$code = 1
+			}
+			else {
+				$passed++
+			}
+		}
+		$done = Get-Date
+		Write-Host ("suite ({0}): {1} tests; built in {2:0} s, ran in {3:0} s" -f $system, $names.Count, ($built - $started).TotalSeconds, ($done - $built).TotalSeconds)
+	}
+	Write-Host "$passed/$total passed"
+	return [pscustomobject]@{ Code = $code; Ran = $names.Count }
+}
+
+
 function Add-Run {
 	param([string]$LibraryName, [string]$Kind, [string]$Folder, [string]$Prefix = 'test_')
 
@@ -187,6 +334,13 @@ function Add-Run {
 		}
 		$code = 0
 		$ran = 0
+		if ($Prefix -eq 'test_' -and (Test-Path 'suite.phi')) {
+			# (its tests are one program: built once for each system, not once a test)
+			$run = Invoke-Suite $filters
+			$code = $run.Code
+			$ran = $run.Ran
+			$filters = @()
+		}
 		foreach ($filter in $filters) {
 			# a prefix none of this folder's programs has is left out
 			$programs = @(Get-ChildItem . -Filter "$filter*.phi").Count

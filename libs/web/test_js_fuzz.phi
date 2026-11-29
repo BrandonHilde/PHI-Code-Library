@@ -11,55 +11,60 @@
 use js.js;
 use fs.fileinfo;
 
-phi.TestJsFuzz:Program
+phi.TestJsFuzz:Library
 {
-	call Js.Start: 48000;
-	input is new u8[ROOM];
-	corpus is new u8[ROOM];
 	int inputs: 12000;
 	bln verbose: false;
-	ptr<u8> arg: (OS.Arguments);
-	if arg is not 0 and arg:0 is not 0
-		inputs is 0;
-		u32 i: 0;
-		while arg:i >= '0' and arg:i <= '9'
-			inputs is inputs * 10 + ((arg:i - '0') as int);
-			i++;
-		;;
-		verbose is true;
-	;;
-	call LoadCorpus;
-	seed is 0x9E3779B97F4A7C15;
-	ptr<JsRuntime> rt: (Js.New);
-	call Setup: rt;
+	ptr<u8> arg: 0;
+	ptr<JsRuntime> rt: 0;
 	int parsed: 0;
-	while int n: 0; n < inputs; n++;
-		if verbose and n % 500 is 0
-			log 'input ' n ' parsed so far ' parsed '\n';
+
+	# (what was the program's main code: suite.phi calls it)
+	[SuiteMain]
+		call Js.Start: 48000;
+		input is new u8[ROOM];
+		corpus is new u8[ROOM];
+		arg is (Suite.Arguments);
+		if arg is not 0 and arg:0 is not 0
+			inputs is 0;
+			u32 i: 0;
+			while arg:i >= '0' and arg:i <= '9'
+				inputs is inputs * 10 + ((arg:i - '0') as int);
+				i++;
+			;;
+			verbose is true;
 		;;
-		WlStack.budget is 48000;
-		if (n & 1) is 1
-			WlStack.budget is 900000;
+		call LoadCorpus;
+		seed is 0x9E3779B97F4A7C15;
+		rt is (Js.New);
+		call Setup: rt;
+		while int n: 0; n < inputs; n++;
+			if verbose and n % 500 is 0
+				log 'input ' n ' parsed so far ' parsed '\n';
+			;;
+			WlStack.budget is 48000;
+			if (n & 1) is 1
+				WlStack.budget is 900000;
+			;;
+			u32 len: (Make: n);
+			# one run in nine also has the collector at every safepoint
+			call Js.SetStress: (n % 9) is 0;
+			if (Try: len (n % 3) is 0)
+				parsed++;
+			;;
+			call Js.SetStress: false;
+			# a fresh world now and then, as runs may have changed the builtins
+			if n % 64 is 63
+				call Js.Free: rt;
+				rt is (Js.New);
+				call Setup: rt;
+			;;
 		;;
-		u32 len: (Make: n);
-		# one run in nine also has the collector at every safepoint
-		call Js.SetStress: (n % 9) is 0;
-		if (Try: len (n % 3) is 0)
-			parsed++;
-		;;
-		call Js.SetStress: false;
-		# a fresh world now and then, as runs may have changed the builtins
-		if n % 64 is 63
-			call Js.Free: rt;
-			rt is (Js.New);
-			call Setup: rt;
-		;;
-	;;
-	call Js.Free: rt;
-	log 'inputs ' inputs ' all survived\n';
-	# the count depends on nothing but the seed, except that 900 KB can parse more than 48 KB
-	log 'some parsed ' (parsed > inputs / 50) '; some did not ' (parsed < inputs) '\n';
-	exit 0;
+		call Js.Free: rt;
+		log 'inputs ' inputs ' all survived\n';
+		# the count depends on nothing but the seed, except that 900 KB can parse more than 48 KB
+		log 'some parsed ' (parsed > inputs / 50) '; some did not ' (parsed < inputs) '\n';
+	[end]
 
 	const u32 ROOM: 2000000;
 	ptr<u8> input: 0;

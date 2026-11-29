@@ -1,0 +1,199 @@
+#!/usr/bin/env python3
+"""A library's everyday tests as one program (docs/testing.md): makes FOLDER/suite.phi, which calls
+each test_NAME.phi's SuiteMain in turn. A test that's still a program (`phi.TestX:Program`, its main
+code ending with `exit 0;`) is made a library first: `phi.TestX:Library` whose [SuiteMain] is that
+code (the variables it declares stay the class's, as they were the program's).
+
+    python3 -I tools/suite.py libs/web           # after adding or renaming a test
+    python3 -I tools/suite.py libs/web --dry     # what it would do
+"""
+import os
+import re
+import sys
+
+# a declaration at the class's own level: TYPE NAME, with an array size, a value, or neither
+DECL = re.compile(r"^\t(?P<type>[A-Za-z_][\w.]*(?:<[^>]*>)?)\s+(?P<name>[A-Za-z_]\w*)(?P<rest>(?:\[[^\]]*\])?(?::.*)?)?;\s*$")
+NOT_TYPES = {"call", "if", "elif", "else", "while", "log", "exit", "return", "free", "throw", "break", "continue", "is"}
+LITERAL = re.compile(r"-?\d[\w.]*|-?\d+\.\d+|'[^']*'|true|false|\[\d+\]|0x[0-9A-Fa-f]+")
+
+
+def zero(typ):
+    if typ in ("f64", "f32"):
+        return "0.0"
+    if typ == "bln":
+        return "false"
+    if typ == "str":
+        return "''"
+    return "0"
+
+
+folder = sys.argv[1]
+dry = "--dry" in sys.argv
+names = sorted(f[:-4] for f in os.listdir(folder) if re.fullmatch(r"test_[a-z0-9_]+\.phi", f))
+calls = []
+uses = []
+for name in names:
+    path = os.path.join(folder, name + ".phi")
+    lines = open(path).read().split("\n")
+    done = [i for i, l in enumerate(lines) if re.match(r"phi\.(\w+):Library\s*$", l)]
+    if done and any(l.strip() == "[SuiteMain]" for l in lines):
+        # (a test made a library already)
+        cls = re.match(r"phi\.(\w+):Library", lines[done[0]]).group(1)
+        calls.append((name, cls))
+        uses.append("use %s;" % name)
+        print("%-28s %-22s (a library already)" % (name, cls))
+        continue
+    head = [i for i, l in enumerate(lines) if re.match(r"phi\.(\w+):Program\s*$", l)]
+    if len(head) != 1:
+        sys.exit("%s: not one :Program class" % name)
+    h = head[0]
+    cls = re.match(r"phi\.(\w+):Program", lines[h]).group(1)
+    if lines[h + 1].strip() != "{":
+        sys.exit("%s: no { after the class" % name)
+    # the main code: from after { to the first `\texit 0;` at the class's own level
+    ends = [i for i in range(h + 2, len(lines)) if lines[i] == "\texit 0;"]
+    if not ends:
+        sys.exit("%s: no exit 0 ending its main code" % name)
+    e = ends[0]
+    body = lines[h + 2:e]
+    # A program's main code declares the class's own variables, which its functions use: they
+    # stay the class's. One set to a literal (or nothing) moves as it is; one set from an
+    # expression starts as nothing and is set where it was declared, so the order stays.
+    fields = []
+    kept = []
+    for l in body:
+        m = DECL.match(l)
+        if not m or m.group("type") in NOT_TYPES:
+            kept.append(l)
+            continue
+        typ, var, rest = m.group("type"), m.group("name"), m.group("rest") or ""
+        if not rest.startswith(":") or LITERAL.fullmatch(rest[1:].strip().rstrip(";").strip()):
+            fields.append(l)
+            continue
+        value = rest[1:].strip().rstrip(";").rstrip()
+        fields.append("\t%s %s: %s;" % (typ, var, zero(typ)))
+        kept.append("\t%s is %s;" % (var, value))
+    run = fields + ([""] if fields else [])
+    run += ["\t# (what was the program's main code: suite.phi calls it)", "\t[SuiteMain]"]
+    # (exit 0 in the main code ended the program: now it ends the test)
+    kept = [re.sub(r"^(\t+)exit 0;$", r"\1return;", l) for l in kept]
+    run += [("\t" + l) if l.strip() else l for l in kept]
+    run += ["\t[end]"]
+    out = lines[:h] + ["phi.%s:Library" % cls, "{"] + run + lines[e + 1:]
+    # (the suite's start parameters are its own: a test gets what comes after --)
+    out = [l.replace("(OS.Arguments)", "(Suite.Arguments)") for l in out]
+    if not dry:
+        open(path, "w").write("\n".join(out))
+    calls.append((name, cls))
+    uses.append("use %s;" % name)
+    print("%-28s %-22s main code %d lines" % (name, cls, len(body)))
+
+table = []
+for name, cls in calls:
+    table.append("\tif (Wanted: '%s')" % name)
+    table.append("\t\tcall Begin: '%s';" % name)
+    table.append("\t\tcall %s.SuiteMain;" % cls)
+    table.append("\t\tcall Finish: '%s';" % name)
+    table.append("\t;;")
+
+suite = """# The library's everyday tests as one program, built once for each system: each test_NAME.phi is a
+# library whose SuiteMain is what it checks, called here in turn between two lines that say which it is
+# ("=== suite begin NAME" and "=== suite end NAME"); build.ps1 splits what it prints at them and
+# compares each test's part with its NAME.expected. A test that stops the program (a crash, or its
+# exit 1) has a begin and no end: the tests after it haven't run.
+#
+#   suite                          every test
+#   suite test_css test_page_mse   the tests whose names start with those
+#   suite --from test_page         that test (the first whose name starts so) and those after it
+#   suite test_js262 -- LIST       what comes after -- is the tests' own start parameters
+#
+# Made by tools/suite.py (docs/testing.md); the list below is its: run it again after adding a test.
+%s
+
+phi.Suite:Program
+{
+	call Args;
+%s
+	log '=== suite done\\n';
+	exit 0;
+
+	str words[64];
+	int count: 0;
+	bln from: false;            # --from: the first wanted starts a run of all after it
+	bln going: false;
+	ptr<u8> rest: '';           # what comes after --: the tests' own parameters
+
+	# what a test is given as its start parameters (what OS.Arguments was when it was a program)
+	[Arguments: : ptr<u8>]
+	[end: rest]
+
+	# the start parameters, split at spaces, up to --
+	[Args]
+		ptr<u8> a: (OS.Arguments);
+		if a is 0 return;
+		str word: '';
+		int i: 0;
+		while true
+			chr c: a:i as chr;
+			if c is 0 or c is ' '
+				if word.len > 0
+					if word is '--'
+						# (the rest, from after its space)
+						if c is ' '
+							rest is a + i + 1;
+						;;
+						return;
+					;;
+					elif word is '--from'
+						from is true;
+					;;
+					elif count < 64
+						words:count is word;
+						count++;
+					;;
+				;;
+				word is '';
+				if c is 0
+					break;
+				;;
+			;;
+			else
+				word++ c;
+			;;
+			i++;
+		;;
+	[end]
+
+	[Wanted: ptr<u8> name: 0;]
+		if count is 0 return true;
+		if going return true;
+		while int k: 0; k < count; k++;
+			if (Starts: name words:k)
+				if from
+					going is true;
+				;;
+				return true;
+			;;
+		;;
+	[end: false]
+
+	[Starts: ptr<u8> name: 0; ptr<u8> what: 0;]
+		int k: 0;
+		while what:k is not 0
+			if name:k is not what:k return false;
+			k++;
+		;;
+	[end: true]
+
+	[Begin: ptr<u8> name: 0;]
+		log '=== suite begin ' name '\\n';
+	[end]
+
+	[Finish: ptr<u8> name: 0;]
+		log '\\n=== suite end ' name '\\n';
+	[end]
+}
+""" % ("\n".join(uses), "\n".join(table))
+if not dry:
+    open(os.path.join(folder, "suite.phi"), "w").write(suite)
+print("%d tests" % len(calls))

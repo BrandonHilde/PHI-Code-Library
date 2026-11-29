@@ -122,12 +122,10 @@ for a library whose everyday tests together take longer:
 | vectorlib | `.\build.ps1 vector -Test` | about 10 s (2026-11-20, on a Mac) |
 | encodinglib | `.\build.ps1 encoding -Test` | about 10 s (2026-11-21, on a Mac) |
 | medialib | `.\build.ps1 media -Test` | about 30 s (2026-11-23, on a Mac) |
-| weblib | `.\build.ps1 web -Test -Only test_css` | about 90 s |
-| | `.\build.ps1 web -Test -Only test_html,test_page,test_core,test_weblib` | about 100 s |
-| | `.\build.ps1 web -Test -Only test_js` | about 90 s |
+| weblib | `.\build.ps1 web -Test` | about 80 s for its 42 tests on a Mac, as one program (2026-11-28; 8½ min with Lima's two Linux targets) |
 
-(Each weblib group builds weblib first, which is most of its time.) A prefix no program has fails the run,
-rather than passing with nothing tested.
+(weblib's tests are one program, `suite.phi`, built once for each system: `testing.md`.) A prefix no
+test has fails the run, rather than passing with nothing tested.
 
 Each library's tests are of two kinds:
 
@@ -136,9 +134,12 @@ Each library's tests are of two kinds:
 | Internal | `test_*.phi`, beside the source | The source works. These can reach the library's modules |
 | Compiled | `tests/use/test_*.phi` | The `.philib` works alone. A test beside the source can't show this, because source beats compiled in the same folder |
 
-Each is a `phi.Name:Program` that ends in `exit 0;`, with a `.expected` file holding what it must print.
-`.\build.ps1 -Test` runs them with plain `phi test`, which decides what they run on. It copies the `.philib`
-files in first, so use it rather than `phi test` for the first run in that folder.
+Each has a `.expected` file holding what it must print. Most are a `phi.Name:Program` that ends in
+`exit 0;`, which `.\build.ps1 -Test` runs with plain `phi test` (it decides what they run on); a library
+whose tests are one program, `suite.phi` (weblib's), has each as a `phi.Name:Library` whose
+`[SuiteMain]` the suite calls. `testing.md` has how both work, how to add a test, and what to run when.
+`build.ps1` copies the `.philib` files in first, so use it rather than `phi test` for the first run in a
+folder.
 
 **Writing expected output:**
 - Test output must be ASCII. `phi test` decodes it by the console's code page, so anything else passes or
