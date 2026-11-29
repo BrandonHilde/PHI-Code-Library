@@ -64,6 +64,13 @@ The newer builtins that are mostly choosing among options are JavaScript (`js/bu
 
 **The time and randomness are the host's.** The library asks nothing of the system it runs on, so a browser gives it a clock and a seed: `Js.SetClockHook: hook` (a `method<:f64>` giving the time in milliseconds since 1970 began, UTC), which `Date` reads, and `Js.SetRandomSeed: seed` (a `u64`, from its clock, say), which seeds `Math.random`. Without them, `Date`'s now is 0, the start of 1970, and every run's `Math.random` gives the same numbers.
 
+**So is the heap's size.** Scripts share the program's heap with the DOM, styles and whatever else
+the host keeps, and the engine can't see its limit. A host whose heap has one gives
+`Js.SetRoomHook: hook` (a `method<:u64>` giving how many bytes the heap can still give: its limit less
+what's in use). Each collection then leaves garbage at most half of that before the next, and one
+comes early when there's under 96 MB left. Without it, garbage can grow to as much as is alive (up to
+256 MB) between collections, which a 64-bit program with a limit can't always spare.
+
 ## How it's checked
 
 From the repo's root:
