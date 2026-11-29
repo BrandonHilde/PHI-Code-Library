@@ -16,6 +16,7 @@ phi.TestMedia:Program
 	call MediaLib.Start;
 	call Vp8;
 	call H264;
+	call Fragmented;
 	call H264Cavlc;
 	call Mp3;
 	call Against: 'vorbis' 'tests/media/philosophy.oga' 'tests/media/philosophy.ref.raw';
@@ -97,9 +98,15 @@ phi.TestMedia:Program
 			log 'flower.mp4: ' MdMedia.error '\n';
 			exit 1;
 		;;
+		call Pictures: 'h264' m crcs rlen;
+		call MdMedia.Close: m;
+	[end]
+
+	# m's video decoded, in the order shown, against the reference's CRCs
+	[Pictures: str name: ''; ptr<MdMedia> m: 0; ptr<u8> crcs: 0; u32 rlen: 0;]
 		ptr<MdVideo> v: (MdVideo.Open: m);
 		if v is 0
-			log 'flower.mp4: ' MdMedia.error '\n';
+			log name ': ' MdMedia.error '\n';
 			exit 1;
 		;;
 		int shown: 0;
@@ -155,9 +162,117 @@ phi.TestMedia:Program
 				exit 1;
 			;;
 		;;
-		log 'h264: ' same ' of ' shown ' frames as the reference (' v.w 'x' v.h '), in order: ' in_order '\n';
+		log name ': ' same ' of ' shown ' frames as the reference (' v.w 'x' v.h '), in order: ' in_order '\n';
 		call MdVideo.Free: v;
+	[end]
+	# Fragmented MP4, as Media Source Extensions get it: flower.mp4 made into a video source and a
+	# sound source by tools/media/fragment_mp4.py, appended in pieces that don't fall on boxes, the
+	# two in turn, into one MdMedia: its pictures as the whole file's reference, its sound as the
+	# whole file's (which drops the encoder's priming the edit list says; here it's before 0)
+	[Fragmented]
+		u32 vlen: 0;
+		ptr<u8> vbytes: (Load: 'tests/media/flower.video.mp4' addr vlen);
+		u32 alen: 0;
+		ptr<u8> abytes: (Load: 'tests/media/flower.audio.mp4' addr alen);
+		ptr<MdMedia> m: (MdSource.Media);
+		ptr<MdSource> sv: (MdSource.New: m);
+		ptr<MdSource> sa: (MdSource.New: m);
+		u32 vat: 0;
+		u32 aat: 0;
+		while vat < vlen or aat < alen
+			if vat < vlen
+				u32 n: 7919;
+				if vat + n > vlen
+					n is vlen - vat;
+				;;
+				if not (sv.Append: vbytes + vat n)
+					log 'fragmented video at ' vat ': ' MdMedia.error '\n';
+					exit 1;
+				;;
+				vat++ n;
+			;;
+			if aat < alen
+				u32 n: 1013;
+				if aat + n > alen
+					n is alen - aat;
+				;;
+				if not (sa.Append: abytes + aat n)
+					log 'fragmented sound at ' aat ': ' MdMedia.error '\n';
+					exit 1;
+				;;
+				aat++ n;
+			;;
+		;;
+		log 'fragmented: ' m.vcount ' video packets, ' m.packet_count ' sound packets; video has ';
+		call Times: sv;
+		log ', sound ';
+		call Times: sa;
+		log '\n';
+		u32 rlen: 0;
+		ptr<u8> crcs: (Load: 'tests/media/flower.h264.crcs' addr rlen);
+		call Pictures: 'fragmented h264' m crcs rlen;
+		# the sound, against the whole file's
+		u32 len: 0;
+		ptr<u8> data: (Load: 'tests/media/flower.mp4' addr len);
+		ptr<MdMedia> whole: (MdMedia.Open: data len);
+		i64 lead: whole.lead;
+		i64 frames: 0;
+		i64 same: 0;
+		i64 got: 0;
+		int wi: 0;
+		bln differ: false;
+		while (m.ReadAudio) > 0
+			while int i: 0; i < m.frames; i++;
+				if got >= lead
+					# (the whole file's next frame)
+					while wi >= whole.frames
+						if (whole.ReadAudio) <= 0
+							break;
+						;;
+						wi is 0;
+					;;
+					if wi < whole.frames
+						frames++;
+						if whole.pcm:(wi * 2) is m.pcm:(i * 2) and whole.pcm:(wi * 2 + 1) is m.pcm:(i * 2 + 1)
+							same++;
+						;;
+						wi++;
+					;;
+				;;
+				got++;
+			;;
+		;;
+		log 'fragmented aac: ' m.rate ' Hz, ' got ' frames; after the ' lead ' of priming, ' same ' of ' frames ' as the whole file's\n';
+		# a segment again takes the place of what was there; remove() takes some out
+		call sa.Append: abytes alen;
+		log 'appended again: ' m.packet_count ' sound packets, ';
+		call Times: sa;
+		log '\n';
+		call sa.Remove: 1000000 2000000;
+		log 'removed 1 s to 2 s: ' m.packet_count ' sound packets, ';
+		call Times: sa;
+		log '\n';
+		call sv.Remove: 0 1000000;
+		log 'removed the first second of video: ' m.vcount ' video packets, ';
+		call Times: sv;
+		log '\n';
+		call MdMedia.Close: whole;
+		call MdSource.Free: sv;
+		call MdSource.Free: sa;
 		call MdMedia.Close: m;
+	[end]
+
+	# a source's times, as "0 ms to 5000 ms, ..."
+	[Times: ptr<MdSource> s: 0;]
+		while int i: 0; i < s.ranges; i++;
+			if i > 0
+				log ', ';
+			;;
+			log (s.starts:i / 1000) ' ms to ' (s.ends:i / 1000) ' ms';
+		;;
+		if s.ranges is 0
+			log 'nothing';
+		;;
 	[end]
 
 	# an Annex B stream, its access units found by their first NAL unit (an access unit delimiter, a

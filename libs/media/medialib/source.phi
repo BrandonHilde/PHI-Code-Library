@@ -1,0 +1,983 @@
+# Media Source: an MdMedia filled as fragmented MP4 comes in, a piece at a time, as Media Source
+# Extensions' SourceBuffer.appendBuffer gives it, from one source or more (a video one and a sound
+# one, say: YouTube's are). Each MdSource is one SourceBuffer: it keeps what's come of a box that
+# isn't whole yet, and takes whole ones as they're done: an initialization segment (ftyp, then moov,
+# whose tracks say their codecs as a whole file's do, with mvex's trex for the samples' defaults)
+# and media segments (moof, then its mdat: each traf's tfhd, tfdt and truns say its samples, which
+# are in the mdat). A moof and its mdat go into the MdMedia's store together, and its samples
+# become the MdMedia's packets, the sound's or the video's, at their times (the composition time,
+# less what the edit list starts later, plus the source's offset). A segment for a time that's
+# already there takes the place of what was (as after a seek). ftyp, styp, sidx, emsg and the like
+# are passed over.
+#
+#   ptr<MdMedia> m: (MdSource.Media);            # an MdMedia with nothing in it yet
+#   ptr<MdSource> s: (MdSource.New: m);          # one SourceBuffer's
+#   if not (s.Append: bytes n)                   # false for bytes that aren't fragmented MP4
+#       log MdMedia.error '\n';
+#   ;;
+#   s.ranges: what it has, s.starts:i to s.ends:i (microseconds), in order
+#   call s.Remove: from_us to_us;                # (SourceBuffer.remove)
+#   call s.Abort;                                # a segment half come is let go (abort())
+#   call MdSource.Free: s;                       # then MdMedia.Close: m when they all are
+#
+# Not yet: the bytes of what's removed stay in the store; a moof's base_data_offset is taken from
+# the moof (as it is in a stream that starts with it); more than two tracks a source.
+
+use memory.mem;
+use medialib.media;
+use medialib.mp4;
+
+struct.MdSource
+{
+	ptr<MdMedia> m;
+	ptr<u8> pend;               # what's come that isn't whole boxes yet
+	u32 pend_n;
+	u32 pend_cap;
+	bln has_init;
+	i64 offset_us;              # timestampOffset
+	# its tracks, as the initialization segment said
+	int tracks;
+	u32 track_id[2];
+	bln track_audio[2];
+	u32 timescale[2];
+	i64 edit[2];                # what the edit list starts later, in the track's time scale
+	u32 def_dur[2];
+	u32 def_size[2];
+	u32 def_flags[2];
+	u64 next_dts[2];            # where the last segment ended, for one with no tfdt
+	# what it has: each track's times, and the source's (where its tracks all have them)
+	int tranges[2];
+	i64 tstarts[64];            # (track t's i-th at t * 32 + i)
+	i64 tends[64];
+	int ranges;
+	i64 starts[32];
+	i64 ends[32];
+	# a segment's packets, before they're put in
+	ptr<MdPacket> run;
+	u32 run_n;
+	u32 run_cap;
+
+	# Bytes that came: false if they aren't fragmented MP4 medialib can play (MdMedia.error says
+	# why); what's been taken before stays.
+	[Append: ptr<u8> bytes: 0; u32 n: 0;]
+		if n > 0
+			if not (Room: pend_n + n) return (MdSource.Fail: 'out of memory for the media');
+			call Mem.Copy: pend + pend_n bytes n;
+			pend_n++ n;
+		;;
+		u32 pos: 0;
+		bln ok: true;
+		while ok
+			u32 left: pend_n - pos;
+			if left < 8
+				break;
+			;;
+			u64 size: (MdSource.Be32: pend + pos) as u64;
+			u32 head: 8;
+			if size is 1
+				if left < 16
+					break;
+				;;
+				size is (MdSource.Be64: pend + pos + 8);
+				head is 16;
+			;;
+			if size is 0 or size < head as u64 or size > 1073741824
+				ok is (MdSource.Fail: 'a box with no size, or one too big, in a media segment');
+				break;
+			;;
+			if size > left as u64
+				break;
+			;;
+			u32 whole: size as u32;
+			ptr<u8> b: pend + pos;
+			if (MdSource.Is: b + 4 'moov')
+				call ok is Init: (b + head) (whole - head);
+				pos++ whole;
+			;;
+			elif (MdSource.Is: b + 4 'moof')
+				# (its mdat with it: the samples are there)
+				u32 after: pos + whole;
+				if pend_n - after < 8
+					break;
+				;;
+				if not (MdSource.Is: pend + after + 4 'mdat')
+					ok is (MdSource.Fail: 'a moof with no mdat after it');
+					break;
+				;;
+				u64 msize: (MdSource.Be32: pend + after) as u64;
+				if msize is 1
+					if pend_n - after < 16
+						break;
+					;;
+					msize is (MdSource.Be64: pend + after + 8);
+				;;
+				if msize < 8 or msize > 1073741824
+					ok is (MdSource.Fail: 'an mdat too big');
+					break;
+				;;
+				if (after - pos) as u64 + msize > left as u64
+					break;
+				;;
+				if not has_init
+					ok is (MdSource.Fail: 'a media segment before an initialization segment');
+					break;
+				;;
+				u32 total: whole + msize as u32;
+				call ok is Segment: b whole total;
+				pos++ total;
+			;;
+			elif (MdSource.Skipped: b + 4)
+				# ftyp, styp, sidx, emsg, free and the like; an mdat on its own
+				pos++ whole;
+			;;
+			else
+				ok is (MdSource.Fail: 'a box that isn't one of fragmented MP4's');
+				break;
+			;;
+		;;
+		if pos > 0
+			call Mem.Move: pend (pend + pos) (pend_n - pos);
+			pend_n is pend_n - pos;
+		;;
+		if not ok
+			pend_n is 0;
+		;;
+	[end: ok]
+
+	# a segment half come goes (SourceBuffer.abort)
+	[Abort]
+		pend_n is 0;
+	[end]
+
+	[Room: u32 want: 0;]
+		if want <= pend_cap return true;
+		u32 cap: pend_cap * 2;
+		if cap < want
+			cap is want;
+		;;
+		if cap < 65536
+			cap is 65536;
+		;;
+		ptr<u8> grown: new u8[cap];
+		if grown is 0 return false;
+		if pend is not 0
+			call Mem.Copy: grown pend pend_n;
+			free pend;
+		;;
+		pend is grown;
+		pend_cap is cap;
+	[end: true]
+
+	# ---- the initialization segment
+
+	[Init: ptr<u8> d: 0; u32 n: 0;]
+		# mvex's trex: each track's defaults; mehd: how long it all is
+		u64 whole_duration: 0;
+		u32 movie_scale: 0;
+		u32 pos: 0;
+		while (MdSource.Box: d n pos)
+			u32 b: MdSource.body;
+			u32 e: MdSource.end_;
+			if (MdSource.Is: d + pos + 4 'mvhd')
+				if d:b is 1
+					movie_scale is (MdSource.Be32: d + b + 20);
+					whole_duration is (MdSource.Be64: d + b + 24);
+				;;
+				else
+					movie_scale is (MdSource.Be32: d + b + 12);
+					whole_duration is (MdSource.Be32: d + b + 16) as u64;
+				;;
+			;;
+			pos is e;
+		;;
+		pos is 0;
+		while (MdSource.Box: d n pos)
+			u32 b: MdSource.body;
+			u32 e: MdSource.end_;
+			if (MdSource.Is: d + pos + 4 'mvex')
+				u32 q: b;
+				while (MdSource.Box: d e q)
+					u32 qb: MdSource.body;
+					u32 qe: MdSource.end_;
+					if (MdSource.Is: d + q + 4 'mehd')
+						if d:qb is 1
+							whole_duration is (MdSource.Be64: d + qb + 4);
+						;;
+						else
+							whole_duration is (MdSource.Be32: d + qb + 4) as u64;
+						;;
+					;;
+					q is qe;
+				;;
+			;;
+			pos is e;
+		;;
+		# (the movie's length first: a track's own is only used if it hasn't one)
+		if m.duration_us < 0 and whole_duration > 0 and movie_scale > 0
+			m.duration_us is (whole_duration * 1000000 / movie_scale as u64) as i64;
+		;;
+		# the tracks
+		pos is 0;
+		while (MdSource.Box: d n pos)
+			u32 b: MdSource.body;
+			u32 e: MdSource.end_;
+			if (MdSource.Is: d + pos + 4 'trak')
+				if not (Track: d b e) return false;
+			;;
+			pos is e;
+		;;
+		if tracks is 0 return (MdSource.Fail: 'an initialization segment with no track medialib plays');
+		# the trex for each
+		pos is 0;
+		while (MdSource.Box: d n pos)
+			u32 b: MdSource.body;
+			u32 e: MdSource.end_;
+			if (MdSource.Is: d + pos + 4 'mvex')
+				u32 q: b;
+				while (MdSource.Box: d e q)
+					u32 qb: MdSource.body;
+					u32 qe: MdSource.end_;
+					if (MdSource.Is: d + q + 4 'trex')
+						int t: (TrackOf: (MdSource.Be32: d + qb + 4));
+						if t >= 0
+							def_dur:t is (MdSource.Be32: d + qb + 12);
+							def_size:t is (MdSource.Be32: d + qb + 16);
+							def_flags:t is (MdSource.Be32: d + qb + 20);
+						;;
+					;;
+					q is qe;
+				;;
+			;;
+			pos is e;
+		;;
+		if m.duration_us < 0 and whole_duration > 0 and movie_scale > 0
+			m.duration_us is (whole_duration * 1000000 / movie_scale as u64) as i64;
+		;;
+		has_init is true;
+	[end: true]
+
+	[TrackOf: u32 id: 0; : int]
+		while int t: 0; t < tracks; t++;
+			if track_id:t is id return t;
+		;;
+	[end: -1]
+
+	# A trak: what it is (MdMp4's Walk reads its boxes as a whole file's), and if medialib plays it,
+	# the MdMedia's sound or video from now on.
+	[Track: ptr<u8> d: 0; u32 pos: 0; u32 stop: 0;]
+		u32 id: 0;
+		u32 q: pos;
+		while (MdSource.Box: d stop q)
+			u32 qb: MdSource.body;
+			if (MdSource.Is: d + q + 4 'tkhd')
+				if d:qb is 1
+					id is (MdSource.Be32: d + qb + 20);
+				;;
+				else
+					id is (MdSource.Be32: d + qb + 12);
+				;;
+			;;
+			q is MdSource.end_;
+		;;
+		MdMp4.m is m;
+		MdMp4.d is d;
+		MdMp4.n is stop;
+		MdMp4.failed is false;
+		MdMp4.timescale is 0;
+		MdMp4.sound is false;
+		MdMp4.video is false;
+		MdMp4.codec is 0;
+		MdMp4.cfg_at is 0;
+		MdMp4.cfg_len is 0;
+		MdMp4.edit_start is 0;
+		MdMp4.tduration is 0;
+		MdMp4.width is 0;
+		MdMp4.height is 0;
+		MdMp4.rate is 0;
+		MdMp4.channels is 0;
+		call MdMp4.Walk: pos stop;
+		if MdMp4.failed or MdMp4.timescale is 0 or not (MdMedia.Decodes: MdMp4.codec)
+			return true;
+		;;
+		bln audio: MdMp4.sound;
+		if not audio and not MdMp4.video return true;
+		int t: (TrackOf: id);
+		if t < 0
+			if tracks >= 2 return true;
+			t is tracks;
+			tracks++;
+			track_id:t is id;
+		;;
+		track_audio:t is audio;
+		timescale:t is MdMp4.timescale;
+		edit:t is MdMp4.edit_start;
+		# the codec's setup, kept where the store's growing doesn't move it
+		ptr<u8> setup: 0;
+		if MdMp4.cfg_len > 0
+			setup is new u8[MdMp4.cfg_len];
+			if setup is 0 return (MdSource.Fail: 'out of memory for the media');
+			call Mem.Copy: setup d + MdMp4.cfg_at MdMp4.cfg_len;
+		;;
+		if audio
+			if m.has_audio and m.codec is not MdMp4.codec
+				if setup is not 0
+					free setup;
+				;;
+				return (MdSource.Fail: 'a sound codec other than the one before');
+			;;
+			if m.a_priv_own is not 0
+				free m.a_priv_own;
+			;;
+			m.a_priv_own is setup;
+			m.a_priv is setup;
+			m.a_priv_len is MdMp4.cfg_len;
+			m.codec is MdMp4.codec;
+			m.rate is MdMp4.rate;
+			m.channels is MdMp4.channels;
+			if m.codec is MdMedia.CODEC_AAC
+				if m.aac is 0
+					m.aac is (MdAac.New);
+				;;
+				if m.aac is 0 or not (m.aac.Config: m.a_priv m.a_priv_len as int)
+					return (MdSource.Fail: 'an AAC setup medialib can't play');
+				;;
+				m.rate is m.aac.rate;
+				m.channels is m.aac.channels;
+			;;
+			m.has_audio is true;
+			if m.duration_us < 0 and MdMp4.tduration > 0
+				m.duration_us is (MdMp4.tduration * 1000000 / MdMp4.timescale as u64) as i64;
+			;;
+			return true;
+		;;
+		bln other: (m.has_video and (m.v_priv_len is not MdMp4.cfg_len or m.vcodec is not MdMp4.codec or m.width is not MdMp4.width or m.height is not MdMp4.height));
+		if m.has_video and not other and setup is not 0 and m.v_priv is not 0
+			other is not (MdSource.Same: m.v_priv setup MdMp4.cfg_len);
+		;;
+		if m.v_priv_own is not 0
+			free m.v_priv_own;
+		;;
+		m.v_priv_own is setup;
+		m.v_priv is setup;
+		m.v_priv_len is MdMp4.cfg_len;
+		m.vcodec is MdMp4.codec;
+		m.width is MdMp4.width;
+		m.height is MdMp4.height;
+		if other
+			m.vsetup++;
+		;;
+		m.has_video is true;
+		if m.duration_us < 0 and MdMp4.tduration > 0
+			m.duration_us is (MdMp4.tduration * 1000000 / MdMp4.timescale as u64) as i64;
+		;;
+	[end: true]
+
+	# ---- media segments
+
+	# a moof (size bytes at d) and its mdat after it, total bytes in all
+	[Segment: ptr<u8> d: 0; u32 size: 0; u32 total: 0;]
+		u32 at_: (MdSource.Store: m d total);
+		if at_ is 0xFFFFFFFF return (MdSource.Fail: 'out of memory for the media');
+		u32 head: 8;
+		if (MdSource.Be32: d) is 1
+			head is 16;
+		;;
+		u32 data_end: 0;            # where the last traf's samples ended (from the moof's start)
+		u32 pos: head;
+		while (MdSource.Box: d size pos)
+			u32 b: MdSource.body;
+			u32 e: MdSource.end_;
+			if (MdSource.Is: d + pos + 4 'traf')
+				call data_end is Traf: d b e at_ total data_end;
+				if data_end is 0xFFFFFFFF return false;
+			;;
+			pos is e;
+		;;
+	[end: true]
+
+	# one traf: its samples, where they are from the moof's start (at_ in the store); where they end
+	[Traf: ptr<u8> d: 0; u32 pos: 0; u32 stop: 0; u32 at_: 0; u32 total: 0; u32 prev_end: 0; : u32]
+		int t: -1;
+		u32 tf: 0;
+		u32 dur: 0;
+		u32 size: 0;
+		u32 flags: 0;
+		u32 base: prev_end;
+		bln have_dts: false;
+		u64 dts: 0;
+		# tfhd and tfdt first
+		u32 q: pos;
+		while (MdSource.Box: d stop q)
+			u32 b: MdSource.body;
+			if (MdSource.Is: d + q + 4 'tfhd')
+				tf is (MdSource.Be32: d + b) & 0xFFFFFF;
+				t is (TrackOf: (MdSource.Be32: d + b + 4));
+				if t < 0
+					# (a track medialib doesn't play: passed over)
+					return prev_end;
+				;;
+				dur is def_dur:t;
+				size is def_size:t;
+				flags is def_flags:t;
+				u32 f: b + 8;
+				if (tf & 0x1) is not 0
+					# (base_data_offset: in a stream, from the moof)
+					f++ 8;
+					base is 0;
+				;;
+				if (tf & 0x2) is not 0
+					f++ 4;
+				;;
+				if (tf & 0x8) is not 0
+					dur is (MdSource.Be32: d + f);
+					f++ 4;
+				;;
+				if (tf & 0x10) is not 0
+					size is (MdSource.Be32: d + f);
+					f++ 4;
+				;;
+				if (tf & 0x20) is not 0
+					flags is (MdSource.Be32: d + f);
+					f++ 4;
+				;;
+				if (tf & 0x20000) is not 0
+					base is 0;
+				;;
+			;;
+			elif (MdSource.Is: d + q + 4 'tfdt')
+				have_dts is true;
+				if d:b is 1
+					dts is (MdSource.Be64: d + b + 4);
+				;;
+				else
+					dts is (MdSource.Be32: d + b + 4) as u64;
+				;;
+			;;
+			q is MdSource.end_;
+		;;
+		if t < 0 return prev_end;
+		if not have_dts
+			dts is next_dts:t;
+		;;
+		bln audio: track_audio:t;
+		u32 scale: timescale:t;
+		run_n is 0;
+		u32 data: base;
+		i64 lo: 0x7FFFFFFFFFFFFFFF;
+		i64 hi: -9223372036854775807;
+		q is pos;
+		while (MdSource.Box: d stop q)
+			u32 b: MdSource.body;
+			if (MdSource.Is: d + q + 4 'trun')
+				u32 version: d:b;
+				u32 rf: (MdSource.Be32: d + b) & 0xFFFFFF;
+				u32 count: (MdSource.Be32: d + b + 4);
+				u32 f: b + 8;
+				if (rf & 0x1) is not 0
+					data is (base as int + (MdSource.Be32: d + f) as int) as u32;
+					f++ 4;
+				;;
+				u32 first_flags: flags;
+				bln has_first: ((rf & 0x4) is not 0);
+				if has_first
+					first_flags is (MdSource.Be32: d + f);
+					f++ 4;
+				;;
+				u32 per_sample: 0;
+				if (rf & 0x100) is not 0
+					per_sample++ 4;
+				;;
+				if (rf & 0x200) is not 0
+					per_sample++ 4;
+				;;
+				if (rf & 0x400) is not 0
+					per_sample++ 4;
+				;;
+				if (rf & 0x800) is not 0
+					per_sample++ 4;
+				;;
+				if count > 1000000 or f as u64 + count as u64 * per_sample as u64 > MdSource.end_ as u64
+					return (MdSource.FailAt: 'a trun longer than its box');
+				;;
+				while u32 i: 0; i < count; i++;
+					u32 sd: dur;
+					u32 ss: size;
+					u32 sf: flags;
+					if i is 0 and has_first
+						sf is first_flags;
+					;;
+					int cto: 0;
+					if (rf & 0x100) is not 0
+						sd is (MdSource.Be32: d + f);
+						f++ 4;
+					;;
+					if (rf & 0x200) is not 0
+						ss is (MdSource.Be32: d + f);
+						f++ 4;
+					;;
+					if (rf & 0x400) is not 0
+						sf is (MdSource.Be32: d + f);
+						f++ 4;
+					;;
+					if (rf & 0x800) is not 0
+						# (version 0's are unsigned, but one past 2^31 is meant less than 0, as
+						# version 1's are)
+						cto is (MdSource.Be32: d + f) as int;
+						f++ 4;
+					;;
+					if data as u64 + ss as u64 > total as u64
+						return (MdSource.FailAt: 'a sample past its mdat');
+					;;
+					i64 pts: dts as i64 + cto as i64 - edit:t;
+					i64 us: pts * 1000000 / scale as i64 + offset_us;
+					i64 until: (pts + sd as i64) * 1000000 / scale as i64 + offset_us;
+					u32 kflags: 0;
+					if audio or (sf & 0x10000) is 0
+						kflags is MdMedia.KEY;
+					;;
+					if not (Put: at_ + data ss us kflags)
+						return (MdSource.FailAt: 'out of memory for the packets');
+					;;
+					if us < lo
+						lo is us;
+					;;
+					if until > hi
+						hi is until;
+					;;
+					data++ ss;
+					dts++ sd as u64;
+				;;
+			;;
+			q is MdSource.end_;
+		;;
+		next_dts:t is dts;
+		if run_n > 0
+			call Splice: audio lo hi;
+			call AddRange: t lo hi;
+			call Mine;
+		;;
+	[end: data]
+
+	[Put: u32 pos: 0; u32 size: 0; i64 us: 0; u32 flags: 0;]
+		if run_n >= run_cap
+			u32 cap: run_cap * 2;
+			if cap < 256
+				cap is 256;
+			;;
+			ptr<MdPacket> grown: new MdPacket[cap];
+			if grown is 0 return false;
+			if run is not 0
+				call Mem.Copy: grown as ptr<u8> run as ptr<u8> run_n * sizeof MdPacket;
+				free run;
+			;;
+			run is grown;
+			run_cap is cap;
+		;;
+		ptr<MdPacket> p: run + run_n * sizeof MdPacket;
+		p.pos is pos;
+		p.size is size;
+		p.us is us;
+		p.flags is flags;
+		run_n++;
+	[end: true]
+
+	# The segment's packets (run) into the MdMedia's list, in decode order: after what's there, or
+	# where what's there for the same time (from lo to hi) was, which goes (for video, on to the next
+	# key frame, which what follows can be decoded from).
+	[Splice: bln audio: false; i64 lo: 0; i64 hi: 0;]
+		ptr<MdPacket> list: m.vpackets;
+		u32 count: m.vcount;
+		if audio
+			list is m.packets;
+			count is m.packet_count;
+		;;
+		# where it goes: the first packet at lo or after
+		u32 from: count;
+		u32 i: 0;
+		while i < count
+			ptr<MdPacket> p: list + i * sizeof MdPacket;
+			if p.us >= lo
+				from is i;
+				break;
+			;;
+			i++;
+		;;
+		# (video: from the key frame that one depends on, at lo or after)
+		u32 to: from;
+		while to < count
+			ptr<MdPacket> p: list + to * sizeof MdPacket;
+			if p.us >= hi
+				if audio or (p.flags & MdMedia.KEY) is not 0
+					break;
+				;;
+			;;
+			to++;
+		;;
+		u32 removed: to - from;
+		u32 added: run_n;
+		u32 now: count - removed + added;
+		# room for them all
+		u32 cap: m.vcap;
+		if audio
+			cap is m.packet_cap;
+		;;
+		if now > cap
+			u32 room: cap * 2;
+			if room < now
+				room is now;
+			;;
+			if room < 256
+				room is 256;
+			;;
+			ptr<MdPacket> grown: new MdPacket[room];
+			if grown is 0
+				throw 'out of memory for the packets';
+			;;
+			if list is not 0
+				call Mem.Copy: grown as ptr<u8> list as ptr<u8> count * sizeof MdPacket;
+				free list;
+			;;
+			list is grown;
+			cap is room;
+		;;
+		if to < count
+			call Mem.Move: (list + (from + added) * sizeof MdPacket) as ptr<u8> (list + to * sizeof MdPacket) as ptr<u8> (count - to) * sizeof MdPacket;
+		;;
+		call Mem.Copy: (list + from * sizeof MdPacket) as ptr<u8> run as ptr<u8> added * sizeof MdPacket;
+		if audio
+			m.packets is list;
+			m.packet_cap is cap;
+			m.packet_count is now;
+			if from < m.achanged
+				m.achanged is from;
+			;;
+		;;
+		else
+			m.vpackets is list;
+			m.vcap is cap;
+			m.vcount is now;
+			if from < m.vchanged
+				m.vchanged is from;
+			;;
+		;;
+	[end]
+
+	# ---- what it has (buffered)
+
+	# lo to hi into track t's times, joined with any it touches (or nearly: gaps of a tenth of a
+	# second and less, as players pass over)
+	[AddRange: int t: 0; i64 lo: 0; i64 hi: 0;]
+		int base: t * 32;
+		int n: tranges:t;
+		# the ones it joins go, and it takes in their ends
+		int k: 0;
+		int w: 0;
+		while k < n
+			i64 s: tstarts:(base + k);
+			i64 e: tends:(base + k);
+			if s <= hi + 100000 and e >= lo - 100000
+				if s < lo
+					lo is s;
+				;;
+				if e > hi
+					hi is e;
+				;;
+			;;
+			else
+				tstarts:(base + w) is s;
+				tends:(base + w) is e;
+				w++;
+			;;
+			k++;
+		;;
+		n is w;
+		# in its place in order
+		int at_: n;
+		while int j: 0; j < n; j++;
+			if tstarts:(base + j) > lo
+				at_ is j;
+				break;
+			;;
+		;;
+		if n >= 32
+			# (too many: the last goes)
+			n is 31;
+			if at_ > n
+				at_ is n;
+			;;
+		;;
+		int j: n;
+		while j > at_
+			tstarts:(base + j) is tstarts:(base + j - 1);
+			tends:(base + j) is tends:(base + j - 1);
+			j--;
+		;;
+		tstarts:(base + at_) is lo;
+		tends:(base + at_) is hi;
+		tranges:t is n + 1;
+	[end]
+
+	# the source's times: where all its tracks have them
+	[Mine]
+		ranges is 0;
+		if tracks is 0 return;
+		int n0: tranges:0;
+		while int i: 0; i < n0 and ranges < 32; i++;
+			i64 s: tstarts:i;
+			i64 e: tends:i;
+			if tracks > 1
+				# (the second track's that overlap it)
+				while int j: 0; j < tranges:1 and ranges < 32; j++;
+					i64 s2: tstarts:(32 + j);
+					i64 e2: tends:(32 + j);
+					i64 a: s;
+					if s2 > a
+						a is s2;
+					;;
+					i64 b: e;
+					if e2 < b
+						b is e2;
+					;;
+					if b > a
+						starts:ranges is a;
+						ends:ranges is b;
+						ranges++;
+					;;
+				;;
+			;;
+			else
+				starts:ranges is s;
+				ends:ranges is e;
+				ranges++;
+			;;
+		;;
+	[end]
+
+	# SourceBuffer.remove: the packets from from_us to to_us go (video's on to its next key frame),
+	# and the times
+	[Remove: i64 from_us: 0; i64 to_us: 0;]
+		while int t: 0; t < tracks; t++;
+			bln audio: track_audio:t;
+			ptr<MdPacket> list: m.vpackets;
+			u32 count: m.vcount;
+			if audio
+				list is m.packets;
+				count is m.packet_count;
+			;;
+			u32 w: 0;
+			u32 first: 0xFFFFFFFF;
+			bln dropping: false;
+			i64 dropped_to: to_us;
+			while u32 i: 0; i < count; i++;
+				ptr<MdPacket> p: list + i * sizeof MdPacket;
+				bln key: (audio or (p.flags & MdMedia.KEY) is not 0);
+				if p.us >= from_us and p.us < to_us
+					dropping is true;
+				;;
+				elif dropping and key
+					# (what's there again starts with it: its earliest picture, which may be one
+					# decoded after it)
+					dropping is false;
+					i64 back: p.us;
+					u32 j: i + 1;
+					while j < count
+						ptr<MdPacket> q: list + j * sizeof MdPacket;
+						if not audio and (q.flags & MdMedia.KEY) is not 0
+							break;
+						;;
+						if audio
+							break;
+						;;
+						if q.us < back
+							back is q.us;
+						;;
+						j++;
+					;;
+					if back > dropped_to
+						dropped_to is back;
+					;;
+				;;
+				elif dropping and p.us >= to_us
+					# (frames up to the next key frame depend on what went)
+					if p.us > dropped_to
+						dropped_to is p.us;
+					;;
+				;;
+				if dropping
+					if i < first
+						first is i;
+					;;
+				;;
+				else
+					if w is not i
+						call Mem.Copy: (list + w * sizeof MdPacket) as ptr<u8> p as ptr<u8> sizeof MdPacket;
+					;;
+					w++;
+				;;
+			;;
+			if audio
+				m.packet_count is w;
+				if first < m.achanged
+					m.achanged is first;
+				;;
+			;;
+			else
+				m.vcount is w;
+				if first < m.vchanged
+					m.vchanged is first;
+				;;
+			;;
+			call Cut: t from_us dropped_to;
+		;;
+		call Mine;
+	[end]
+
+	# track t's times without from_us to to_us
+	[Cut: int t: 0; i64 from_us: 0; i64 to_us: 0;]
+		int base: t * 32;
+		int n: tranges:t;
+		i64 s2[32];
+		i64 e2[32];
+		int w: 0;
+		while int k: 0; k < n; k++;
+			i64 s: tstarts:(base + k);
+			i64 e: tends:(base + k);
+			if e <= from_us or s >= to_us
+				s2:w is s;
+				e2:w is e;
+				w++;
+				continue;
+			;;
+			if s < from_us and w < 32
+				s2:w is s;
+				e2:w is from_us;
+				w++;
+			;;
+			if e > to_us and w < 32
+				s2:w is to_us;
+				e2:w is e;
+				w++;
+			;;
+		;;
+		while int k: 0; k < w; k++;
+			tstarts:(base + k) is s2:k;
+			tends:(base + k) is e2:k;
+		;;
+		tranges:t is w;
+	[end]
+}
+
+phi.MdSource:Library
+{
+	# an MdMedia for sources to fill: nothing in it yet, its length not known
+	[Media: : ptr<MdMedia>]
+		call MdMp3Math.Start;
+		ptr<MdMedia> m: new MdMedia;
+		if m is 0 return 0 as ptr<MdMedia>;
+		call Mem.Fill: m as ptr<u8> 0 sizeof MdMedia;
+		m.format is MdMedia.MP4;
+		m.growing is true;
+		m.duration_us is -1;
+		m.total is -1;
+		m.achanged is 0xFFFFFFFF;
+		m.vchanged is 0xFFFFFFFF;
+	[end: m]
+
+	[New: ptr<MdMedia> m: 0; : ptr<MdSource>]
+		ptr<MdSource> s: new MdSource;
+		if s is 0 return 0 as ptr<MdSource>;
+		call Mem.Fill: s as ptr<u8> 0 sizeof MdSource;
+		s.m is m;
+	[end: s]
+
+	[Free: ptr<MdSource> s: 0;]
+		if s is 0 return;
+		if s.pend is not 0
+			free s.pend;
+		;;
+		if s.run is not 0
+			free s.run;
+		;;
+		free s;
+	[end]
+
+	# n bytes at src onto the end of m's store: where they went, or 0xFFFFFFFF
+	[Store: ptr<MdMedia> m: 0; ptr<u8> src: 0; u32 n: 0; : u32]
+		if m.length as u64 + n as u64 > 0xF0000000 return 0xFFFFFFFF;
+		u32 want: m.length + n;
+		if want > m.own_cap
+			u32 cap: m.own_cap * 2;
+			if cap < want
+				cap is want;
+			;;
+			if cap < 1048576
+				cap is 1048576;
+			;;
+			ptr<u8> grown: new u8[cap];
+			if grown is 0 return 0xFFFFFFFF;
+			if m.own is not 0
+				call Mem.Copy: grown m.own m.length;
+				free m.own;
+			;;
+			m.own is grown;
+			m.own_cap is cap;
+			m.data is grown;
+		;;
+		u32 at_: m.length;
+		call Mem.Copy: m.own + at_ src n;
+		m.length is want;
+	[end: at_]
+
+	[Fail: ptr<u8> why: 0;]
+		MdMedia.error is why;
+	[end: false]
+
+	# (for a function whose answer is a place: 0xFFFFFFFF)
+	[FailAt: ptr<u8> why: 0; : u32]
+		MdMedia.error is why;
+	[end: 0xFFFFFFFF]
+
+	# a box at pos within n bytes of d: its body's start in body, its end in end_
+	u32 body: 0;
+	u32 end_: 0;
+	[Box: ptr<u8> d: 0; u32 n: 0; u32 pos: 0;]
+		if pos + 8 > n return false;
+		u64 size: (Be32: d + pos) as u64;
+		u32 head: 8;
+		if size is 1
+			if pos + 16 > n return false;
+			size is (Be64: d + pos + 8);
+			head is 16;
+		;;
+		elif size is 0
+			size is (n - pos) as u64;
+		;;
+		if size < head as u64 or pos as u64 + size > n as u64 return false;
+		body is pos + head;
+		end_ is pos + size as u32;
+	[end: true]
+
+	[Be32: ptr<u8> p: 0; : u32]
+	[end: ((p:0 as u32) << 24) | ((p:1 as u32) << 16) | ((p:2 as u32) << 8) | (p:3 as u32)]
+
+	[Be64: ptr<u8> p: 0; : u64]
+	[end: ((Be32: p) as u64 << 32) | (Be32: p + 4) as u64]
+
+	[Is: ptr<u8> p: 0; ptr<u8> text: 0;]
+		while int i: 0; i < 4; i++;
+			if p:i is not text:i return false;
+		;;
+	[end: true]
+
+	# the top-level boxes passed over (Chrome's MP4 parser takes these; any other is an error)
+	[Skipped: ptr<u8> t: 0;]
+		if (Is: t 'ftyp') or (Is: t 'styp') or (Is: t 'sidx') or (Is: t 'ssix') or (Is: t 'free') or (Is: t 'skip') return true;
+		if (Is: t 'emsg') or (Is: t 'prft') or (Is: t 'pdin') or (Is: t 'uuid') or (Is: t 'mdat') or (Is: t 'meta') return true;
+	[end: (Is: t 'wide') or (Is: t 'mfra')]
+
+	[Same: ptr<u8> a: 0; ptr<u8> b: 0; u32 n: 0;]
+		while u32 i: 0; i < n; i++;
+			if a:i is not b:i return false;
+		;;
+	[end: true]
+}

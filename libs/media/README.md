@@ -51,8 +51,12 @@ transforms, scaling matrices, long-term references, several slices to a picture 
 make none of these).
 
 Not yet: Opus, VP9, AV1, FLAC; H.264's interlacing (fields, MBAFF), 4:2:2, 4:4:4 and more than 8 bits,
-and Baseline's slice groups (FMO); HE-AAC's SBR and PS (it plays its core, at half its rate);
-fragmented MP4.
+and Baseline's slice groups (FMO); HE-AAC's SBR and PS (it plays its core, at half its rate).
+
+Fragmented MP4 (`MdSource`, for Media Source Extensions): `test_media` appends `flower.mp4` made
+into a video source and a sound source (`tools/media/fragment_mp4.py`) in pieces that don't fall on
+boxes, the two in turn: every picture is the whole file's reference's, every sound sample the whole
+file's. Not yet: the store keeps what's removed; WebM sources.
 
 ## API
 
@@ -73,6 +77,11 @@ fragmented MP4.
 | `v.Peek` → / `v.Take` → | Whether a picture is ready (shown at `v.ahead_us`); taking it: `v.out_y`, `out_u`, `out_v`, rows `v.ys` and `v.uvs` apart, `v.w` by `v.h`, shown at `v.us`, good until the next `Decode`. Pictures come in the order they're shown |
 | `v.Flush` / `v.Reset` | After the last packet (what the decoder holds back is ready) / before a seek (it goes on from a key frame) |
 | `v.ToArgb: pixels` | The picture taken as `0xAARRGGBB`, by the stream's colours (BT.709 or BT.601, video or full range) |
+| `MdSource.Media` → | An `MdMedia` for Media Source: nothing in it until its sources have had bytes. Its packets are in a store that grows (`m.data` moves: keep places, not pointers); `m.achanged` and `m.vchanged` are the first sound and video packets put in or taken out since a player last set them to `0xFFFFFFFF`, and `m.vsetup` goes up when the video's setup changes |
+| `MdSource.New: m` → / `MdSource.Free: s` | One source of `m`'s bytes (a SourceBuffer): fragmented MP4 |
+| `s.Append: bytes n` → | Bytes that came, in any pieces: whole initialization segments (`moov`) and media segments (`moof` and its `mdat`) are taken as they're done; false if they can't be played (`MdMedia.error`). A segment for times already there takes their place |
+| `s.ranges`, `s.starts:i`, `s.ends:i` | What it has, in microseconds, in order (SourceBuffer.buffered) |
+| `s.Remove: from_us to_us` / `s.Abort` / `s.offset_us` | SourceBuffer's `remove` (video's on to its next key frame), `abort` (a part segment goes), `timestampOffset` |
 | `MdH264.New` → / `d.Configure: avcc length` → / `d.Decode: sample length us` → / `d.Take` → | An H.264 decoder by itself (no avcC: Annex B start codes) |
 | `MdMp3.New` → / `d.Frame: data length` → | An MP3 decoder by itself: one frame to `d.pcm` (`d.channels` interleaved, `d.rate`) |
 
@@ -101,5 +110,6 @@ may change.
   contexts, ranges and states, the scans, normAdjust, the loop filter's alpha, beta and tc0, the
   default scaling lists) from openh264 (Cisco, BSD 2-clause) by `tools/media/h264_tables.py`, which
   checks each against values the standard gives.
-- `tests/media`: MDN's CC0 example files (`flower.webm`, `flower.mp4`, `t-rex-roar.mp3`), a CC0 recording from
+- `tests/media`: MDN's CC0 example files (`flower.webm`, `flower.mp4` and its fragmented
+  `flower.video.mp4` and `flower.audio.mp4`, `t-rex-roar.mp3`), a CC0 recording from
   Wikimedia Commons (`philosophy.oga`), and an AAC clip made here (`tools/media/make_aac_test.py`).
