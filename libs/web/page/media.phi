@@ -56,6 +56,13 @@ struct.PageMediaEl
 	int pic_h;
 	u32 pic_version;
 	i64 pic_us;                 # when the picture is from
+	# Media Source (page/mse.phi): the MediaSource it plays, or 0
+	int mse;
+	bln stalled;                # playing, but what comes next hasn't come: the clock waits
+	bln loaded_once;            # loadeddata has fired
+	u32 vsetup;                 # the video setup its decoder was made for
+	int error_due;              # an error endOfStream gave, for the next turn
+	bln duration_due;           # durationchange, next turn
 }
 
 phi.PageMedia:Library
@@ -105,6 +112,10 @@ phi.PageMedia:Library
 			call Drop: els:i;
 			free els:i;
 		;;
+		# (the MediaSources of the page that's going: PageMse keeps them by page itself)
+		if owner is not 0 and PageMse.owner is owner
+			call PageMse.Forget;
+		;;
 		count is 0;
 		owner is 0;
 		pend_n is 0;
@@ -125,10 +136,18 @@ phi.PageMedia:Library
 		e.pic_h is 0;
 		e.pic_version++;
 		e.vnext is 0;
+		if e.mse is not 0
+			# (a MediaSource's MdMedia is its own: it's let go of, and the source closes)
+			call PageMse.Detach: e.mse;
+			e.mse is 0;
+			e.m is 0;
+		;;
 		if e.m is not 0
 			call MdMedia.Close: e.m;
 			e.m is 0;
 		;;
+		e.stalled is false;
+		e.loaded_once is false;
 		if e.bytes is not 0
 			free e.bytes;
 			e.bytes is 0;
@@ -151,7 +170,13 @@ phi.PageMedia:Library
 			seen_version is p.doc.media_version;
 			call Scan: p;
 		;;
+		call PageMse.Pump: p;
 		if count is 0 return;
+		while int i: 0; i < count; i++;
+			if els:i.mse is not 0
+				call Progress: p els:i;
+			;;
+		;;
 		call Mix: p;
 		while int i: 0; i < count; i++;
 			call Advance: p els:i;
@@ -267,6 +292,15 @@ phi.PageMedia:Library
 		e.network is 2;
 		e.src is (WlText.Dup: e.asked_src (WlText.LenZ: e.asked_src) + 1);
 		call Page.FireNode: p e.node 'loadstart';
+		# a MediaSource's URL: it's attached, not fetched (it says sourceopen, and its data comes
+		# as the script appends it)
+		ptr<PageMseSource> ms: (PageMse.ForUrl: p e.src);
+		if ms is not 0
+			call PageMse.Attach: ms e.node;
+			e.mse is ms.id;
+			e.m is ms.m;
+			return;
+		;;
 		e.req is (Page.Request: p e.src (WlText.LenZ: e.src) PageLoad.MEDIA e.node 0 0 0);
 	[end]
 
@@ -356,11 +390,14 @@ phi.PageMedia:Library
 		e.paused is false;
 		changes++;
 		call Page.FireNode: p e.node 'play';
-		if e.m is not 0
+		if e.m is not 0 and (e.mse is 0 or e.ready >= 3)
 			call Start: p e;
 			call Page.FireNode: p e.node 'playing';
 		;;
 		else
+			if e.mse is not 0
+				e.stalled is true;
+			;;
 			call Page.FireNode: p e.node 'waiting';
 		;;
 	[end]
@@ -369,6 +406,7 @@ phi.PageMedia:Library
 		if e.paused return;
 		e.pos_us is (Now: p e);
 		e.paused is true;
+		e.stalled is false;
 		changes++;
 		call Page.FireNode: p e.node 'timeupdate';
 		call Page.FireNode: p e.node 'pause';
@@ -403,6 +441,14 @@ phi.PageMedia:Library
 		e.pos_us is (seconds * 1000000.0) as i64;
 		e.ended is false;
 		call Page.FireNode: p e.node 'seeking';
+		if e.mse is not 0 and (PageMse.Ahead: e.mse e.pos_us) < 0
+			# (what's there isn't: it's seeking until it comes)
+			e.seeking is true;
+			if e.ready > 1
+				e.ready is 1;
+			;;
+			return;
+		;;
 		if e.vdec is not 0
 			call SeekPictures: p e e.pos_us;
 		;;
@@ -415,7 +461,7 @@ phi.PageMedia:Library
 
 	# where it is now, in microseconds
 	[Now: ptr<Page> p: 0; ptr<PageMediaEl> e: 0; : i64]
-		if e.paused or e.ended return e.pos_us;
+		if e.paused or e.ended or e.stalled or e.seeking return e.pos_us;
 		i64 t: e.pos_us;
 		if e.audible
 			int dev_rate: (p.host.audio_rate: p);
@@ -437,7 +483,7 @@ phi.PageMedia:Library
 				t++ (ms * 1000.0) as i64;
 			;;
 		;;
-		if e.duration > 0.0
+		if e.duration > 0.0 and e.duration < 1.0e12
 			i64 most: (e.duration * 1000000.0) as i64;
 			if t > most
 				t is most;
@@ -474,7 +520,7 @@ phi.PageMedia:Library
 		bln any: false;
 		while int i: 0; i < count; i++;
 			ptr<PageMediaEl> e: els:i;
-			if e.audible and not e.paused and not e.ended and not e.source_done
+			if e.audible and not e.paused and not e.ended and not e.source_done and not e.stalled and not e.seeking
 				any is true;
 			;;
 		;;
@@ -490,7 +536,7 @@ phi.PageMedia:Library
 			int made: 0;
 			while int i: 0; i < count; i++;
 				ptr<PageMediaEl> e: els:i;
-				if e.audible and not e.paused and not e.ended and not e.source_done
+				if e.audible and not e.paused and not e.ended and not e.source_done and not e.stalled and not e.seeking
 					int got: (Into: e n dev_rate);
 					if got > made
 						made is got;
@@ -517,7 +563,7 @@ phi.PageMedia:Library
 	[Counted: int taken: 0;]
 		while int i: 0; i < count; i++;
 			ptr<PageMediaEl> e: els:i;
-			if e.audible and not e.paused and not e.ended
+			if e.audible and not e.paused and not e.ended and not e.stalled and not e.seeking
 				e.dev_written++ taken as i64;
 			;;
 		;;
@@ -581,7 +627,7 @@ phi.PageMedia:Library
 
 	# the clock's events: timeupdate four times a second, and the end
 	[Advance: ptr<Page> p: 0; ptr<PageMediaEl> e: 0;]
-		if e.paused or e.ended or e.m is 0 return;
+		if e.paused or e.ended or e.m is 0 or e.stalled or e.seeking return;
 		i64 t: (Now: p e);
 		if e.vdec is not 0
 			call Pictures: p e t;
@@ -597,8 +643,15 @@ phi.PageMedia:Library
 				at_end is e.dev_written <= queued as i64 or queued is 0;
 			;;
 		;;
+		elif e.mse is not 0
+			# (a MediaSource ends when the script has said so and what it gave has played)
+			at_end is ((PageMse.Ended: e.mse) and (PageMse.Ahead: e.mse t) <= 0);
+		;;
 		elif e.duration > 0.0 and t >= (e.duration * 1000000.0) as i64
 			at_end is true;
+		;;
+		if e.mse is not 0 and not (PageMse.Ended: e.mse)
+			at_end is false;
 		;;
 		if at_end
 			if (Dom.AttrValue: e.node 'loop') is not 0
@@ -608,7 +661,10 @@ phi.PageMedia:Library
 				call Page.FireNode: p e.node 'seeked';
 				return;
 			;;
-			e.pos_us is (e.duration * 1000000.0) as i64;
+			e.pos_us is t;
+			if e.duration > 0.0 and e.duration < 1.0e12
+				e.pos_us is (e.duration * 1000000.0) as i64;
+			;;
 			e.ended is true;
 			e.paused is true;
 			changes++;
@@ -641,7 +697,7 @@ phi.PageMedia:Library
 		ptr<PageMediaEl> e: (Of: p n);
 		if e is 0 return JsV.UNDEF;
 		if what is 0
-			ptr<JsObj> a: (Js.NewArray: 14);
+			ptr<JsObj> a: (Js.NewArray: 15);
 			call Js.ArrayPush: a (JsV.Bool: e.paused);
 			call Js.ArrayPush: a (JsV.Bool: e.ended);
 			call Js.ArrayPush: a (JsV.Bool: e.seeking);
@@ -667,6 +723,7 @@ phi.PageMedia:Library
 			call Js.ArrayPush: a (JsV.Num: e.volume);
 			call Js.ArrayPush: a (JsV.Bool: e.muted);
 			call Js.ArrayPush: a (JsV.Num: e.rate);
+			call Js.ArrayPush: a (JsV.Int: e.mse);
 			return (JsV.Obj: a);
 		;;
 		if what is 1
@@ -718,6 +775,174 @@ phi.PageMedia:Library
 			;;
 		;;
 	[end: JsV.UNDEF]
+
+	# ---- Media Source (page/mse.phi)
+
+	# what the MediaSource has, followed each turn: its metadata once every SourceBuffer has had its
+	# initialization segment; how ready it is from how much there is from now on (playing waits
+	# while there's none, and goes on when it comes); a seek done when what it's to has come; the
+	# decoders put back where they were when packets came or went before where they'd got to
+	[Progress: ptr<Page> p: 0; ptr<PageMediaEl> e: 0;]
+		ptr<PageMseSource> s: (PageMse.Source: e.mse);
+		if s is 0 or e.m is 0 return;
+		if e.error_due is not 0
+			int code: e.error_due;
+			e.error_due is 0;
+			# (one it can't play is let go of; one that broke stops where it is)
+			if code is 4
+				call Fail: p e 4;
+				return;
+			;;
+			e.error is code;
+			call Page.FireNode: p e.node 'error';
+		;;
+		ptr<MdMedia> m: e.m;
+		if e.ready is 0
+			if not (PageMse.AllInit: e.mse) return;
+			if s.duration is not s.duration
+				# (an initialization segment that doesn't say: the stream's length isn't known)
+				s.duration is 1.0 / 0.0;
+				if m.duration_us > 0
+					s.duration is (m.duration_us as f64) / 1000000.0;
+				;;
+			;;
+			e.duration is s.duration;
+			if m.has_video
+				e.vdec is (MdVideo.Open: m);
+				e.vsetup is m.vsetup;
+			;;
+			m.achanged is 0xFFFFFFFF;
+			m.vchanged is 0xFFFFFFFF;
+			e.ready is 1;
+			call Page.FireNode: p e.node 'durationchange';
+			call Page.FireNode: p e.node 'loadedmetadata';
+			if m.has_video
+				call Page.Invalidate: p;
+			;;
+		;;
+		if s.duration is s.duration and s.duration is not e.duration
+			e.duration is s.duration;
+			e.duration_due is true;
+		;;
+		if e.duration_due
+			e.duration_due is false;
+			call Page.FireNode: p e.node 'durationchange';
+		;;
+		if m.has_video and (e.vdec is 0 or m.vsetup is not e.vsetup)
+			# (another setup: another decoder, from the key frame before now)
+			if e.vdec is not 0
+				call MdVideo.Free: e.vdec;
+			;;
+			e.vdec is (MdVideo.Open: m);
+			e.vsetup is m.vsetup;
+			m.vchanged is 0;
+		;;
+		i64 t: (Now: p e);
+		if m.vchanged is not 0xFFFFFFFF
+			if e.vdec is not 0 and m.vchanged < e.vnext
+				call SeekPictures: p e t;
+			;;
+			m.vchanged is 0xFFFFFFFF;
+		;;
+		if m.achanged is not 0xFFFFFFFF
+			if m.achanged < m.next
+				call m.SeekAudio: t;
+				e.pcm_at is 0;
+				m.frames is 0;
+			;;
+			e.source_done is false;
+			m.achanged is 0xFFFFFFFF;
+		;;
+		bln ended: (PageMse.Ended: e.mse);
+		i64 ahead: (PageMse.Ahead: e.mse t);
+		if e.seeking
+			if ahead < 0 and not ended return;
+			e.seeking is false;
+			if e.vdec is not 0
+				call SeekPictures: p e e.pos_us;
+			;;
+			if not e.paused
+				call Start: p e;
+			;;
+			call Page.FireNode: p e.node 'timeupdate';
+			call Page.FireNode: p e.node 'seeked';
+		;;
+		int want: 1;
+		if ended
+			want is 4;
+		;;
+		elif ahead >= 2000000
+			want is 4;
+		;;
+		elif ahead >= 300000
+			want is 3;
+		;;
+		elif ahead >= 0
+			want is 2;
+		;;
+		if want >= 2 and not e.loaded_once
+			e.loaded_once is true;
+			if e.vdec is not 0 and e.pic is 0
+				call Pictures: p e t;
+			;;
+			call Page.FireNode: p e.node 'loadeddata';
+		;;
+		int was: e.ready;
+		e.ready is want;
+		if want >= 3 and was < 3
+			call Page.FireNode: p e.node 'canplay';
+			if not e.paused and e.stalled
+				e.stalled is false;
+				call Start: p e;
+				changes++;
+				call Page.FireNode: p e.node 'playing';
+			;;
+			if not e.autoplay_done and (Dom.AttrValue: e.node 'autoplay') is not 0
+				e.autoplay_done is true;
+				if e.muted or not m.has_audio
+					call Play: p e;
+				;;
+			;;
+		;;
+		if want >= 4 and was < 4
+			call Page.FireNode: p e.node 'canplaythrough';
+		;;
+		if want < 3 and not e.paused and not e.stalled and not e.ended
+			# (it's run out: the clock waits where it is)
+			e.pos_us is t;
+			e.stalled is true;
+			changes++;
+			call Page.FireNode: p e.node 'waiting';
+		;;
+	[end]
+
+	# (page/mse.phi: a MediaSource attached to n has had data, or its duration set: Progress
+	# follows it, next turn)
+	[Grown: ptr<Page> p: 0; ptr<DomNode> n: 0;]
+		changes++;
+	[end]
+
+	# (the duration's the element's at once; durationchange fires next turn)
+	[SourceDuration: ptr<Page> p: 0; ptr<DomNode> n: 0; f64 seconds: 0.0;]
+		ptr<PageMediaEl> e: (Find: p n);
+		if e is 0 or e.ready is 0 return;
+		if seconds is not e.duration
+			e.duration is seconds;
+			e.duration_due is true;
+		;;
+		changes++;
+	[end]
+
+	# (page/mse.phi: endOfStream with an error: the element's, next turn)
+	[SourceError: ptr<Page> p: 0; ptr<DomNode> n: 0; int code: 0;]
+		ptr<PageMediaEl> e: (Find: p n);
+		if e is 0 return;
+		if e.ready is 0
+			code is 4;
+		;;
+		e.error_due is code;
+		changes++;
+	[end]
 
 	# ---- video
 
@@ -775,6 +1000,8 @@ phi.PageMedia:Library
 				return;
 			;;
 			if e.vnext >= m.vcount
+				# (a MediaSource's next packets haven't come yet: the decoder keeps what it has)
+				if e.mse is not 0 and not (PageMse.Ended: e.mse) return;
 				if e.vflushed return;
 				call v.Flush;
 				e.vflushed is true;

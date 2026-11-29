@@ -807,7 +807,14 @@ phi.PageNet:Library
 				head is '';
 			;;
 			call Js.Define: resp 'headers' (Js.NewStringZ: head) JsObjs.E;
-			call JsObjs.DefineValue: resp (JsStrs.InternZ: '%body') as ptr<u8> (Js.NewString: bytes n) JsObjs.W;
+			# (its bytes as they came: text() decodes them, arrayBuffer() copies them; a string made
+			# of them at once would have changed what isn't UTF-8)
+			ptr<JsObj> kept: (JsTyped.NewBuffer: n as f64 JsRt.P.arraybuffer);
+			u64 kv: (JsV.Obj: kept);
+			if n > 0
+				call Mem.Copy: (JsTyped.BytesOf: kv) bytes n;
+			;;
+			call JsObjs.DefineValue: resp (JsStrs.InternZ: '%body') as ptr<u8> kv JsObjs.W;
 			call Js.Push: (JsV.Obj: resp);
 			call Js.Call: a JsV.UNDEF 1;
 			return;
@@ -829,7 +836,8 @@ phi.PageNet:Library
 	[end: (JsVm.Call1: r pc.value v)]
 
 	[ResponseText: ptr<u64> args: 0; int argc: 0;]
-	[end: (Resolved: (Body: args))]
+		u64 bv: (Body: args);
+	[end: (Resolved: (Js.NewString: (JsTyped.BytesOf: bv) (JsTyped.BytesLen: bv) as u32))]
 
 	[ResponseJson: ptr<u64> args: 0; int argc: 0;]
 		u64 text: (Body: args);
@@ -838,11 +846,12 @@ phi.PageNet:Library
 	[end: (Resolved: (JsVm.Call1: parse j.value text))]
 
 	[ResponseBuffer: ptr<u64> args: 0; int argc: 0;]
-		ptr<JsStr> s: (JsStrs.Flat: (JsV.AsStr: (Body: args)));
-		ptr<JsObj> b: (JsTyped.NewBuffer: s.bytes as f64 JsRt.P.arraybuffer);
+		u64 kept: (Body: args);
+		u32 n: (JsTyped.BytesLen: kept) as u32;
+		ptr<JsObj> b: (JsTyped.NewBuffer: n as f64 JsRt.P.arraybuffer);
 		u64 bv: (JsV.Obj: b);
-		if s.bytes > 0
-			call Mem.Copy: (JsTyped.BytesOf: bv) s.data s.bytes;
+		if n > 0
+			call Mem.Copy: (JsTyped.BytesOf: bv) (JsTyped.BytesOf: kept) n;
 		;;
 	[end: (Resolved: bv)]
 }

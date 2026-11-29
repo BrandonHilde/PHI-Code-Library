@@ -1,0 +1,102 @@
+<!doctype html><meta charset=utf-8><title>mse</title>
+<!-- Media Source Extensions, checked against Brave: MDN's flower.mp4 as two fragmented sources (a
+     video one and a sound one, medialib's tests/media/flower.video.mp4 and flower.audio.mp4, served
+     here under media/), appended in pieces, ended, played to the end, then a removal, and bytes that
+     aren't media in another MediaSource. -->
+<video id=v muted></video><video id=w muted></video>
+<script>
+window.__log = [];
+function L(s) { __log.push(s); console.log(s); }
+function R(r) { var s = []; for (var i = 0; i < r.length; i++) s.push(r.start(i).toFixed(2) + "-" + r.end(i).toFixed(2)); return "[" + s.join(" ") + "]"; }
+var types = ['video/mp4; codecs="avc1.64001f"', 'video/mp4; codecs="avc1.42E01E, mp4a.40.2"', 'audio/mp4; codecs="mp4a.40.2"',
+  'video/mp4', 'audio/mp4', 'video/mp4; codecs="bogus"', 'text/html', 'audio/mp4; codecs="avc1.64001f, mp4a.40.2"x', ''];
+L("types " + types.map(function (t) { return MediaSource.isTypeSupported(t); }).join(" "));
+var v = document.getElementById("v"), ms = new MediaSource(), events = {};
+L("new " + ms.readyState + " " + ms.duration + " " + ms.sourceBuffers.length + " " + Object.prototype.toString.call(ms) + " " + Object.prototype.toString.call(ms.sourceBuffers));
+try { ms.addSourceBuffer('video/mp4; codecs="avc1.64001f"'); } catch (e) { L("closed add: " + e.name); }
+try { ms.duration = 5; } catch (e) { L("closed duration: " + e.name); }
+["loadstart", "durationchange", "loadedmetadata", "loadeddata", "canplay", "canplaythrough", "play", "playing",
+  "seeking", "seeked", "pause", "ended", "emptied", "error"].forEach(function (n) {
+  v.addEventListener(n, function () { events[n] = (events[n] || 0) + 1; });
+});
+// (the element's events, which and how many: their order depends on how fast each part is, in Brave too)
+function counted() { return Object.keys(events).sort().map(function (n) { return n + (events[n] > 1 ? " x" + events[n] : ""); }).join(" "); }
+var opens = 0;
+ms.addEventListener("sourceopen", function () {
+  opens++;
+  if (opens > 1) { L("sourceopen again " + ms.readyState); return; }
+  L("sourceopen " + ms.readyState + " duration " + ms.duration + " element " + v.readyState + " " + v.networkState);
+  URL.revokeObjectURL(url);
+  var sv = ms.addSourceBuffer('video/mp4; codecs="avc1.64001f"');
+  var sa = ms.addSourceBuffer('audio/mp4; codecs="mp4a.40.2"');
+  L("buffers " + ms.sourceBuffers.length + " " + (ms.sourceBuffers[0] === sv) + " " + Object.prototype.toString.call(sv) +
+    " mode " + sv.mode + " updating " + sv.updating + " offset " + sv.timestampOffset + " window " + sv.appendWindowStart + "-" + sv.appendWindowEnd);
+  try { ms.addSourceBuffer('video/webm; codecs="bogus"'); } catch (e) { L("bad add: " + e.name); }
+  Promise.all([fetch("media/flower.video.mp4").then(function (r) { return r.arrayBuffer(); }),
+    fetch("media/flower.audio.mp4").then(function (r) { return r.arrayBuffer(); })]).then(function (b) {
+    feed(sv, b[0], "video", function () { feed(sa, b[1], "audio", appended.bind(null, sv, sa)); });
+  });
+});
+ms.addEventListener("sourceended", function () { L("sourceended " + ms.readyState); });
+ms.addEventListener("sourceclose", function () { L("sourceclose " + ms.readyState); });
+var url = URL.createObjectURL(ms);
+L("url " + /^blob:http:\/\/[^/]+\/./.test(url));
+v.src = url;
+L("after src " + ms.readyState + " element " + v.readyState);
+
+function feed(sb, buf, name, done) {
+  var at = 0, pieces = 0, seen = [];
+  ["updatestart", "update", "updateend", "error", "abort"].forEach(function (n) {
+    sb.addEventListener(n, function () { if (seen.indexOf(n) < 0) seen.push(n); });
+  });
+  function next() {
+    if (at >= buf.byteLength) {
+      L(name + ": " + pieces + " pieces, events " + seen.join(" ") + ", buffered " + R(sb.buffered) + ", element " + R(v.buffered));
+      done();
+      return;
+    }
+    var n = Math.min(100000, buf.byteLength - at);
+    sb.appendBuffer(new Uint8Array(buf, at, n));
+    if (pieces === 0) {
+      var busy = "";
+      try { sb.appendBuffer(new Uint8Array(4)); } catch (e) { busy = e.name; }
+      L(name + " first append: updating " + sb.updating + ", again " + busy);
+    }
+    at += n;
+    pieces++;
+    sb.addEventListener("updateend", next, { once: true });
+  }
+  next();
+}
+
+function appended(sv, sa) {
+  L("appended: duration " + ms.duration.toFixed(2) + ", element " + v.duration.toFixed(2) + " " + v.videoWidth + "x" + v.videoHeight + " seekable " + R(v.seekable));
+  ms.endOfStream();
+  L("ended " + ms.readyState + " duration " + ms.duration.toFixed(2) + " element " + v.duration.toFixed(2) + " " + R(v.buffered));
+  v.addEventListener("ended", function () {
+    L("played: ended " + v.ended + " at " + v.currentTime.toFixed(2) + " paused " + v.paused + ", element events " + counted());
+    sa.remove(1, 2);
+    sa.addEventListener("updateend", function () {
+      L("removed: sound " + R(sa.buffered) + ", video " + R(sv.buffered) + ", element " + R(v.buffered) + ", " + ms.readyState);
+      broken();
+    }, { once: true });
+  }, { once: true });
+  setTimeout(function () {
+    v.play().then(function () { L("play resolved " + v.paused); }, function (e) { L("play rejected " + e.name); });
+  }, 0);
+}
+
+function broken() {
+  var w = document.getElementById("w"), m2 = new MediaSource();
+  m2.addEventListener("sourceopen", function () {
+    var sb = m2.addSourceBuffer('video/mp4; codecs="avc1.64001f"');
+    var seen = [];
+    ["updatestart", "update", "updateend", "error", "abort"].forEach(function (n) { sb.addEventListener(n, function () { seen.push(n); }); });
+    m2.addEventListener("sourceended", function () { seen.push("sourceended"); });
+    w.addEventListener("error", function () { seen.push("element error " + (w.error && w.error.code)); });
+    sb.appendBuffer(new Uint8Array([0, 0, 0, 8, 120, 120, 120, 120, 0, 0, 0, 0, 1, 2, 3]));
+    setTimeout(function () { L("not media: " + seen.join(" ") + ", " + m2.readyState); }, 500);
+  });
+  w.src = URL.createObjectURL(m2);
+}
+</script>

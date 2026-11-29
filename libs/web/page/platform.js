@@ -14,6 +14,7 @@
 //   URL attributes                 a.href, img.src and the rest resolved; <a>'s and <area>'s parts
 //   XMLHttpRequest                 made of fetch, which sends the method, headers and body it's given
 //   HTMLMediaElement               under <video> and <audio>: playing them is the page's (page/media.phi)
+//   MediaSource, SourceBuffer      Media Source Extensions: fragmented MP4 (page/mse.phi)
 //   popovers                       showPopover, hidePopover, togglePopover, ToggleEvent (:popover-open)
 //   <select> and <option>          options, selectedIndex, value, add, remove; text, selected, index
 //   CSS.supports and CSS.escape, PerformanceObserver, requestIdleCallback, reportError,
@@ -1592,10 +1593,13 @@
       r._url = this._url;
       r._type = this._type;
       if (this._native) {
-        // each reads the same answer: the native one can be read once, so both keep its text
-        var shared = this._native.text();
+        // each reads the same answer: the native one can be read once, so both keep its bytes
+        var shared = this._native.arrayBuffer();
         var me = this;
-        me._native = { text: function () { return shared; }, arrayBuffer: function () { return shared.then(function (t) { return new TextEncoder().encode(t).buffer; }); } };
+        me._native = {
+          text: function () { return shared.then(function (b) { return new TextDecoder().decode(b); }); },
+          arrayBuffer: function () { return shared.then(function (b) { return b.slice(0); }); }
+        };
         r._native = me._native;
       }
       return r;
@@ -3867,6 +3871,31 @@
     Object.defineProperty(global.Document.prototype, "fonts", { get: function () { return fonts; }, configurable: true, enumerable: true });
   }
 
+  // ---- TimeRanges ----
+  // (a media element's buffered, seekable and played, and a SourceBuffer's buffered: start and end
+  // times in a list, [start, end, start, end ...])
+  var rangesKey = {};
+  class TimeRanges {
+    constructor(key, list) {
+      if (key !== rangesKey) throw new TypeError("Illegal constructor");
+      hidden(this, "_r", list || []);
+    }
+    get length() { return this._r.length >> 1; }
+    start(i) {
+      i = Number(i);
+      if (!(i >= 0 && i < this._r.length >> 1)) throw new DOMException("The index provided (" + i + ") is greater than or equal to the maximum bound (" + (this._r.length >> 1) + ").", "IndexSizeError");
+      return this._r[(i | 0) * 2];
+    }
+    end(i) {
+      i = Number(i);
+      if (!(i >= 0 && i < this._r.length >> 1)) throw new DOMException("The index provided (" + i + ") is greater than or equal to the maximum bound (" + (this._r.length >> 1) + ").", "IndexSizeError");
+      return this._r[(i | 0) * 2 + 1];
+    }
+  }
+  Object.defineProperty(TimeRanges.prototype, Symbol.toStringTag, { value: "TimeRanges", configurable: true });
+  define("TimeRanges", TimeRanges);
+  var timeRanges = function (list) { return new TimeRanges(rangesKey, list); };
+
   // ---- <video> and <audio> ----
   // HTMLMediaElement, under both, as the standard has it. What's playing, its clock and its events
   // are the page's own (page/media.phi), asked through %media(element, what, value): 0 the state
@@ -3876,6 +3905,8 @@
   var Media = global.HTMLMediaElement;
   var mediaNative = global["%media"];
   delete global["%media"];
+  var mseNative = global["%mse"];
+  delete global["%mse"];
   if (Media && mediaNative) {
     ["HTMLVideoElement", "HTMLAudioElement"].forEach(function (name) {
       var C = global[name];
@@ -3909,13 +3940,7 @@
       Object.defineProperty(MediaError.prototype, k, { value: i + 1, enumerable: true });
     });
     define("MediaError", MediaError);
-    var ranges = function (end) {
-      return {
-        length: end > 0 ? 1 : 0,
-        start: function (i) { if (i !== 0 || !(end > 0)) throw new DOMException("There's no range " + i, "IndexSizeError"); return 0; },
-        end: function (i) { if (i !== 0 || !(end > 0)) throw new DOMException("There's no range " + i, "IndexSizeError"); return end; }
-      };
-    };
+    var ranges = function (end) { return timeRanges(end > 0 ? [0, end] : []); };
     var mediaProps = {
       paused: function () { return state(this)[0]; },
       ended: function () { return state(this)[1]; },
@@ -3927,8 +3952,21 @@
       currentSrc: function () { return state(this)[10]; },
       videoWidth: function () { return state(this)[8]; },
       videoHeight: function () { return state(this)[9]; },
-      buffered: function () { var s = state(this); return ranges(s[3] > 0 ? s[6] : 0); },
-      seekable: function () { var s = state(this); return ranges(s[3] > 0 ? s[6] : 0); },
+      buffered: function () {
+        var s = state(this);
+        if (s[14] && mseNative) return timeRanges(mseNative(13, s[14]));
+        return ranges(s[3] > 0 ? s[6] : 0);
+      },
+      seekable: function () {
+        var s = state(this);
+        if (s[14] && mseNative) {
+          // (a MediaSource: to its duration, or what's there if it hasn't one)
+          if (s[3] > 0 && s[6] !== Infinity && s[6] === s[6]) return ranges(s[6]);
+          var b = mseNative(13, s[14]);
+          return timeRanges(b.length ? [b[0], b[b.length - 1]] : []);
+        }
+        return ranges(s[3] > 0 ? s[6] : 0);
+      },
       played: function () { return ranges(0); },
       textTracks: function () { return []; },
       srcObject: function () { return null; }
@@ -4017,6 +4055,288 @@
       Audio.prototype = global.HTMLAudioElement.prototype;
       define("Audio", Audio);
     }
+  }
+
+  // ---- Media Source Extensions ----
+  // MediaSource, SourceBuffer and SourceBufferList, as the standard has them. What they hold, and
+  // the element playing it, are the page's own (page/mse.phi, through %mse(what, ...): see there);
+  // the events it starts (sourceopen when an element takes the MediaSource's URL, sourceclose when
+  // it lets it go) come back through %mseEvent. isTypeSupported says yes to what's played:
+  // fragmented MP4, H.264 and AAC. Appending and removing finish later, as the standard has them
+  // (updatestart, then update or error, then updateend).
+  if (mseNative) {
+    var mseKey = {};
+    var mediaSources = new Map();
+    var mseFire = function (target, name) { target.dispatchEvent(new Event(name)); };
+    class SourceBufferList extends EventTarget {
+      constructor(key) {
+        if (key !== mseKey) throw new TypeError("Illegal constructor");
+        super();
+        hidden(this, "_list", []);
+        this.onaddsourcebuffer = null; this.onremovesourcebuffer = null;
+      }
+      get length() { return this._list.length; }
+      _add(sb) {
+        var i = this._list.length;
+        this._list.push(sb);
+        Object.defineProperty(this, i, { get: function () { return this._list[i]; }, configurable: true, enumerable: true });
+        mseFire(this, "addsourcebuffer");
+      }
+      _remove(sb) {
+        var i = this._list.indexOf(sb);
+        if (i < 0) return;
+        this._list.splice(i, 1);
+        delete this[this._list.length];
+        mseFire(this, "removesourcebuffer");
+      }
+      [Symbol.iterator]() { return this._list[Symbol.iterator](); }
+    }
+    class SourceBuffer extends EventTarget {
+      constructor(key, ms, id, type) {
+        if (key !== mseKey) throw new TypeError("Illegal constructor");
+        super();
+        hidden(this, "_ms", ms);
+        hidden(this, "_id", id);
+        hidden(this, "_type", type);
+        hidden(this, "_updating", false);
+        hidden(this, "_offset", 0);
+        hidden(this, "_mode", "segments");
+        hidden(this, "_windowStart", 0);
+        hidden(this, "_windowEnd", Infinity);
+        hidden(this, "_turn", 0);
+        this.onupdatestart = null; this.onupdate = null; this.onupdateend = null; this.onerror = null; this.onabort = null;
+      }
+      get updating() { return this._updating; }
+      get mode() { return this._mode; }
+      set mode(v) {
+        v = String(v);
+        if (v !== "segments" && v !== "sequence") return;
+        this._check();
+        this._mode = v;
+      }
+      get timestampOffset() { return this._offset; }
+      set timestampOffset(v) {
+        this._check();
+        this._offset = Number(v);
+        mseNative(6, this._id, this._offset);
+      }
+      get appendWindowStart() { return this._windowStart; }
+      set appendWindowStart(v) {
+        this._check();
+        v = Number(v);
+        if (!(v >= 0) || v >= this._windowEnd) throw new TypeError("The appendWindowStart provided is out of range.");
+        this._windowStart = v;
+      }
+      get appendWindowEnd() { return this._windowEnd; }
+      set appendWindowEnd(v) {
+        this._check();
+        v = Number(v);
+        if (v !== v || v <= this._windowStart) throw new TypeError("The appendWindowEnd provided is out of range.");
+        this._windowEnd = v;
+      }
+      get buffered() {
+        if (this._ms._buffers._list.indexOf(this) < 0) throw new DOMException("This SourceBuffer has been removed from the parent media source.", "InvalidStateError");
+        return timeRanges(mseNative(5, this._id));
+      }
+      get audioTracks() { return []; }
+      get videoTracks() { return []; }
+      get textTracks() { return []; }
+      _check() {
+        if (this._ms._buffers._list.indexOf(this) < 0) throw new DOMException("This SourceBuffer has been removed from the parent media source.", "InvalidStateError");
+        if (this._updating) throw new DOMException("This SourceBuffer is still processing an 'appendBuffer' or 'remove' operation.", "InvalidStateError");
+      }
+      appendBuffer(data) {
+        this._check();
+        var bytes;
+        if (data instanceof ArrayBuffer) bytes = data.slice(0);
+        else if (ArrayBuffer.isView(data)) bytes = data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength);
+        else throw new TypeError("Failed to execute 'appendBuffer' on 'SourceBuffer': The provided value is not of type '(ArrayBuffer or ArrayBufferView)'.");
+        var ms = this._ms;
+        if (ms._state === "ended") ms._reopen();
+        var self = this, turn = ++this._turn;
+        this._updating = true;
+        setTimeout(function () {
+          if (self._turn !== turn) return;
+          mseFire(self, "updatestart");
+          if (self._turn !== turn) return;
+          var ok = mseNative(4, self._id, bytes);
+          self._updating = false;
+          if (!ok) {
+            mseFire(self, "error");
+            mseFire(self, "updateend");
+            ms.endOfStream("decode");
+            return;
+          }
+          mseFire(self, "update");
+          mseFire(self, "updateend");
+        }, 0);
+      }
+      abort() {
+        if (this._ms._buffers._list.indexOf(this) < 0 || this._ms._state !== "open") throw new DOMException("The MediaSource's readyState is not 'open'.", "InvalidStateError");
+        mseNative(7, this._id);
+        if (this._updating) {
+          this._turn++;
+          this._updating = false;
+          mseFire(this, "abort");
+          mseFire(this, "updateend");
+        }
+        this._windowStart = 0;
+        this._windowEnd = Infinity;
+      }
+      remove(start, end) {
+        this._check();
+        start = Number(start); end = Number(end);
+        var d = this._ms.duration;
+        if (!(start >= 0) || (d === d && start > d)) throw new TypeError("The start provided (" + start + ") is outside the range (0, " + d + ").");
+        if (!(end > start)) throw new TypeError("The end value provided (" + end + ") must be greater than the start value provided (" + start + ").");
+        var ms = this._ms;
+        if (ms._state === "ended") ms._reopen();
+        var self = this, turn = ++this._turn;
+        this._updating = true;
+        setTimeout(function () {
+          if (self._turn !== turn) return;
+          mseFire(self, "updatestart");
+          mseNative(8, self._id, start, end);
+          self._updating = false;
+          mseFire(self, "update");
+          mseFire(self, "updateend");
+        }, 0);
+      }
+      changeType(type) {
+        type = String(type);
+        if (!type) throw new TypeError("The type provided is empty.");
+        this._check();
+        if (!mseNative(1, type)) throw new DOMException("Failed to execute 'changeType' on 'SourceBuffer': The type provided ('" + type + "') is not supported.", "NotSupportedError");
+        this._type = type;
+      }
+    }
+    class MediaSource extends EventTarget {
+      constructor() {
+        super();
+        var id = mseNative(0);
+        if (!id) throw new DOMException("Too many MediaSources", "QuotaExceededError");
+        hidden(this, "_id", id);
+        hidden(this, "_state", "closed");
+        hidden(this, "_duration", NaN);
+        hidden(this, "_buffers", new SourceBufferList(mseKey));
+        hidden(this, "_url", null);
+        this.onsourceopen = null; this.onsourceended = null; this.onsourceclose = null;
+        mediaSources.set(id, this);
+      }
+      static isTypeSupported(type) { return !!mseNative(1, String(type)); }
+      static get canConstructInDedicatedWorker() { return false; }
+      get readyState() { return this._state; }
+      get sourceBuffers() { return this._buffers; }
+      get activeSourceBuffers() { return this._buffers; }
+      get handle() { return undefined; }
+      get duration() { return this._state === "closed" ? NaN : mseNative(16, this._id); }
+      set duration(v) {
+        v = Number(v);
+        if (v !== v || v < 0) throw new TypeError("The value provided (" + v + ") is outside the range [0, Infinity].");
+        if (this._state !== "open") throw new DOMException("The MediaSource's readyState is not 'open'.", "InvalidStateError");
+        for (var i = 0; i < this._buffers._list.length; i++) {
+          if (this._buffers._list[i]._updating) throw new DOMException("The 'updating' attribute is true on one or more of this MediaSource's SourceBuffers.", "InvalidStateError");
+        }
+        this._setDuration(v);
+      }
+      _setDuration(v) {
+        if (v === mseNative(16, this._id)) return;
+        mseNative(10, this._id, v);
+      }
+      addSourceBuffer(type) {
+        type = String(type);
+        if (!type) throw new TypeError("Failed to execute 'addSourceBuffer' on 'MediaSource': The type provided is empty.");
+        if (!mseNative(1, type)) throw new DOMException("Failed to execute 'addSourceBuffer' on 'MediaSource': The type provided ('" + type + "') is unsupported.", "NotSupportedError");
+        if (this._state !== "open") throw new DOMException("Failed to execute 'addSourceBuffer' on 'MediaSource': The MediaSource's readyState is not 'open'.", "InvalidStateError");
+        var id = mseNative(2, this._id, type);
+        if (!id) throw new DOMException("Failed to execute 'addSourceBuffer' on 'MediaSource': This MediaSource has reached the limit of SourceBuffer objects it can handle.", "QuotaExceededError");
+        var sb = new SourceBuffer(mseKey, this, id, type);
+        this._buffers._add(sb);
+        return sb;
+      }
+      removeSourceBuffer(sb) {
+        if (!(sb instanceof SourceBuffer) || this._buffers._list.indexOf(sb) < 0) throw new DOMException("The SourceBuffer provided is not contained in this MediaSource.", "NotFoundError");
+        if (sb._updating) {
+          sb._turn++;
+          sb._updating = false;
+          mseFire(sb, "abort");
+          mseFire(sb, "updateend");
+        }
+        mseNative(11, sb._id);
+        this._buffers._remove(sb);
+      }
+      endOfStream(error) {
+        if (this._state !== "open") throw new DOMException("Failed to execute 'endOfStream' on 'MediaSource': The MediaSource's readyState is not 'open'.", "InvalidStateError");
+        for (var i = 0; i < this._buffers._list.length; i++) {
+          if (this._buffers._list[i]._updating) throw new DOMException("Failed to execute 'endOfStream' on 'MediaSource': The 'updating' attribute is true on one or more of this MediaSource's SourceBuffers.", "InvalidStateError");
+        }
+        if (error !== undefined && error !== "network" && error !== "decode") throw new TypeError("The provided value '" + error + "' is not a valid enum value of type EndOfStreamError.");
+        this._state = "ended";
+        mseNative(3, this._id);
+        if (error === undefined) {
+          // (the duration becomes the end of what's there)
+          var b = this._buffers._list.length ? mseNative(13, this._id) : [];
+          if (b.length) this._setDuration(b[b.length - 1]);
+        }
+        var self = this;
+        setTimeout(function () {
+          mseFire(self, "sourceended");
+          if (error !== undefined) mseNative(17, self._id, error);
+        }, 0);
+      }
+      // (an ended one that's given more: open again, sourceopen after)
+      _reopen() {
+        this._state = "open";
+        mseNative(15, this._id);
+        var self = this;
+        setTimeout(function () { mseFire(self, "sourceopen"); }, 0);
+      }
+      setLiveSeekableRange(start, end) {
+        if (this._state !== "open") throw new DOMException("The MediaSource's readyState is not 'open'.", "InvalidStateError");
+      }
+      clearLiveSeekableRange() {
+        if (this._state !== "open") throw new DOMException("The MediaSource's readyState is not 'open'.", "InvalidStateError");
+      }
+    }
+    [SourceBufferList, SourceBuffer, MediaSource].forEach(function (C) {
+      Object.defineProperty(C.prototype, Symbol.toStringTag, { value: C.name, configurable: true });
+    });
+    define("MediaSource", MediaSource);
+    define("SourceBuffer", SourceBuffer);
+    define("SourceBufferList", SourceBufferList);
+    // a MediaSource's URL: the element that's given it takes it (page/media.phi)
+    var objectURL = URL.createObjectURL, revokeURL = URL.revokeObjectURL;
+    URL.createObjectURL = function createObjectURL(o) {
+      var id = objectURL(o);
+      if (o instanceof MediaSource) {
+        if (o._url) mseNative(12, o._id);
+        o._url = id;
+        mseNative(9, o._id, id);
+      }
+      return id;
+    };
+    URL.revokeObjectURL = function revokeObjectURL(id) {
+      id = String(id);
+      mediaSources.forEach(function (ms) {
+        if (ms._url === id) { ms._url = null; mseNative(12, ms._id); }
+      });
+      revokeURL(id);
+    };
+    hidden(global, "%mseEvent", function (id, name) {
+      var ms = mediaSources.get(id);
+      if (!ms) return;
+      if (name === "sourceopen") ms._state = "open";
+      if (name === "sourceclose") {
+        ms._state = "closed";
+        ms._duration = NaN;
+        ms._buffers._list.slice().forEach(function (sb) {
+          if (sb._updating) { sb._turn++; sb._updating = false; mseFire(sb, "abort"); mseFire(sb, "updateend"); }
+          mseNative(11, sb._id);
+          ms._buffers._remove(sb);
+        });
+      }
+      mseFire(ms, name);
+    });
   }
 
   // ---- popovers ----
