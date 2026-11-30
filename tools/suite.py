@@ -6,6 +6,7 @@ code (the variables it declares stay the class's, as they were the program's).
 
     python3 -I tools/suite.py libs/web           # after adding or renaming a test
     python3 -I tools/suite.py libs/web --dry     # what it would do
+    python3 -I tools/suite.py libs/web --release # the release tests (release_NAME.phi), as release_suite.phi
 """
 import os
 import re
@@ -30,7 +31,10 @@ def zero(typ):
 
 folder = sys.argv[1]
 dry = "--dry" in sys.argv
-names = sorted(f[:-4] for f in os.listdir(folder) if re.fullmatch(r"test_[a-z0-9_]+\.phi", f))
+# --release: the release tests (release_NAME.phi) as release_suite.phi, the same way
+release = "--release" in sys.argv
+prefix = "release_" if release else "test_"
+names = sorted(f[:-4] for f in os.listdir(folder) if re.fullmatch(prefix + r"[a-z0-9_]+\.phi", f) and f != "release_suite.phi")
 calls = []
 uses = []
 for name in names:
@@ -232,5 +236,5 @@ phi.Suite:Program
 }
 """ % ("\n".join(uses), "\n".join(table))
 if not dry:
-    open(os.path.join(folder, "suite.phi"), "w").write(suite)
+    open(os.path.join(folder, "release_suite.phi" if release else "suite.phi"), "w").write(suite)
 print("%d tests" % len(calls))

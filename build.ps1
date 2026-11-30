@@ -227,8 +227,11 @@ function Invoke-SuiteProgram {
 }
 
 function Invoke-Suite {
-	param([string[]]$Filters)
-	$names = @(Get-ChildItem . -Filter 'test_*.phi' | ForEach-Object { $_.BaseName } | Sort-Object |
+	param([string[]]$Filters, [string]$Prefix = 'test_')
+	# (the release tests' suite is release_suite.phi, made the same way: tools/suite.py --release)
+	$suiteName = if ($Prefix -eq 'release_') { 'release_suite' } else { 'suite' }
+	$names = @(Get-ChildItem . -Filter "$Prefix*.phi" | ForEach-Object { $_.BaseName } | Sort-Object |
+		Where-Object { $_ -ne 'release_suite' } |
 		Where-Object { $n = $_; @($Filters | Where-Object { $n.StartsWith($_) }).Count -gt 0 })
 	if ($names.Count -eq 0) { return [pscustomobject]@{ Code = 0; Ran = 0 } }
 	$code = 0
@@ -236,9 +239,9 @@ function Invoke-Suite {
 	$passed = 0
 	foreach ($system in Get-SuiteSystems) {
 		$started = Get-Date
-		$outDir = Join-Path 'build' "suite.$system"
-		$build = Invoke-Phi @('build', 'suite.phi', '-o', $outDir, '--target', $system)
-		$program = Join-Path (Resolve-Path $outDir).Path 'suite'
+		$outDir = Join-Path 'build' "$suiteName.$system"
+		$build = Invoke-Phi @('build', "$suiteName.phi", '-o', $outDir, '--target', $system)
+		$program = Join-Path (Resolve-Path $outDir).Path $suiteName
 		if ($system -like 'windows*') { $program += '.exe' }
 		if ($build.Code -ne 0 -or -not (Test-Path $program)) {
 			Write-Host "FAIL the suite ($system): it didn't build" -ForegroundColor Red
@@ -334,9 +337,9 @@ function Add-Run {
 		}
 		$code = 0
 		$ran = 0
-		if ($Prefix -eq 'test_' -and (Test-Path 'suite.phi')) {
+		if (Test-Path $(if ($Prefix -eq 'release_') { 'release_suite.phi' } else { 'suite.phi' })) {
 			# (its tests are one program: built once for each system, not once a test)
-			$run = Invoke-Suite $filters
+			$run = Invoke-Suite $filters $Prefix
 			$code = $run.Code
 			$ran = $run.Ran
 			$filters = @()

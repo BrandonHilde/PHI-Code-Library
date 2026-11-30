@@ -413,3 +413,15 @@ three; `%utf8Decode` checks and copies, U+FFFD for each maximal bad part as the 
 says, null for fatal. The BOM and a stream's unfinished tail stay in JavaScript. The 4 MB Blob
 takes 5 ms (205 times faster than before), encode and decode back 12 ms (112 times faster).
 test_page_utf8 (Brave's output); PHI OS FINDINGS #61.
+
+## A register a method kept a parameter in, changed for its caller (2026-11-30)
+
+Lossy WebP's test crashed as a 32-bit Linux program built with `PHI_IR32=0` (the generator's own
+code, no optimiser), and only there. In that code a method that kept a parameter in a register
+but never used it after its start (every use was a call written out in place) loaded the
+parameter without saving the caller's register first, so a caller with a variable in that
+register got it back changed. Callers the generator writes read their variables again after a
+call and never saw it; one the optimiser wrote did. Found while checking that the libraries run
+the same from both of PHI's code generators. Fixed on PHI's macos branch (e4c81a2), with a test
+of the method's code (`ARegisterAMethodKeepsAVariableInIsTheCallersFirst`); in PHI 1.1's notes.
+

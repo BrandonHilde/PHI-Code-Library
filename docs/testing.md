@@ -17,7 +17,7 @@ There are three kinds, by where they are:
 |---|---|---|---|
 | Internal | `libs/NAME/test_*.phi`, beside the library's source | The source works; these can reach the library's own modules | From the library's source |
 | Compiled | `libs/NAME/tests/use/test_*.phi` | The `.philib` works alone, with only its API | Against `dist/NAME.philib` |
-| Release | `libs/NAME/release_*.phi` | The full sets: every size, thousands of fuzzed cases, stress | From source, only with `-Release` |
+| Release | `libs/NAME/release_*.phi` | The full sets: every size, thousands of fuzzed cases, stress | From source, only with `-Release`; one program too, `release_suite.phi` |
 
 Where outside evidence exists, the expected output comes from it, never from our own code's first
 answer: Brave for weblib's pages (PHI-OS's `tools/mouse_ref.py` prints what a page logged in
@@ -95,13 +95,28 @@ to find, not a flaky test. To see which, run it alone: `suite test_NAME`.
 ```
 python3 -I tools/suite.py libs/web          # after adding, renaming or removing a test
 python3 -I tools/suite.py libs/web --dry    # what it would do
+python3 -I tools/suite.py libs/web --release   # its release tests, as release_suite.phi
 ```
 
 It also turns a test that's still a program into a library: its main code (up to its `exit 0;`)
 becomes `SuiteMain`, an `exit 0` inside it becomes `return`, the variables the main code declared
-stay the class's (its functions use them), and `OS.Arguments` becomes `Suite.Arguments`. Today
-weblib's internal tests are a suite. The other libraries' tests are still a program each, which is
-fine while they're few and quick; any of them can be made a suite the same way when it isn't.
+stay the class's (its functions use them), and `OS.Arguments` becomes `Suite.Arguments`.
+
+Every library's internal tests are a suite, and so are the release tests of the four libraries
+that have them (core 3, font 3, image 9, web 4: `release_suite.phi`, which `build.ps1 -Test
+-Release` builds and checks the same way). On this Mac (2026-11-30): core's three in 2 s, image's
+nine in 44 s, web's four in 20 s after 56 s of building. A compiled test (`tests/use/`) is one
+program a library already.
+
+**fontlib's three release tests fail, and did as programs of their own** (found 2026-11-30, by
+running the suite and then the same tests alone at the commit before): `tests/ttf/release.bin`
+was made before fontlib read OpenType CFF, so its rules say `tag-otto` is refused for "CFF
+outlines, which aren't read yet" where fontlib now says "an OpenType font with no CFF table" (as
+the everyday `cases.txt`, made again since, also says), and `release_ttf_fuzz.expected` has no
+count of bitmaps; `tests/raster/release.bin` isn't in the repository and `release_raster` has no
+`.expected`. They need `tools/font/make_font_tests.py --release` and `make_raster_tests.py
+--release` run where fontTools, freetype-py and uharfbuzz are installed (not this Mac), and the
+two `.expected` files read again.
 
 ## Writing a test
 
