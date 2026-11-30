@@ -2816,6 +2816,194 @@
       hidden(docProto, "queryCommandEnabled", function queryCommandEnabled(command) { return copying(command); });
     }
   })();
+  // ---- what pages ask of a browser without looking first: each here, and saying what's so ----
+  //
+  // Scripts written for today's browsers read these as given: navigator.plugins.length,
+  // navigator.sendBeacon(...), new XMLSerializer(). Missing, each was a TypeError that stopped the
+  // script it was in. They're here now and tell the truth: there are no plugins, nothing may be
+  // shown full screen, where the computer is isn't told, a notification is denied.
+  (function () {
+    var nav = global.navigator, doc = global.document;
+    var has = function (o, name) { return o && name in o; };
+    var listOf = function (className) {
+      var list = Object.create({
+        item: function () { return null; },
+        namedItem: function () { return null; },
+        refresh: function () { }
+      });
+      hidden(list, "length", 0);
+      Object.defineProperty(Object.getPrototypeOf(list), Symbol.toStringTag, { value: className, configurable: true });
+      Object.getPrototypeOf(list)[Symbol.iterator] = function () { return [][Symbol.iterator](); };
+      return list;
+    };
+    var listeners = function (o) {
+      var t = new global.EventTarget();
+      hidden(o, "addEventListener", function (a, b, c) { t.addEventListener(a, b, c); });
+      hidden(o, "removeEventListener", function (a, b, c) { t.removeEventListener(a, b, c); });
+      hidden(o, "dispatchEvent", function (e) { return t.dispatchEvent(e); });
+      return o;
+    };
+    var notSupported = function (what) {
+      return Promise.reject(new global.DOMException(what + " is not supported.", "NotSupportedError"));
+    };
+    var notAllowed = function (what) {
+      return Promise.reject(new global.DOMException(what + " is not allowed.", "NotAllowedError"));
+    };
+    if (nav) {
+      if (!has(nav, "plugins")) hidden(nav, "plugins", listOf("PluginArray"));
+      if (!has(nav, "mimeTypes")) hidden(nav, "mimeTypes", listOf("MimeTypeArray"));
+      if (!has(nav, "pdfViewerEnabled")) hidden(nav, "pdfViewerEnabled", false);
+      if (!has(nav, "javaEnabled")) hidden(nav, "javaEnabled", function javaEnabled() { return false; });
+      if (!has(nav, "product")) hidden(nav, "product", "Gecko");
+      if (!has(nav, "productSub")) hidden(nav, "productSub", "20030107");
+      if (!has(nav, "webdriver")) hidden(nav, "webdriver", false);
+      if (!has(nav, "doNotTrack")) hidden(nav, "doNotTrack", null);
+      if (!has(nav, "maxTouchPoints")) hidden(nav, "maxTouchPoints", 0);
+      if (!has(nav, "vibrate")) hidden(nav, "vibrate", function vibrate() { return false; });
+      if (!has(nav, "share")) hidden(nav, "share", function share() { return notAllowed("Sharing"); });
+      if (!has(nav, "canShare")) hidden(nav, "canShare", function canShare() { return false; });
+      if (!has(nav, "sendBeacon") && typeof global.fetch === "function") {
+        // a POST the page doesn't wait for
+        hidden(nav, "sendBeacon", function sendBeacon(url, data) {
+          if (arguments.length === 0) throw new TypeError("navigator.sendBeacon needs an address");
+          var target = new global.URL(String(url), doc ? doc.baseURI : undefined);
+          if (target.protocol !== "http:" && target.protocol !== "https:") throw new TypeError("Beacons are only supported over HTTP(S).");
+          try {
+            var sent = global.fetch(target.href, { method: "POST", body: data === undefined || data === null ? undefined : data, keepalive: true, credentials: "include" });
+            if (sent && typeof sent.catch === "function") sent.catch(function () { });
+          } catch (e) { return false; }
+          return true;
+        });
+      }
+      if (!has(nav, "permissions")) {
+        hidden(nav, "permissions", {
+          query: function query(descriptor) {
+            if (!descriptor || typeof descriptor.name !== "string") return Promise.reject(new TypeError("A permission has a name"));
+            return Promise.resolve(listeners({ name: descriptor.name, state: "denied", onchange: null }));
+          }
+        });
+      }
+      if (!has(nav, "geolocation")) {
+        var refuse = function (success, error) {
+          if (typeof success !== "function") throw new TypeError("A position needs a function to be given to");
+          if (typeof error === "function") {
+            setTimeout(function () { error({ code: 1, message: "Where this computer is isn't told.", PERMISSION_DENIED: 1, POSITION_UNAVAILABLE: 2, TIMEOUT: 3 }); }, 0);
+          }
+        };
+        hidden(nav, "geolocation", {
+          getCurrentPosition: function getCurrentPosition(success, error) { refuse(success, error); },
+          watchPosition: function watchPosition(success, error) { refuse(success, error); return 0; },
+          clearWatch: function clearWatch() { }
+        });
+      }
+      if (!has(nav, "storage")) {
+        hidden(nav, "storage", {
+          estimate: function estimate() { return Promise.resolve({ quota: 0, usage: 0 }); },
+          persist: function persist() { return Promise.resolve(false); },
+          persisted: function persisted() { return Promise.resolve(false); }
+        });
+      }
+      if (!has(nav, "mediaSession")) {
+        hidden(nav, "mediaSession", { metadata: null, playbackState: "none", setActionHandler: function () { }, setPositionState: function () { } });
+      }
+    }
+    if (global.screen) {
+      if (!has(global.screen, "colorDepth")) hidden(global.screen, "colorDepth", 24);
+      if (!has(global.screen, "pixelDepth")) hidden(global.screen, "pixelDepth", 24);
+      if (!has(global.screen, "availLeft")) hidden(global.screen, "availLeft", 0);
+      if (!has(global.screen, "availTop")) hidden(global.screen, "availTop", 0);
+      if (!has(global.screen, "orientation")) {
+        hidden(global.screen, "orientation", listeners({
+          type: "landscape-primary", angle: 0, onchange: null,
+          lock: function () { return notSupported("Locking the screen's orientation"); },
+          unlock: function () { }
+        }));
+      }
+    }
+    if (doc) {
+      var dp = Object.getPrototypeOf(doc);
+      if (!has(doc, "contentType")) hidden(dp, "contentType", "text/html");
+      if (!has(doc, "lastModified")) {
+        // (a page with no date of its own: now, as a browser says, MM/DD/YYYY hh:mm:ss)
+        Object.defineProperty(dp, "lastModified", {
+          get: function () {
+            var d = new Date(), two = function (n) { return (n < 10 ? "0" : "") + n; };
+            return two(d.getMonth() + 1) + "/" + two(d.getDate()) + "/" + d.getFullYear() + " " + two(d.getHours()) + ":" + two(d.getMinutes()) + ":" + two(d.getSeconds());
+          },
+          configurable: true, enumerable: true
+        });
+      }
+      if (!has(doc, "fullscreenEnabled")) hidden(dp, "fullscreenEnabled", false);
+      if (!has(doc, "fullscreenElement")) hidden(dp, "fullscreenElement", null);
+      if (!has(doc, "exitFullscreen")) hidden(dp, "exitFullscreen", function exitFullscreen() { return Promise.resolve(undefined); });
+      if (!has(doc, "pictureInPictureEnabled")) hidden(dp, "pictureInPictureEnabled", false);
+    }
+    if (global.Element) {
+      var ep = global.Element.prototype;
+      if (!("requestFullscreen" in ep)) {
+        hidden(ep, "requestFullscreen", function requestFullscreen() { return Promise.reject(new TypeError("Nothing may be shown full screen here.")); });
+      }
+      if (!("checkVisibility" in ep) && typeof global.getComputedStyle === "function") {
+        // whether it has a box: it's in the page, and neither it nor anything round it is display: none
+        hidden(ep, "checkVisibility", function checkVisibility() {
+          if (!this.isConnected) return false;
+          for (var e = this; e && e.nodeType === 1; e = e.parentElement) {
+            if (global.getComputedStyle(e).display === "none") return false;
+          }
+          return true;
+        });
+      }
+    }
+    if (doc && typeof global.XMLSerializer === "undefined") {
+      // (an HTML page's nodes, written as HTML writes them)
+      class XMLSerializer {
+        serializeToString(node) {
+          if (!node || typeof node.nodeType !== "number") throw new TypeError("XMLSerializer.serializeToString needs a node");
+          if (node.nodeType === 1) return node.outerHTML;
+          if (node.nodeType === 3) return String(node.data).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+          if (node.nodeType === 8) return "<!--" + node.data + "-->";
+          if (node.nodeType === 9) return (node.doctype ? "<!DOCTYPE " + node.doctype.name + ">" : "") + (node.documentElement ? node.documentElement.outerHTML : "");
+          if (node.nodeType === 10) return "<!DOCTYPE " + node.name + ">";
+          if (node.nodeType === 11) {
+            var out = "";
+            for (var c = node.firstChild; c; c = c.nextSibling) out += this.serializeToString(c);
+            return out;
+          }
+          return "";
+        }
+      }
+      define("XMLSerializer", XMLSerializer);
+    }
+    if (doc) {
+      define("print", function print() { });
+      define("stop", function stop() { });
+      // (no other windows are opened: as a browser that blocked the popup says)
+      define("open", function open() { return null; });
+      if (typeof global.HTMLDocument === "undefined" && typeof global.Document === "function") define("HTMLDocument", global.Document);
+      if (typeof global.Notification === "undefined") {
+        class Notification extends global.EventTarget {
+          constructor(title) {
+            super();
+            if (arguments.length === 0) throw new TypeError("A notification has a title");
+            hidden(this, "title", String(title));
+            var self = this;
+            setTimeout(function () { self.dispatchEvent(new global.Event("error")); }, 0);
+          }
+          close() { }
+          static get permission() { return "denied"; }
+          static requestPermission(callback) {
+            if (typeof callback === "function") callback("denied");
+            return Promise.resolve("denied");
+          }
+        }
+        define("Notification", Notification);
+      }
+    }
+    if (global.performance && !has(global.performance, "memory")) {
+      hidden(global.performance, "memory", { jsHeapSizeLimit: 2147483648, totalJSHeapSize: 0, usedJSHeapSize: 0 });
+    }
+  })();
+
   nameClass("Location", global.location);
   // navigator.credentials and PublicKeyCredential: here, and saying there's nothing to sign in with
   // (no passkeys, no stored passwords), which is what a page asks before it offers them. Pages
