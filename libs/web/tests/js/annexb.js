@@ -129,3 +129,13 @@ console.log(Promise.withResolvers.length, Promise.try.length, Object.keys(held).
 class Texts { static async *gen() {} static get size() { return 1; } static plain(a) {} }
 console.log(Texts.gen.toString(), "|", Object.getOwnPropertyDescriptor(Texts, "size").get.toString(), "|", Texts.plain.toString());
 console.log(Object.keys(Array.prototype[Symbol.unscopables]).join(), Object.getPrototypeOf(Array.prototype[Symbol.unscopables]));
+
+// ---- f.caller and f.arguments, as browsers answer them: a sloppy function's caller, null where there's
+// none to tell; a TypeError for a strict function's (and never a strict function given out)
+function asked() { return asked.caller; }
+function asker() { return asked(); }
+function strictAsker() { "use strict"; return asked(); }
+console.log(asker() === asker, strictAsker(), typeof asked.arguments, "caller" in asked, Object.prototype.hasOwnProperty.call(asked, "caller"));
+try { (function () { "use strict"; }).caller; console.log("no error"); } catch (e) { console.log(e instanceof TypeError); }
+try { Math.max.caller; console.log("no error"); } catch (e) { console.log(e instanceof TypeError); }
+asked.caller = 1; console.log(asked.caller);

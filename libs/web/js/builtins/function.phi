@@ -20,9 +20,60 @@ phi.JsFunctionBuiltins:Library
 		call JsObjs.DefineValue: to JsRt.A.name as ptr<u8> (JsV.Str: JsRt.blank) 0;
 		to.flags is to.flags | JsObjs.F_NOEXT as u16;
 		JsRt.P.throw_type_error is to;
-		call JsObjs.DefineGetter: proto JsRt.A.caller as ptr<u8> (JsV.Obj: to) (JsV.Obj: to) JsObjs.C;
-		call JsObjs.DefineGetter: proto JsRt.A.arguments as ptr<u8> (JsV.Obj: to) (JsV.Obj: to) JsObjs.C;
+		# f.caller and f.arguments, as browsers have them: a sloppy function's are answered (pages
+		# written long ago read them), any other function's are a TypeError. The standard would have
+		# both be %ThrowTypeError% itself; V8 and Safari's engine don't, and one test262 test says so.
+		u64 caller_get: (Js.AccessorFn: addr CallerGet 'get ' 'caller' 0);
+		u64 caller_set: (Js.AccessorFn: addr RestrictedSet 'set ' 'caller' 1);
+		call JsObjs.DefineGetter: proto JsRt.A.caller as ptr<u8> caller_get caller_set JsObjs.C;
+		u64 arguments_get: (Js.AccessorFn: addr ArgumentsGet 'get ' 'arguments' 0);
+		u64 arguments_set: (Js.AccessorFn: addr RestrictedSet 'set ' 'arguments' 1);
+		call JsObjs.DefineGetter: proto JsRt.A.arguments as ptr<u8> arguments_get arguments_set JsObjs.C;
 	[end]
+
+	# the function these are asked of, if it's a sloppy one written with `function`; a TypeError if not
+	[SloppyFn: u64 t: 0; : ptr<JsFn>]
+		if (JsV.IsObj: t)
+			ptr<JsObj> o: (JsV.AsObj: t);
+			if o.kind is JsGc.K_FUNCTION
+				ptr<JsFn> f: o as ptr<JsFn>;
+				u32 fl: f.code.flags;
+				if (fl & JsCodes.F_CONSTRUCTOR) is not 0 and (fl & (JsCodes.F_STRICT | JsCodes.F_CLASS_CTOR)) is 0
+					return f;
+				;;
+			;;
+		;;
+		call JsErr.Type: 'caller, callee and arguments are not available on strict functions';
+	[end: 0 as ptr<JsFn>]
+
+	# f.caller: the function that called f, while f runs, if that's a sloppy function too; else null
+	[CallerGet: ptr<u64> args: 0; int argc: 0;]
+		ptr<JsFn> f: (SloppyFn: args:(-1));
+		ptr<JsFrame> running: JsVm.fr;
+		while running > JsRt.r.frames
+			if running.fn is f
+				ptr<JsFrame> by: running - sizeof JsFrame;
+				if by >= JsRt.r.frames and by.fn is not 0
+					u32 fl: by.fn.code.flags;
+					if (fl & JsCodes.F_CONSTRUCTOR) is not 0 and (fl & (JsCodes.F_STRICT | JsCodes.F_CLASS_CTOR)) is 0
+						return (JsV.Obj: by.fn as ptr<JsObj>);
+					;;
+				;;
+				return JsV.NULL;
+			;;
+			running is running - sizeof JsFrame;
+		;;
+	[end: JsV.NULL]
+
+	# f.arguments: never told (arguments, inside f, is how a function has them)
+	[ArgumentsGet: ptr<u64> args: 0; int argc: 0;]
+		call SloppyFn: args:(-1);
+	[end: JsV.NULL]
+
+	# f.caller = x and f.arguments = x: nothing, for a sloppy function
+	[RestrictedSet: ptr<u64> args: 0; int argc: 0;]
+		call SloppyFn: args:(-1);
+	[end: JsV.UNDEF]
 
 	[ThrowTypeError: ptr<u64> args: 0; int argc: 0;]
 		call JsErr.Type: 'caller, callee and arguments are not available on strict functions';
