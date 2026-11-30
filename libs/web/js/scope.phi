@@ -53,6 +53,14 @@ struct.JsFnInfo
 	bln mapped_args;
 }
 
+# (Annex B's check, before a function's vars are declared) a scope around a function in a block
+struct.JsAxScope
+{
+	ptr<JsAxScope> up;
+	ptr<JsNode> node;      # a block's first statement, a switch, a for's let or const, a catch's pattern
+	u32 kind;              # JsScopes.AX_...
+}
+
 phi.JsScopes:Library
 {
 	# variable kinds
@@ -509,12 +517,219 @@ phi.JsScopes:Library
 	ptr<JsBlock> evalblock: 0;
 
 	[DeclareVarList: ptr<JsNode> f: 0;]
+		call AnnexScan: f;
 		ptr<JsNode> v: f.d;
 		while v is not 0
-			call DeclareVar: v.name V_VAR v.line (v.flags & JsN.X_ANNEXB) is not 0;
+			# (a function in a block's var: only if one of that name may have it)
+			if (v.flags & JsN.X_ANNEXB) is 0 or (v.flags & X_ANNEX_OK) is not 0
+				call DeclareVar: v.name V_VAR v.line (v.flags & JsN.X_ANNEXB) is not 0;
+			;;
 			v is v.next;
 		;;
 	[end]
+
+	# ---- Annex B: which functions in blocks make a var ----
+	#
+	# A sloppy function declared in a block also makes a var of its name in the function around it, set
+	# when the declaration is reached, but only if writing `var f` in its place would be no error: no
+	# let, const, class or other block's function of that name in a block around it (a catch's plain
+	# parameter doesn't count), and no parameter of that name. This is decided before the vars are
+	# declared, since a var that no function may have mustn't be there at all: a FUNCDECL that can't
+	# loses X_ANNEXB, and the var list's entry for a name some function can have gets X_ANNEX_OK.
+	# (WalkAnnexB then finds each one's var, as the blocks are walked.)
+
+	const u32 AX_LIST: 0;
+	const u32 AX_SWITCH: 1;
+	const u32 AX_HEAD: 2;
+	const u32 AX_PATTERN: 3;
+	const u32 X_ANNEX_OK: 32768;    # on a name in a function's var list (the list's own flag)
+
+	[AnnexScan: ptr<JsNode> f: 0;]
+		bln any: false;
+		ptr<JsNode> v: f.d;
+		while v is not 0
+			if (v.flags & JsN.X_ANNEXB) is not 0
+				any is true;
+				break;
+			;;
+			v is v.next;
+		;;
+		if not any return;
+		if (f.flags & (JsN.FN_EXPR_BODY | JsN.FN_FIELDS)) is not 0 return;
+		ptr<JsNode> s: f.b;
+		while s is not 0
+			call AxStatement: f s 0 true;
+			s is s.next;
+		;;
+	[end]
+
+	[AxPush: ptr<JsAxScope> up: 0; ptr<JsNode> node: 0; u32 kind: 0;]
+		ptr<JsAxScope> sc: (arena.Alloc: sizeof JsAxScope) as ptr<JsAxScope>;
+		sc.up is up;
+		sc.node is node;
+		sc.kind is kind;
+	[end: sc]
+
+	# s: a statement of f; scopes: what's around it inside f (0 at f's top); direct: it's one of the
+	# innermost scope's own statements (and not, say, what an if there runs)
+	[AxStatement: ptr<JsNode> f: 0; ptr<JsNode> s: 0; ptr<JsAxScope> scopes: 0; bln direct: false;]
+		call WlStack.Check;
+		ptr<JsNode> t: s;
+		while t.kind is JsN.LABELED
+			t is t.a;
+		;;
+		u32 k: t.kind;
+		if k is JsN.FUNCDECL
+			if (t.flags & JsN.X_ANNEXB) is 0 return;
+			# (at the function's top it's the function's own: DeclareStatements sees to it)
+			if scopes is 0 and direct return;
+			ptr<JsStr> name: t.a.name;
+			ptr<JsAxScope> from: scopes;
+			if direct and from is not 0
+				from is from.up;        # (its own block has it, and may have it twice)
+			;;
+			bln blocked: false;
+			ptr<JsVar> pv: (Lookup: fn.top name);
+			if pv is not 0 and pv.kind is V_PARAM
+				blocked is true;
+			;;
+			while from is not 0 and not blocked
+				blocked is (AxDeclares: from name);
+				from is from.up;
+			;;
+			if blocked
+				t.flags is t.flags & (0xFFFFFFFF - JsN.X_ANNEXB);
+				return;
+			;;
+			ptr<JsNode> v: f.d;
+			while v is not 0
+				if v.name is name and (v.flags & JsN.X_ANNEXB) is not 0
+					v.flags is v.flags | X_ANNEX_OK;
+				;;
+				v is v.next;
+			;;
+			return;
+		;;
+		if k is JsN.BLOCK
+			ptr<JsAxScope> inner: (AxPush: scopes t.a AX_LIST);
+			ptr<JsNode> st: t.a;
+			while st is not 0
+				call AxStatement: f st inner true;
+				st is st.next;
+			;;
+			return;
+		;;
+		if k is JsN.IF
+			if t.b is not 0
+				call AxStatement: f t.b scopes false;
+			;;
+			if t.c is not 0
+				call AxStatement: f t.c scopes false;
+			;;
+			return;
+		;;
+		if k is JsN.FOR or k is JsN.FORIN or k is JsN.FOROF
+			ptr<JsAxScope> around: scopes;
+			if t.a is not 0 and t.a.kind is JsN.VARDECL and t.a.op is not JsT.K_VAR as u16
+				around is (AxPush: scopes t.a AX_HEAD);
+			;;
+			if t.d is not 0
+				call AxStatement: f t.d around false;
+			;;
+			return;
+		;;
+		if k is JsN.WHILE or k is JsN.DOWHILE
+			if t.d is not 0
+				call AxStatement: f t.d scopes false;
+			;;
+			return;
+		;;
+		if k is JsN.SWITCH
+			ptr<JsAxScope> sw: (AxPush: scopes t AX_SWITCH);
+			ptr<JsNode> c: t.b;
+			while c is not 0
+				ptr<JsNode> cs: c.b;
+				while cs is not 0
+					call AxStatement: f cs sw true;
+					cs is cs.next;
+				;;
+				c is c.next;
+			;;
+			return;
+		;;
+		if k is JsN.TRY
+			if t.a is not 0
+				call AxStatement: f t.a scopes false;
+			;;
+			if t.c is not 0
+				ptr<JsAxScope> caught: scopes;
+				if t.b is not 0 and t.b.kind is not JsN.IDENT
+					caught is (AxPush: scopes t.b AX_PATTERN);
+				;;
+				call AxStatement: f t.c caught false;
+			;;
+			if t.d is not 0
+				call AxStatement: f t.d scopes false;
+			;;
+		;;
+	[end]
+
+	# whether a scope around a function in a block declares this name as let, const, class or a block's function
+	[AxDeclares: ptr<JsAxScope> sc: 0; ptr<JsStr> name: 0;]
+		if sc.kind is AX_PATTERN return (AxInPattern: sc.node name);
+		if sc.kind is AX_HEAD
+			ptr<JsNode> d: sc.node.a;
+			while d is not 0
+				if (AxInPattern: d.a name) return true;
+				d is d.next;
+			;;
+			return false;
+		;;
+		if sc.kind is AX_SWITCH
+			ptr<JsNode> c: sc.node.b;
+			while c is not 0
+				if (AxInList: c.b name) return true;
+				c is c.next;
+			;;
+			return false;
+		;;
+	[end: (AxInList: sc.node name)]
+
+	[AxInList: ptr<JsNode> list: 0; ptr<JsStr> name: 0;]
+		ptr<JsNode> s: list;
+		while s is not 0
+			ptr<JsNode> t: s;
+			while t.kind is JsN.LABELED
+				t is t.a;
+			;;
+			if t.kind is JsN.VARDECL and t.op is not JsT.K_VAR as u16
+				ptr<JsNode> d: t.a;
+				while d is not 0
+					if (AxInPattern: d.a name) return true;
+					d is d.next;
+				;;
+			;;
+			elif t.kind is JsN.CLASSDECL or t.kind is JsN.FUNCDECL
+				if t.a.name is name return true;
+			;;
+			s is s.next;
+		;;
+	[end: false]
+
+	[AxInPattern: ptr<JsNode> t: 0; ptr<JsStr> name: 0;]
+		call WlStack.Check;
+		u32 k: t.kind;
+		if k is JsN.IDENT return t.name is name;
+		if k is JsN.DEFAULT or k is JsN.REST return (AxInPattern: t.a name);
+		if k is JsN.PROP return (AxInPattern: t.b name);
+		if k is JsN.ARRPAT or k is JsN.OBJPAT
+			ptr<JsNode> c: t.a;
+			while c is not 0
+				if c.kind is not JsN.HOLE and (AxInPattern: c name) return true;
+				c is c.next;
+			;;
+		;;
+	[end: false]
 
 	[WalkList: ptr<JsNode> n: 0;]
 		while n is not 0

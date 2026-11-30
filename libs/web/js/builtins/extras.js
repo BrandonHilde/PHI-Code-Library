@@ -465,4 +465,96 @@
       return A;
     })();
   };
+
+  // ---- String.prototype's HTML methods (Annex B: anchor, big, ... sup) ----
+
+  var strIndexOf = String.prototype.indexOf;
+  var strSlice = String.prototype.slice;
+
+  // CreateHTML(string, tag, attribute, value)
+  function createHTML(string, tag, attribute, value) {
+    if (string === undefined || string === null) {
+      throw new TypeError("String.prototype method called on null or undefined");
+    }
+    var S = `${string}`;
+    var p1 = "<" + tag;
+    if (attribute !== "") {
+      var V = `${value}`;
+      var escaped = "";
+      var from = 0;
+      for (;;) {
+        var at = apply(strIndexOf, V, ['"', from]);
+        if (at < 0) break;
+        escaped += apply(strSlice, V, [from, at]) + "&quot;";
+        from = at + 1;
+      }
+      escaped += apply(strSlice, V, [from]);
+      p1 += " " + attribute + '="' + escaped + '"';
+    }
+    return p1 + ">" + S + "</" + tag + ">";
+  }
+
+  exports.strAnchor = function (name) { return createHTML(this, "a", "name", name); };
+  exports.strBig = function () { return createHTML(this, "big", "", ""); };
+  exports.strBlink = function () { return createHTML(this, "blink", "", ""); };
+  exports.strBold = function () { return createHTML(this, "b", "", ""); };
+  exports.strFixed = function () { return createHTML(this, "tt", "", ""); };
+  exports.strFontcolor = function (color) { return createHTML(this, "font", "color", color); };
+  exports.strFontsize = function (size) { return createHTML(this, "font", "size", size); };
+  exports.strItalics = function () { return createHTML(this, "i", "", ""); };
+  exports.strLink = function (url) { return createHTML(this, "a", "href", url); };
+  exports.strSmall = function () { return createHTML(this, "small", "", ""); };
+  exports.strStrike = function () { return createHTML(this, "strike", "", ""); };
+  exports.strSub = function () { return createHTML(this, "sub", "", ""); };
+  exports.strSup = function () { return createHTML(this, "sup", "", ""); };
+
+  // ---- Map and WeakMap: getOrInsert, getOrInsertComputed ----
+
+  var mapHas = Map.prototype.has;
+  var mapGet = Map.prototype.get;
+  var mapSet = Map.prototype.set;
+  var weakHas = WeakMap.prototype.has;
+  var symbolKeyFor = Symbol.keyFor;
+
+  exports.mapGetOrInsert = function (key, value) {
+    // (has is what says this isn't a Map)
+    if (apply(mapHas, this, [key])) return apply(mapGet, this, [key]);
+    apply(mapSet, this, [key, value]);
+    return value;
+  };
+
+  exports.mapGetOrInsertComputed = function (key, callbackfn) {
+    var had = apply(mapHas, this, [key]);
+    if (!isCallable(callbackfn)) throw new TypeError("The callback is not a function");
+    if (had) return apply(mapGet, this, [key]);
+    if (key === 0) key = 0;       // -0 is kept as 0, and that's the key the callback is given
+    var value = callbackfn(key);
+    // (the callback may have put the key in: its value is replaced)
+    apply(mapSet, this, [key, value]);
+    return value;
+  };
+
+  // CanBeHeldWeakly
+  function heldWeakly(v) {
+    if (isObject(v)) return true;
+    return typeof v === "symbol" && symbolKeyFor(v) === undefined;
+  }
+
+  exports.weakGetOrInsert = function (key, value) {
+    var had = apply(weakHas, this, [key]);
+    if (!heldWeakly(key)) throw new TypeError("Invalid value used as weak map key");
+    if (had) return apply(weakGet, this, [key]);
+    apply(weakSet, this, [key, value]);
+    return value;
+  };
+
+  exports.weakGetOrInsertComputed = function (key, callbackfn) {
+    var had = apply(weakHas, this, [key]);
+    if (!isCallable(callbackfn)) throw new TypeError("The callback is not a function");
+    if (!heldWeakly(key)) throw new TypeError("Invalid value used as weak map key");
+    if (had) return apply(weakGet, this, [key]);
+    var value = callbackfn(key);
+    apply(weakSet, this, [key, value]);
+    return value;
+  };
 })

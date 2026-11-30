@@ -1,0 +1,102 @@
+// What browsers do beyond the main language (Annex B) and two newer builtins: a function declared
+// in a block and the var it makes or doesn't, String's HTML methods, Map and WeakMap's getOrInsert,
+// and a with whose body doesn't parse. The .out is what Node 26 logs for this file, but for one
+// line: two blocks' functions of one name, where V8 lets the inner one have the var ("inner") and
+// the standard, test262 (block-decl-nested-blocks-with-fun-decl.js) and Safari's engine say "outer".
+
+// ---- a function in a block makes a var, set when the declaration is reached
+(function () {
+  console.log(typeof f);                 // undefined: the var is there, not yet set
+  { function f() { return 1; } }
+  console.log(typeof f, f());
+})();
+
+// ---- but not past a let of its name in a block around it
+(function () {
+  var threw = false;
+  try { g; } catch (e) { threw = e instanceof ReferenceError; }
+  console.log("no var before:", threw);
+  {
+    let g = 123;
+    { function g() {} }
+    console.log("the let is untouched:", g);
+  }
+  console.log("no var after:", typeof g);
+})();
+
+// ---- nor past a let that comes after the inner block
+(function () {
+  {
+    { function h() {} }
+    let h = 5;
+    console.log(h);
+  }
+  console.log(typeof h);
+})();
+
+// ---- nor a for's let, nor a catch's pattern; a catch's plain name doesn't count
+(function () {
+  for (let k = 0; k < 1; k++) { function k() {} }
+  console.log(typeof k);
+  try { throw [1]; } catch ([m]) { { function m() {} } }
+  console.log(typeof m);
+  try { throw 1; } catch (n) { { function n() {} } }
+  console.log(typeof n);
+})();
+
+// ---- a parameter of its name is left alone
+(function (p) {
+  { function p() {} }
+  console.log(p);
+})("the argument");
+(function (q = "a default") {
+  { function q() {} }
+  console.log(q);
+})();
+
+// ---- two blocks' functions: the outer one's var, the inner one's not (V8 differs: see the top)
+(function () {
+  {
+    function r() { return "outer"; }
+    { function r() { return "inner"; } }
+  }
+  console.log(r());
+})();
+
+// ---- in a switch, and after an if
+(function () {
+  switch (1) { case 1: function s() { return "s"; } }
+  console.log(s());
+  if (true) function t() { return "t"; }
+  console.log(t());
+})();
+
+// ---- String's HTML methods
+console.log("x".anchor('a"b'), "x".big(), "x".blink(), "x".bold(), "x".fixed());
+console.log("x".fontcolor("red"), "x".fontsize(7), "x".italics(), "x".link("u?a=\"1\""));
+console.log("x".small(), "x".strike(), "x".sub(), "x".sup());
+console.log(String.prototype.anchor.length, String.prototype.big.length, String.prototype.link.name);
+try { String.prototype.bold.call(null); } catch (e) { console.log(e instanceof TypeError); }
+console.log(String.prototype.sub.call(12), "".anchor(undefined));
+
+// ---- Map and WeakMap: getOrInsert, getOrInsertComputed
+var map = new Map([["a", 1]]);
+console.log(map.getOrInsert("a", 9), map.getOrInsert("b", 2), map.get("b"), map.size);
+console.log(map.getOrInsertComputed("b", function () { return "not called"; }));
+console.log(map.getOrInsertComputed("c", function (key) { return key + "!"; }), map.size);
+console.log(Object.is(map.getOrInsertComputed(-0, function (key) { return key; }), 0), map.has(0));
+try { map.getOrInsertComputed("d", 5); } catch (e) { console.log(e instanceof TypeError, map.has("d")); }
+try { Map.prototype.getOrInsert.call({}, 1, 2); } catch (e) { console.log(e instanceof TypeError); }
+var key = {}, weak = new WeakMap();
+console.log(weak.getOrInsert(key, "w"), weak.getOrInsert(key, "again"), weak.has(key));
+console.log(weak.getOrInsertComputed({}, function () { return "made"; }));
+try { weak.getOrInsert(1, 2); } catch (e) { console.log(e instanceof TypeError); }
+try { weak.getOrInsertComputed(Symbol.for("shared"), function () { return 1; }); } catch (e) { console.log(e instanceof TypeError); }
+console.log(Map.prototype.getOrInsert.length, WeakMap.prototype.getOrInsertComputed.name);
+
+// ---- a with whose body doesn't parse leaves nothing behind for the scripts after it
+var failed = 0;
+for (var i = 0; i < 40; i++) {
+  try { (0, eval)("with ({}) { let z; let z; }"); } catch (e) { if (e instanceof SyntaxError) failed++; }
+}
+console.log(failed, (0, eval)("with ({ inside: 'found' }) inside"), (0, eval)("typeof inside"));

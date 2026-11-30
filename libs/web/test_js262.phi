@@ -34,6 +34,7 @@ phi.TestJs262:Library
 {
 	ptr<u8> args: 0;
 	u32 at_space: 0;
+	bln stress: false;
 	int n: 0;
 	u32 pos: 0;
 
@@ -55,6 +56,9 @@ phi.TestJs262:Library
 			args:at_space is 0;
 			harness_dir is args + at_space + 1;
 		;;
+		# (a list whose name ends in .stress: every test with a collection at every safepoint)
+		u32 name_len: (WlText.LenZ: args);
+		stress is name_len > 7 and (Mem.Equal: args + name_len - 7 '.stress' 7);
 		n is (OS.ReadFile: args list_buf LIST_ROOM - 1);
 		if n < 0
 			log 'no such list: ' args '\n';
@@ -381,6 +385,9 @@ phi.TestJs262:Library
 	# one way of running a test: true if it passed; cause says why not
 	[RunMode: ptr<u8> text: 0; u32 n: 0; ptr<JsT262Meta> m: 0; bln strict: false;]
 		ptr<JsRuntime> rt: (Js.New);
+		if stress
+			call Js.SetStress: true;
+		;;
 		rt.console_hook is addr Capture;
 		call captured.Clear;
 		call cause.Clear;
@@ -393,6 +400,9 @@ phi.TestJs262:Library
 
 	[RunInRuntime: ptr<u8> text: 0; u32 n: 0; ptr<JsT262Meta> m: 0; bln strict: false;]
 		if not (Harness: m) return false;
+		# (a script's import() reads modules as a module test's imports do)
+		JsModules.load is addr ModLoad;
+		JsModules.resolve is addr ModResolve;
 		if m.is_module
 			return (RunModule: m);
 		;;
@@ -498,8 +508,6 @@ phi.TestJs262:Library
 
 	# a module test: the test is a module, which may import others beside it (JsModules' hooks read them)
 	[RunModule: ptr<JsT262Meta> m: 0;]
-		JsModules.load is addr ModLoad;
-		JsModules.resolve is addr ModResolve;
 		JsTryState st;
 		call Js.TryBegin: addr st;
 		if call JsModules.Arrived: test_path file_buf test_n throws err
