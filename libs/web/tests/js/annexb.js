@@ -124,3 +124,8 @@ held.resolve(7);
 Promise.try(function (a, b) { return a + b; }, 1, 2).then(function (v) { console.log("try", v); });
 Promise.try(function () { throw new Error("thrown"); }).catch(function (e) { console.log("try caught", e.message); });
 console.log(Promise.withResolvers.length, Promise.try.length, Object.keys(held).join());
+
+// ---- a static method's own text, and the names a `with (array)` leaves to the code around it
+class Texts { static async *gen() {} static get size() { return 1; } static plain(a) {} }
+console.log(Texts.gen.toString(), "|", Object.getOwnPropertyDescriptor(Texts, "size").get.toString(), "|", Texts.plain.toString());
+console.log(Object.keys(Array.prototype[Symbol.unscopables]).join(), Object.getPrototypeOf(Array.prototype[Symbol.unscopables]));
