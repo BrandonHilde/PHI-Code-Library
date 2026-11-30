@@ -8,7 +8,7 @@ use netlib;
 use crypto.x509;
 use data.crc32;
 
-phi.TestTls:Program
+phi.TestTls:Library
 {
 	ptr<u8> all: 0;
 	u32 at_byte: 0;
@@ -19,6 +19,117 @@ phi.TestTls:Program
 	u32 made_length: 0;
 	ptr<u8> answer: 0;
 	u32 answer_length: 0;
+	int size: 0;
+	int read: 0;
+	u32 count: 0;
+	int right: 0;
+
+	# (what was the program's main code: suite.phi calls it)
+	[SuiteMain]
+		call NetLib.Start;
+		size is (OS.FileSize: 'tests/tls/cases.bin');
+		all is new u8[size];
+		read is (OS.ReadFile: 'tests/tls/cases.bin' all size);
+		made is new u8[200000];
+		answer is new u8[100001];
+		WireTls.random is addr Fill;
+		count is (U32);
+		pool_size is (U32);
+		pool is all + at_byte;
+		at_byte++ pool_size;
+		while u32 c: 0; c < count; c++;
+			str name: (Text);
+			str host: (Text);
+			bln fallback: (Byte) is 1;
+			X509.now is (U32);
+			u32 root_length: (U32);
+			ptr<u8> root: all + at_byte;
+			at_byte++ root_length;
+			u32 sent_length: (U32);
+			ptr<u8> sent: all + at_byte;
+			at_byte++ sent_length;
+			u32 got_length: (U32);
+			ptr<u8> got: all + at_byte;
+			at_byte++ got_length;
+			bln connects: (Byte) is 1;
+			u32 want_length: (U32);
+			u32 want_crc: (U32);
+			str error: (Text);
+
+			call X509.Untrust;
+			bln trusted: (X509.Trust: root root_length);
+			pool_at is 0;
+			made_length is 0;
+			answer_length is 0;
+			ptr<WireTlsSession> s: new WireTlsSession;
+			bln started: (WireTls.Client: s addr host:0 fallback);
+			bln asked: false;
+			u32 fed: 0;
+			while not s.failed
+				call Flush: s;
+				if s.connected and not asked
+					str request: ('GET / HTTP/1.0\r\nHost: ' host '\r\n\r\n');
+					int queued: (WireTls.Write: s addr request:0 request.len as u32);
+					call Flush: s;
+					asked is true;
+				;;
+				call Drain: s;
+				if fed >= got_length break;
+				u32 n: got_length - fed;
+				if n > 1000
+					n is 1000;
+				;;
+				if n > s.room
+					n is s.room;
+				;;
+				ptr<u8> room: (WireTls.Room: s);
+				while u32 i: 0; i < n; i++;
+					room:i is got:(fed + i);
+				;;
+				fed++ n;
+				bln going: (WireTls.Received: s n);
+			;;
+			call Flush: s;
+			call Drain: s;
+			bln same_sent: made_length is sent_length;
+			if same_sent
+				while u32 k: 0; k < sent_length; k++;
+					if made:k is not sent:k
+						same_sent is false;
+						break;
+					;;
+				;;
+			;;
+			bln good: false;
+			str how: '';
+			if connects
+				u32 crc: (Crc32.Of: answer answer_length);
+				good is same_sent and asked and answer_length is want_length and crc is want_crc;
+				how is ('connected, ' answer_length ' bytes of answer');
+			;;
+			else
+				str why: addr s.error;
+				good is same_sent and s.failed and (Starts: why error);
+				how is ('refused: ' error);
+			;;
+			if not same_sent
+				how++ (' (but sent ' made_length ' bytes, not the ' sent_length ' it sent before)');
+			;;
+			if not good
+				how++ (' -- got: connected ' s.connected ' failed ' s.failed ' ' addr s.error ', ' answer_length ' bytes');
+			;;
+			if good
+				right++;
+				log name ': ' how '\n';
+			;;
+			else
+				log 'WRONG ' name ': ' how '\n';
+			;;
+			call WireTls.Free: s;
+			free s;
+		;;
+		log right ' of ' count ' exchanges as before\n';
+	[end]
 
 	[Fill: ptr<u8> buffer: 0; u32 length: 0;]
 		while u32 i: 0; i < length; i++;
@@ -65,111 +176,6 @@ phi.TestTls:Program
 			answer_length++ n as u32;
 		;;
 	[end]
-
-	call NetLib.Start;
-	int size: (OS.FileSize: 'tests/tls/cases.bin');
-	all is new u8[size];
-	int read: (OS.ReadFile: 'tests/tls/cases.bin' all size);
-	made is new u8[200000];
-	answer is new u8[100001];
-	WireTls.random is addr Fill;
-	u32 count: (U32);
-	pool_size is (U32);
-	pool is all + at_byte;
-	at_byte++ pool_size;
-	int right: 0;
-	while u32 c: 0; c < count; c++;
-		str name: (Text);
-		str host: (Text);
-		bln fallback: (Byte) is 1;
-		X509.now is (U32);
-		u32 root_length: (U32);
-		ptr<u8> root: all + at_byte;
-		at_byte++ root_length;
-		u32 sent_length: (U32);
-		ptr<u8> sent: all + at_byte;
-		at_byte++ sent_length;
-		u32 got_length: (U32);
-		ptr<u8> got: all + at_byte;
-		at_byte++ got_length;
-		bln connects: (Byte) is 1;
-		u32 want_length: (U32);
-		u32 want_crc: (U32);
-		str error: (Text);
-
-		call X509.Untrust;
-		bln trusted: (X509.Trust: root root_length);
-		pool_at is 0;
-		made_length is 0;
-		answer_length is 0;
-		ptr<WireTlsSession> s: new WireTlsSession;
-		bln started: (WireTls.Client: s addr host:0 fallback);
-		bln asked: false;
-		u32 fed: 0;
-		while not s.failed
-			call Flush: s;
-			if s.connected and not asked
-				str request: ('GET / HTTP/1.0\r\nHost: ' host '\r\n\r\n');
-				int queued: (WireTls.Write: s addr request:0 request.len as u32);
-				call Flush: s;
-				asked is true;
-			;;
-			call Drain: s;
-			if fed >= got_length break;
-			u32 n: got_length - fed;
-			if n > 1000
-				n is 1000;
-			;;
-			if n > s.room
-				n is s.room;
-			;;
-			ptr<u8> room: (WireTls.Room: s);
-			while u32 i: 0; i < n; i++;
-				room:i is got:(fed + i);
-			;;
-			fed++ n;
-			bln going: (WireTls.Received: s n);
-		;;
-		call Flush: s;
-		call Drain: s;
-		bln same_sent: made_length is sent_length;
-		if same_sent
-			while u32 k: 0; k < sent_length; k++;
-				if made:k is not sent:k
-					same_sent is false;
-					break;
-				;;
-			;;
-		;;
-		bln good: false;
-		str how: '';
-		if connects
-			u32 crc: (Crc32.Of: answer answer_length);
-			good is same_sent and asked and answer_length is want_length and crc is want_crc;
-			how is ('connected, ' answer_length ' bytes of answer');
-		;;
-		else
-			str why: addr s.error;
-			good is same_sent and s.failed and (Starts: why error);
-			how is ('refused: ' error);
-		;;
-		if not same_sent
-			how++ (' (but sent ' made_length ' bytes, not the ' sent_length ' it sent before)');
-		;;
-		if not good
-			how++ (' -- got: connected ' s.connected ' failed ' s.failed ' ' addr s.error ', ' answer_length ' bytes');
-		;;
-		if good
-			right++;
-			log name ': ' how '\n';
-		;;
-		else
-			log 'WRONG ' name ': ' how '\n';
-		;;
-		call WireTls.Free: s;
-		free s;
-	;;
-	log right ' of ' count ' exchanges as before\n';
 
 	[Starts: str text: ''; str start: '';]
 		if text.len < start.len return false;

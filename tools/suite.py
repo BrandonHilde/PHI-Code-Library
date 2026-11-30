@@ -12,8 +12,9 @@ import re
 import sys
 
 # a declaration at the class's own level: TYPE NAME, with an array size, a value, or neither
-DECL = re.compile(r"^\t(?P<type>[A-Za-z_][\w.]*(?:<[^>]*>)?)\s+(?P<name>[A-Za-z_]\w*)(?P<rest>(?:\[[^\]]*\])?(?::.*)?)?;\s*$")
+DECL = re.compile(r"^\t(?P<type>[A-Za-z_][\w.]*(?:<[^>]*>)?)\s+(?P<name>[A-Za-z_]\w*)(?P<rest>(?:\[[^\]]*\])?(?::[^#]*?)?)?;\s*(?P<note>#.*)?$")
 NOT_TYPES = {"call", "if", "elif", "else", "while", "log", "exit", "return", "free", "throw", "break", "continue", "is"}
+SPLIT = re.compile(r"'[^']*'|[^\s']+")     # a value's words: numbers, and texts that may have spaces in them
 LITERAL = re.compile(r"-?\d[\w.]*|-?\d+\.\d+|'[^']*'|true|false|\[\d+\]|0x[0-9A-Fa-f]+")
 
 
@@ -50,36 +51,71 @@ for name in names:
     cls = re.match(r"phi\.(\w+):Program", lines[h]).group(1)
     if lines[h + 1].strip() != "{":
         sys.exit("%s: no { after the class" % name)
-    # the main code: from after { to the first `\texit 0;` at the class's own level
-    ends = [i for i in range(h + 2, len(lines)) if lines[i] == "\texit 0;"]
-    if not ends:
-        sys.exit("%s: no exit 0 ending its main code" % name)
-    e = ends[0]
-    body = lines[h + 2:e]
-    # A program's main code declares the class's own variables, which its functions use: they
-    # stay the class's. One set to a literal (or nothing) moves as it is; one set from an
-    # expression starts as nothing and is set where it was declared, so the order stays.
-    fields = []
-    kept = []
-    for l in body:
+    closes = [i for i in range(h + 2, len(lines)) if lines[i] == "}"]
+    if not closes:
+        sys.exit("%s: no } ending the class" % name)
+    close = closes[0]
+
+    # The class's own statements, wherever they are among its methods, are the program's main
+    # code, in the order they're written: they become SuiteMain. What it declares is the
+    # class's, which its methods use: a constant stays as it is; a variable set to a literal
+    # (or several, an array's values, or nothing) stays as it is; one set from an expression
+    # starts as nothing and is set where it was declared, so the order stays. Methods stay
+    # where they are, each with the comment above it.
+    fields, kept, methods, waiting = [], [], [], []
+    inside = False
+    for l in lines[h + 2:close]:
+        if inside:
+            methods.append(l)
+            if re.match(r"\t\[end\b", l):
+                inside = False
+            continue
+        if not l.strip() or l.lstrip().startswith("#"):
+            waiting.append(l)       # (a blank line or a comment: it goes with what comes next)
+            continue
+        if re.match(r"\t\[[A-Za-z_]", l):
+            methods += waiting + [l]
+            waiting = []
+            inside = not re.match(r"\t\[[^\]]*\].*\[end\b", l)
+            continue
+        if re.match(r"\tconst\s", l):
+            fields += [w for w in waiting if w.strip()] + [l]
+            waiting = []
+            continue
         m = DECL.match(l)
         if not m or m.group("type") in NOT_TYPES:
-            kept.append(l)
+            kept += waiting + [l]
+            waiting = []
             continue
         typ, var, rest = m.group("type"), m.group("name"), m.group("rest") or ""
-        if not rest.startswith(":") or LITERAL.fullmatch(rest[1:].strip().rstrip(";").strip()):
-            fields.append(l)
+        written = rest[1:].strip() if rest.startswith(":") else ""
+        words = SPLIT.findall(written)
+        if not rest.startswith(":") or LITERAL.fullmatch(written) or (words and all(LITERAL.fullmatch(w) for w in words)):
+            fields += [w for w in waiting if w.strip()] + [l]
+            waiting = []
             continue
-        value = rest[1:].strip().rstrip(";").rstrip()
-        fields.append("\t%s %s: %s;" % (typ, var, zero(typ)))
-        kept.append("\t%s is %s;" % (var, value))
+        fields.append("\t%s %s: %s;" % (typ, var, zero(typ)) + ("    " + m.group("note") if m.group("note") else ""))
+        kept += waiting + ["\t%s is %s;" % (var, written)]
+        waiting = []
+    kept += waiting
+    while kept and not kept[-1].strip():
+        kept.pop()
+    while kept and not kept[0].strip():
+        kept.pop(0)
+    body = kept
     run = fields + ([""] if fields else [])
     run += ["\t# (what was the program's main code: suite.phi calls it)", "\t[SuiteMain]"]
     # (exit 0 in the main code ended the program: now it ends the test)
     kept = [re.sub(r"^(\t+)exit 0;$", r"\1return;", l) for l in kept]
+    if kept and kept[-1] == "\treturn;":
+        kept.pop()
+        while kept and not kept[-1].strip():
+            kept.pop()
     run += [("\t" + l) if l.strip() else l for l in kept]
     run += ["\t[end]"]
-    out = lines[:h] + ["phi.%s:Library" % cls, "{"] + run + lines[e + 1:]
+    if methods and methods[0].strip():
+        run.append("")
+    out = lines[:h] + ["phi.%s:Library" % cls, "{"] + run + methods + lines[close:]
     # (the suite's start parameters are its own: a test gets what comes after --)
     out = [l.replace("(OS.Arguments)", "(Suite.Arguments)") for l in out]
     if not dry:
@@ -129,6 +165,7 @@ phi.Suite:Program
 
 	# the start parameters, split at spaces, up to --
 	[Args]
+		rest is '';                 # (set here: what's declared after the exit above is never run past)
 		ptr<u8> a: (OS.Arguments);
 		if a is 0 return;
 		str word: '';

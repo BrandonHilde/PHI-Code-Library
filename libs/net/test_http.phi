@@ -6,11 +6,204 @@
 use netlib;
 use memory.mem;
 
-phi.TestHttp:Program
+phi.TestHttp:Library
 {
 	int right: 0;
 	int count: 0;
 	u8 buffer[4096];
+	ptr<WireTarget> t: 0;
+	bln split: false;
+	int n: 0;
+	# what comes after an answer isn't its
+	WireAnswer a;
+	u32 used: 0;
+	u8 value[64];
+	int got1: 0;
+	int got2: 0;
+	int dict_size: 0;
+	ptr<u8> dict: 0;
+	int dict_read: 0;
+	bln given: false;
+	int size: 0;
+	ptr<u8> all: 0;
+	int read: 0;
+	u32 at_byte: 0;
+	u32 items: 0;
+	u32 text_length: 0;
+	ptr<u8> text: 0;
+
+	# (what was the program's main code: suite.phi calls it)
+	[SuiteMain]
+		call NetLib.Start;
+
+		call Split: 'https://Example.COM/a?b#c' true true 'example.com' 443 '/a?b';
+		call Split: 'http://h:8080' true false 'h' 8080 '/';
+		call Split: 'HTTP://h?q' true false 'h' 80 '/?q';
+		call Split: 'http://[::1]:81/x' true false '::1' 81 '/x';
+		call Split: 'http://user:pw@h/p' true false 'h' 80 '/p';
+		call Split: 'ftp://x/' false false '' 0 '';
+		call Split: 'http:///p' false false '' 0 '';
+		call Split: 'http://h:99999/' false false '' 0 '';
+
+		# RFC 3986 5.4.1 and 5.4.2, against http://a/b/c/d;p?q
+		call Resolve: 'g:h' 'g:h';
+		call Resolve: 'g' 'http://a/b/c/g';
+		call Resolve: './g' 'http://a/b/c/g';
+		call Resolve: 'g/' 'http://a/b/c/g/';
+		call Resolve: '/g' 'http://a/g';
+		call Resolve: '//g' 'http://g';
+		call Resolve: '?y' 'http://a/b/c/d;p?y';
+		call Resolve: 'g?y' 'http://a/b/c/g?y';
+		call Resolve: '#s' 'http://a/b/c/d;p?q#s';
+		call Resolve: 'g#s' 'http://a/b/c/g#s';
+		call Resolve: 'g?y#s' 'http://a/b/c/g?y#s';
+		call Resolve: ';x' 'http://a/b/c/;x';
+		call Resolve: 'g;x' 'http://a/b/c/g;x';
+		call Resolve: 'g;x?y#s' 'http://a/b/c/g;x?y#s';
+		call Resolve: '' 'http://a/b/c/d;p?q';
+		call Resolve: '.' 'http://a/b/c/';
+		call Resolve: './' 'http://a/b/c/';
+		call Resolve: '..' 'http://a/b/';
+		call Resolve: '../' 'http://a/b/';
+		call Resolve: '../g' 'http://a/b/g';
+		call Resolve: '../..' 'http://a/';
+		call Resolve: '../../' 'http://a/';
+		call Resolve: '../../g' 'http://a/g';
+		call Resolve: '../../../g' 'http://a/g';
+		call Resolve: '../../../../g' 'http://a/g';
+		call Resolve: '/./g' 'http://a/g';
+		call Resolve: '/../g' 'http://a/g';
+		call Resolve: 'g.' 'http://a/b/c/g.';
+		call Resolve: '.g' 'http://a/b/c/.g';
+		call Resolve: 'g..' 'http://a/b/c/g..';
+		call Resolve: '..g' 'http://a/b/c/..g';
+		call Resolve: './../g' 'http://a/b/g';
+		call Resolve: './g/.' 'http://a/b/c/g/';
+		call Resolve: 'g/./h' 'http://a/b/c/g/h';
+		call Resolve: 'g/../h' 'http://a/b/c/h';
+		call Resolve: 'g;x=1/./y' 'http://a/b/c/g;x=1/y';
+		call Resolve: 'g;x=1/../y' 'http://a/b/c/y';
+		call Resolve: 'g?y/./x' 'http://a/b/c/g?y/./x';
+		call Resolve: 'g?y/../x' 'http://a/b/c/g?y/../x';
+		call Resolve: 'g#s/./x' 'http://a/b/c/g#s/./x';
+		call Resolve: 'g#s/../x' 'http://a/b/c/g#s/../x';
+		call Resolve: 'http:g' 'http:g';
+
+		# a request
+		t is new WireTarget;
+		split is (WireHttp.Split: 'http://example.com:8080/a/b?c=d' t);
+		n is (WireHttp.Request: addr buffer 4096 'GET' t 'Cookie: x=1\r\n' 0 false);
+		call Check: 'a GET' (Equal: addr buffer 'GET /a/b?c=d HTTP/1.1\r\nHost: example.com:8080\r\nUser-Agent: PHI\r\nAccept-Encoding: gzip, deflate\r\nConnection: keep-alive\r\nCookie: x=1\r\n\r\n') addr buffer;
+		split is (WireHttp.Split: 'https://[::1]/' t);
+		WireHttp.brotli is true;
+		n is (WireHttp.Request: addr buffer 4096 'POST' t 0 5 false);
+		WireHttp.brotli is false;
+		call Check: 'a POST' (Equal: addr buffer 'POST / HTTP/1.1\r\nHost: [::1]\r\nUser-Agent: PHI\r\nAccept-Encoding: gzip, deflate, br\r\nConnection: keep-alive\r\nContent-Length: 5\r\n\r\n') addr buffer;
+		call Check: 'a head too big for its room' (WireHttp.Request: addr buffer 20 'GET' t 0 0 false) is -1 'it fit';
+
+		# a host that turns away browsers it doesn't know is told a browser's usual User-Agent: it and the
+		# names under it, not a name that only ends the same, and not other hosts
+		WireHttp.compat_hosts is 'maps.test openstreetmap.org';
+		split is (WireHttp.Split: 'https://openstreetmap.org/' t);
+		call Check: 'compat: the host' (WireHttp.Compat: t) 'not compat';
+		split is (WireHttp.Split: 'https://Tile.OpenStreetMap.org/1/2/3.png' t);
+		call Check: 'compat: a name under it' (WireHttp.Compat: t) 'not compat';
+		n is (WireHttp.Request: addr buffer 4096 'GET' t 0 0 false);
+		call Check: 'compat: its User-Agent' (Equal: addr buffer 'GET /1/2/3.png HTTP/1.1\r\nHost: tile.openstreetmap.org\r\nUser-Agent: Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36 PHI/1.1\r\nAccept-Encoding: gzip, deflate\r\nConnection: keep-alive\r\n\r\n') addr buffer;
+		split is (WireHttp.Split: 'https://notopenstreetmap.org/' t);
+		call Check: 'compat: only ends the same' (WireHttp.Compat: t) is false 'compat';
+		split is (WireHttp.Split: 'https://example.com/' t);
+		call Check: 'compat: another host' (WireHttp.Compat: t) is false 'compat';
+		split is (WireHttp.Split: 'https://maps.test/' t);
+		call Check: 'compat: the first name' (WireHttp.Compat: t) 'not compat';
+		WireHttp.compat_hosts is '';
+		call Check: 'compat: none named' (WireHttp.Compat: t) is false 'compat';
+		free t;
+
+		# answers
+		call Answer: 'sized' 'HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello' false false 200 'hello' true;
+		call Answer: 'chunked' 'HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5;name=value\r\nhello\r\n6\r\n world\r\n0\r\nTrailer: z\r\n\r\n' false false 200 'hello world' true;
+		call Answer: 'chunk sizes in capitals' 'HTTP/1.1 200 OK\r\ntransfer-encoding: gzip, Chunked\r\n\r\nA\r\n0123456789\r\n0\r\n\r\n' false false 200 '0123456789' true;
+		call Answer: 'after 100 Continue' 'HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 201 Created\r\nContent-Length: 2\r\n\r\nok' false false 201 'ok' true;
+		call Answer: 'to the end (HTTP/1.0)' 'HTTP/1.0 200 OK\r\nContent-Type: text/plain\r\n\r\nall of it' true false 200 'all of it' false;
+		call Answer: 'HTTP/1.0 keep-alive' 'HTTP/1.0 200 OK\r\nConnection: Keep-Alive\r\nContent-Length: 1\r\n\r\nx' false false 200 'x' true;
+		call Answer: 'Connection: close' 'HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 3\r\n\r\nabc' false false 200 'abc' false;
+		call Answer: '304' 'HTTP/1.1 304 Not Modified\r\nContent-Length: 50\r\n\r\n' false false 304 '' true;
+		call Answer: 'a HEAD' 'HTTP/1.1 200 OK\r\nContent-Length: 50\r\n\r\n' false true 200 '' true;
+		call Answer: 'Content-Lengths that agree' 'HTTP/1.1 200 OK\r\nContent-Length: 3, 3\r\nContent-Length: 3\r\n\r\nabc' false false 200 'abc' true;
+		call Answer: 'bare newlines' 'HTTP/1.1 404 Not Found\nContent-Length: 4\n\nnope' false false 404 'nope' true;
+		call Answer: 'no reason phrase' 'HTTP/1.1 204\r\n\r\n' false false 204 '' true;
+		call Fails: 'Content-Lengths that disagree' 'HTTP/1.1 200 OK\r\nContent-Length: 5, 6\r\n\r\nhello' false 1000;
+		call Fails: 'a chunk size that isn\'t hex' 'HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\nhello\r\n' false 1000;
+		call Fails: 'a chunk longer than its size' 'HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhello\r\n' false 1000;
+		call Fails: 'cut short' 'HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nhell' true 1000;
+		call Fails: 'a body past the most' 'HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n' false 50;
+		call Fails: 'a chunked body past the most' 'HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nFFFFFFFF\r\n' false 50;
+		call Fails: 'not HTTP' 'SSH-2.0-OpenSSH\r\n\r\n' false 1000;
+		call Fails: 'a Content-Length that isn\'t a number' 'HTTP/1.1 200 OK\r\nContent-Length: 1e3\r\n\r\n' false 1000;
+		call Mem.Fill: addr a as ptr<u8> 0 sizeof WireAnswer;
+		used is (Feed: addr a 'HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nokHTTP/1.1' false false false 1000);
+		call Check: 'bytes after the answer left' used is 40 'they were taken';
+
+		# headers
+		used is (Feed: addr a 'HTTP/1.1 200 OK\r\nSet-Cookie: a=1\r\nset-cookie:  b=2 \r\nX-Empty:\r\nContent-Length: 0\r\n\r\n' false false false 1000);
+		got1 is (WireHttp.HeaderAt: addr a 'Set-Cookie' 0 addr value 64);
+		call Check: 'the first Set-Cookie' got1 is 3 and (Equal: addr value 'a=1') addr value;
+		got2 is (WireHttp.HeaderAt: addr a 'SET-COOKIE' 1 addr value 64);
+		call Check: 'the second, trimmed' got2 is 3 and (Equal: addr value 'b=2') addr value;
+		call Check: 'no third' (WireHttp.HeaderAt: addr a 'Set-Cookie' 2 addr value 64) is -1 'there was one';
+		call Check: 'an empty one' (WireHttp.Header: addr a 'X-Empty' addr value 64) is 0 'it wasn\'t empty';
+		call Check: 'one that isn\'t there' (WireHttp.Header: addr a 'Content' addr value 64) is -1 'it was found';
+		call Check: 'cut to its room' (WireHttp.Header: addr a 'Set-Cookie' addr value 3) is 2 'it wasn\'t cut';
+
+		# bodies unpacked
+		dict_size is (OS.FileSize: '../core/brotli/dictionary.bin');
+		dict is new u8[dict_size];
+		dict_read is (OS.ReadFile: '../core/brotli/dictionary.bin' dict dict_size);
+		given is (CoreBrotli.Dictionary: dict dict_size as u32);
+		size is (OS.FileSize: 'tests/http/bodies.bin');
+		all is new u8[size];
+		read is (OS.ReadFile: 'tests/http/bodies.bin' all size);
+		items is (U32: all);
+		text_length is (U32: all + 4);
+		text is all + 8;
+		at_byte is 8 + text_length;
+		while u32 i: 0; i < items; i++;
+			str name: '';
+			u32 nl: all:at_byte;
+			while u32 k: 0; k < nl; k++;
+				name++ all:(at_byte + 1 + k) as chr;
+			;;
+			at_byte++ 1 + nl;
+			str coding: '';
+			u32 cl: all:at_byte;
+			while u32 k2: 0; k2 < cl; k2++;
+				coding++ all:(at_byte + 1 + k2) as chr;
+			;;
+			at_byte++ 1 + cl;
+			u32 length: (U32: all + at_byte);
+			ptr<u8> data: all + at_byte + 4;
+			at_byte++ 4 + length;
+			str head: ('HTTP/1.1 200 OK\r\nContent-Encoding: ' coding '\r\nContent-Length: ' length '\r\n\r\n');
+			call WireHttp.Begin: addr a false 10000000;
+			used is (WireHttp.Take: addr a addr head:0 head.len as u32);
+			used is (WireHttp.Take: addr a data length);
+			bln unpacked: (WireHttp.Unpack: addr a);
+			str label: ('unpacked: ' name);
+			if (Equal: addr name:0 'gzip, cut short')
+				str said: ('it unpacked to ' a.body_length ' bytes');
+				call Check: addr label:0 not unpacked and a.body_length is length addr said:0;
+			;;
+			else
+				bln same: unpacked and a.body_length is text_length and (Mem.Equal: a.body text text_length);
+				str said2: (unpacked ' ' a.body_length ' bytes; ' addr a.error);
+				call Check: addr label:0 same addr said2:0;
+			;;
+		;;
+		call WireHttp.Free: addr a;
+
+		log right ' of ' count ' as they should be\n';
+	[end]
 
 	[Check: ptr<u8> name: 0; bln good: false; ptr<u8> got: 0;]
 		count++;
@@ -102,179 +295,4 @@ phi.TestHttp:Program
 		call Check: name a.failed and not a.done addr said:0;
 		call WireHttp.Free: addr a;
 	[end]
-
-	call NetLib.Start;
-
-	call Split: 'https://Example.COM/a?b#c' true true 'example.com' 443 '/a?b';
-	call Split: 'http://h:8080' true false 'h' 8080 '/';
-	call Split: 'HTTP://h?q' true false 'h' 80 '/?q';
-	call Split: 'http://[::1]:81/x' true false '::1' 81 '/x';
-	call Split: 'http://user:pw@h/p' true false 'h' 80 '/p';
-	call Split: 'ftp://x/' false false '' 0 '';
-	call Split: 'http:///p' false false '' 0 '';
-	call Split: 'http://h:99999/' false false '' 0 '';
-
-	# RFC 3986 5.4.1 and 5.4.2, against http://a/b/c/d;p?q
-	call Resolve: 'g:h' 'g:h';
-	call Resolve: 'g' 'http://a/b/c/g';
-	call Resolve: './g' 'http://a/b/c/g';
-	call Resolve: 'g/' 'http://a/b/c/g/';
-	call Resolve: '/g' 'http://a/g';
-	call Resolve: '//g' 'http://g';
-	call Resolve: '?y' 'http://a/b/c/d;p?y';
-	call Resolve: 'g?y' 'http://a/b/c/g?y';
-	call Resolve: '#s' 'http://a/b/c/d;p?q#s';
-	call Resolve: 'g#s' 'http://a/b/c/g#s';
-	call Resolve: 'g?y#s' 'http://a/b/c/g?y#s';
-	call Resolve: ';x' 'http://a/b/c/;x';
-	call Resolve: 'g;x' 'http://a/b/c/g;x';
-	call Resolve: 'g;x?y#s' 'http://a/b/c/g;x?y#s';
-	call Resolve: '' 'http://a/b/c/d;p?q';
-	call Resolve: '.' 'http://a/b/c/';
-	call Resolve: './' 'http://a/b/c/';
-	call Resolve: '..' 'http://a/b/';
-	call Resolve: '../' 'http://a/b/';
-	call Resolve: '../g' 'http://a/b/g';
-	call Resolve: '../..' 'http://a/';
-	call Resolve: '../../' 'http://a/';
-	call Resolve: '../../g' 'http://a/g';
-	call Resolve: '../../../g' 'http://a/g';
-	call Resolve: '../../../../g' 'http://a/g';
-	call Resolve: '/./g' 'http://a/g';
-	call Resolve: '/../g' 'http://a/g';
-	call Resolve: 'g.' 'http://a/b/c/g.';
-	call Resolve: '.g' 'http://a/b/c/.g';
-	call Resolve: 'g..' 'http://a/b/c/g..';
-	call Resolve: '..g' 'http://a/b/c/..g';
-	call Resolve: './../g' 'http://a/b/g';
-	call Resolve: './g/.' 'http://a/b/c/g/';
-	call Resolve: 'g/./h' 'http://a/b/c/g/h';
-	call Resolve: 'g/../h' 'http://a/b/c/h';
-	call Resolve: 'g;x=1/./y' 'http://a/b/c/g;x=1/y';
-	call Resolve: 'g;x=1/../y' 'http://a/b/c/y';
-	call Resolve: 'g?y/./x' 'http://a/b/c/g?y/./x';
-	call Resolve: 'g?y/../x' 'http://a/b/c/g?y/../x';
-	call Resolve: 'g#s/./x' 'http://a/b/c/g#s/./x';
-	call Resolve: 'g#s/../x' 'http://a/b/c/g#s/../x';
-	call Resolve: 'http:g' 'http:g';
-
-	# a request
-	ptr<WireTarget> t: new WireTarget;
-	bln split: (WireHttp.Split: 'http://example.com:8080/a/b?c=d' t);
-	int n: (WireHttp.Request: addr buffer 4096 'GET' t 'Cookie: x=1\r\n' 0 false);
-	call Check: 'a GET' (Equal: addr buffer 'GET /a/b?c=d HTTP/1.1\r\nHost: example.com:8080\r\nUser-Agent: PHI\r\nAccept-Encoding: gzip, deflate\r\nConnection: keep-alive\r\nCookie: x=1\r\n\r\n') addr buffer;
-	split is (WireHttp.Split: 'https://[::1]/' t);
-	WireHttp.brotli is true;
-	n is (WireHttp.Request: addr buffer 4096 'POST' t 0 5 false);
-	WireHttp.brotli is false;
-	call Check: 'a POST' (Equal: addr buffer 'POST / HTTP/1.1\r\nHost: [::1]\r\nUser-Agent: PHI\r\nAccept-Encoding: gzip, deflate, br\r\nConnection: keep-alive\r\nContent-Length: 5\r\n\r\n') addr buffer;
-	call Check: 'a head too big for its room' (WireHttp.Request: addr buffer 20 'GET' t 0 0 false) is -1 'it fit';
-
-	# a host that turns away browsers it doesn't know is told a browser's usual User-Agent: it and the
-	# names under it, not a name that only ends the same, and not other hosts
-	WireHttp.compat_hosts is 'maps.test openstreetmap.org';
-	split is (WireHttp.Split: 'https://openstreetmap.org/' t);
-	call Check: 'compat: the host' (WireHttp.Compat: t) 'not compat';
-	split is (WireHttp.Split: 'https://Tile.OpenStreetMap.org/1/2/3.png' t);
-	call Check: 'compat: a name under it' (WireHttp.Compat: t) 'not compat';
-	n is (WireHttp.Request: addr buffer 4096 'GET' t 0 0 false);
-	call Check: 'compat: its User-Agent' (Equal: addr buffer 'GET /1/2/3.png HTTP/1.1\r\nHost: tile.openstreetmap.org\r\nUser-Agent: Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36 PHI/1.1\r\nAccept-Encoding: gzip, deflate\r\nConnection: keep-alive\r\n\r\n') addr buffer;
-	split is (WireHttp.Split: 'https://notopenstreetmap.org/' t);
-	call Check: 'compat: only ends the same' (WireHttp.Compat: t) is false 'compat';
-	split is (WireHttp.Split: 'https://example.com/' t);
-	call Check: 'compat: another host' (WireHttp.Compat: t) is false 'compat';
-	split is (WireHttp.Split: 'https://maps.test/' t);
-	call Check: 'compat: the first name' (WireHttp.Compat: t) 'not compat';
-	WireHttp.compat_hosts is '';
-	call Check: 'compat: none named' (WireHttp.Compat: t) is false 'compat';
-	free t;
-
-	# answers
-	call Answer: 'sized' 'HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello' false false 200 'hello' true;
-	call Answer: 'chunked' 'HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5;name=value\r\nhello\r\n6\r\n world\r\n0\r\nTrailer: z\r\n\r\n' false false 200 'hello world' true;
-	call Answer: 'chunk sizes in capitals' 'HTTP/1.1 200 OK\r\ntransfer-encoding: gzip, Chunked\r\n\r\nA\r\n0123456789\r\n0\r\n\r\n' false false 200 '0123456789' true;
-	call Answer: 'after 100 Continue' 'HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 201 Created\r\nContent-Length: 2\r\n\r\nok' false false 201 'ok' true;
-	call Answer: 'to the end (HTTP/1.0)' 'HTTP/1.0 200 OK\r\nContent-Type: text/plain\r\n\r\nall of it' true false 200 'all of it' false;
-	call Answer: 'HTTP/1.0 keep-alive' 'HTTP/1.0 200 OK\r\nConnection: Keep-Alive\r\nContent-Length: 1\r\n\r\nx' false false 200 'x' true;
-	call Answer: 'Connection: close' 'HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 3\r\n\r\nabc' false false 200 'abc' false;
-	call Answer: '304' 'HTTP/1.1 304 Not Modified\r\nContent-Length: 50\r\n\r\n' false false 304 '' true;
-	call Answer: 'a HEAD' 'HTTP/1.1 200 OK\r\nContent-Length: 50\r\n\r\n' false true 200 '' true;
-	call Answer: 'Content-Lengths that agree' 'HTTP/1.1 200 OK\r\nContent-Length: 3, 3\r\nContent-Length: 3\r\n\r\nabc' false false 200 'abc' true;
-	call Answer: 'bare newlines' 'HTTP/1.1 404 Not Found\nContent-Length: 4\n\nnope' false false 404 'nope' true;
-	call Answer: 'no reason phrase' 'HTTP/1.1 204\r\n\r\n' false false 204 '' true;
-	call Fails: 'Content-Lengths that disagree' 'HTTP/1.1 200 OK\r\nContent-Length: 5, 6\r\n\r\nhello' false 1000;
-	call Fails: 'a chunk size that isn\'t hex' 'HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\nhello\r\n' false 1000;
-	call Fails: 'a chunk longer than its size' 'HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhello\r\n' false 1000;
-	call Fails: 'cut short' 'HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nhell' true 1000;
-	call Fails: 'a body past the most' 'HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n' false 50;
-	call Fails: 'a chunked body past the most' 'HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nFFFFFFFF\r\n' false 50;
-	call Fails: 'not HTTP' 'SSH-2.0-OpenSSH\r\n\r\n' false 1000;
-	call Fails: 'a Content-Length that isn\'t a number' 'HTTP/1.1 200 OK\r\nContent-Length: 1e3\r\n\r\n' false 1000;
-
-	# what comes after an answer isn't its
-	WireAnswer a;
-	call Mem.Fill: addr a as ptr<u8> 0 sizeof WireAnswer;
-	u32 used: (Feed: addr a 'HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nokHTTP/1.1' false false false 1000);
-	call Check: 'bytes after the answer left' used is 40 'they were taken';
-
-	# headers
-	used is (Feed: addr a 'HTTP/1.1 200 OK\r\nSet-Cookie: a=1\r\nset-cookie:  b=2 \r\nX-Empty:\r\nContent-Length: 0\r\n\r\n' false false false 1000);
-	u8 value[64];
-	int got1: (WireHttp.HeaderAt: addr a 'Set-Cookie' 0 addr value 64);
-	call Check: 'the first Set-Cookie' got1 is 3 and (Equal: addr value 'a=1') addr value;
-	int got2: (WireHttp.HeaderAt: addr a 'SET-COOKIE' 1 addr value 64);
-	call Check: 'the second, trimmed' got2 is 3 and (Equal: addr value 'b=2') addr value;
-	call Check: 'no third' (WireHttp.HeaderAt: addr a 'Set-Cookie' 2 addr value 64) is -1 'there was one';
-	call Check: 'an empty one' (WireHttp.Header: addr a 'X-Empty' addr value 64) is 0 'it wasn\'t empty';
-	call Check: 'one that isn\'t there' (WireHttp.Header: addr a 'Content' addr value 64) is -1 'it was found';
-	call Check: 'cut to its room' (WireHttp.Header: addr a 'Set-Cookie' addr value 3) is 2 'it wasn\'t cut';
-
-	# bodies unpacked
-	int dict_size: (OS.FileSize: '../core/brotli/dictionary.bin');
-	ptr<u8> dict: new u8[dict_size];
-	int dict_read: (OS.ReadFile: '../core/brotli/dictionary.bin' dict dict_size);
-	bln given: (CoreBrotli.Dictionary: dict dict_size as u32);
-	int size: (OS.FileSize: 'tests/http/bodies.bin');
-	ptr<u8> all: new u8[size];
-	int read: (OS.ReadFile: 'tests/http/bodies.bin' all size);
-	u32 at_byte: 0;
-	u32 items: (U32: all);
-	u32 text_length: (U32: all + 4);
-	ptr<u8> text: all + 8;
-	at_byte is 8 + text_length;
-	while u32 i: 0; i < items; i++;
-		str name: '';
-		u32 nl: all:at_byte;
-		while u32 k: 0; k < nl; k++;
-			name++ all:(at_byte + 1 + k) as chr;
-		;;
-		at_byte++ 1 + nl;
-		str coding: '';
-		u32 cl: all:at_byte;
-		while u32 k2: 0; k2 < cl; k2++;
-			coding++ all:(at_byte + 1 + k2) as chr;
-		;;
-		at_byte++ 1 + cl;
-		u32 length: (U32: all + at_byte);
-		ptr<u8> data: all + at_byte + 4;
-		at_byte++ 4 + length;
-		str head: ('HTTP/1.1 200 OK\r\nContent-Encoding: ' coding '\r\nContent-Length: ' length '\r\n\r\n');
-		call WireHttp.Begin: addr a false 10000000;
-		used is (WireHttp.Take: addr a addr head:0 head.len as u32);
-		used is (WireHttp.Take: addr a data length);
-		bln unpacked: (WireHttp.Unpack: addr a);
-		str label: ('unpacked: ' name);
-		if (Equal: addr name:0 'gzip, cut short')
-			str said: ('it unpacked to ' a.body_length ' bytes');
-			call Check: addr label:0 not unpacked and a.body_length is length addr said:0;
-		;;
-		else
-			bln same: unpacked and a.body_length is text_length and (Mem.Equal: a.body text text_length);
-			str said2: (unpacked ' ' a.body_length ' bytes; ' addr a.error);
-			call Check: addr label:0 same addr said2:0;
-		;;
-	;;
-	call WireHttp.Free: addr a;
-
-	log right ' of ' count ' as they should be\n';
 }

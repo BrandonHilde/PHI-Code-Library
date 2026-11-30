@@ -29,8 +29,8 @@ A `.expected` is saved only after it's been read and understood.
 A test of a library's source builds the whole library into itself. weblib's 42 internal tests,
 each its own program, compiled weblib 42 times for each system: about 62 MB of assembly a time.
 On this Mac that was about 31 minutes for macOS and 56 for Linux's two targets, before a test had
-told us anything. So a library whose tests are many and heavy has them as one program, `suite.phi`,
-built once for each system:
+told us anything. So every library's everyday tests are one program, `suite.phi`, built once for
+each system (weblib's since 2026-11-28, all nine since 2026-11-30: no test is a program of its own):
 
 | weblib's 42 tests (2026-11-28, Mac with Lima) | One program each | The suite |
 |---|---|---|
@@ -40,6 +40,17 @@ built once for each system:
 
 (Linux's programs are x86, and Lima's machine here is ARM: they run under emulation, which is most
 of what's left.)
+
+All nine libraries' everyday tests, on macOS and both Linuxes (2026-11-30): 23 minutes, of which
+under one is building. imagelib's 12 tests build in 4 s for a system where each took that much
+alone; what's left is running them, 3 s on the Mac, 160 s on emulated 64-bit Linux and 345 s on
+32-bit.
+
+**What a test may not do, since others follow it in the same program:** end the program when it
+has passed (`exit 0`: a test's `SuiteMain` returns, and so does a runner several tests share, such
+as `ImgTestCases.Run`), or leave something the next test would see changed. `tools/suite.py` makes
+a test that was a program into a library: its main code, wherever it is among its methods, becomes
+`SuiteMain`; what that code declares stays the class's.
 
 **How it works.** Each `test_NAME.phi` is a library, `phi.TestName:Library`, whose `[SuiteMain]`
 is what the test does. `suite.phi` is a program that `use`s every test and calls each one's

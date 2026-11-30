@@ -1,0 +1,102 @@
+# The library's everyday tests as one program, built once for each system: each test_NAME.phi is a
+# library whose SuiteMain is what it checks, called here in turn between two lines that say which it is
+# ("=== suite begin NAME" and "=== suite end NAME"); build.ps1 splits what it prints at them and
+# compares each test's part with its NAME.expected. A test that stops the program (a crash, or its
+# exit 1) has a begin and no end: the tests after it haven't run.
+#
+#   suite                          every test
+#   suite test_css test_page_mse   the tests whose names start with those
+#   suite --from test_page         that test (the first whose name starts so) and those after it
+#   suite test_js262 -- LIST       what comes after -- is the tests' own start parameters
+#
+# Made by tools/suite.py (docs/testing.md); the list below is its: run it again after adding a test.
+use test_edit;
+
+phi.Suite:Program
+{
+	call Args;
+	if (Wanted: 'test_edit')
+		call Begin: 'test_edit';
+		call TestEdit.SuiteMain;
+		call Finish: 'test_edit';
+	;;
+	log '=== suite done\n';
+	exit 0;
+
+	str words[64];
+	int count: 0;
+	bln from: false;            # --from: the first wanted starts a run of all after it
+	bln going: false;
+	ptr<u8> rest: '';           # what comes after --: the tests' own parameters
+
+	# what a test is given as its start parameters (what OS.Arguments was when it was a program)
+	[Arguments: : ptr<u8>]
+	[end: rest]
+
+	# the start parameters, split at spaces, up to --
+	[Args]
+		rest is '';                 # (set here: what's declared after the exit above is never run past)
+		ptr<u8> a: (OS.Arguments);
+		if a is 0 return;
+		str word: '';
+		int i: 0;
+		while true
+			chr c: a:i as chr;
+			if c is 0 or c is ' '
+				if word.len > 0
+					if word is '--'
+						# (the rest, from after its space)
+						if c is ' '
+							rest is a + i + 1;
+						;;
+						return;
+					;;
+					elif word is '--from'
+						from is true;
+					;;
+					elif count < 64
+						words:count is word;
+						count++;
+					;;
+				;;
+				word is '';
+				if c is 0
+					break;
+				;;
+			;;
+			else
+				word++ c;
+			;;
+			i++;
+		;;
+	[end]
+
+	[Wanted: ptr<u8> name: 0;]
+		if count is 0 return true;
+		if going return true;
+		while int k: 0; k < count; k++;
+			if (Starts: name words:k)
+				if from
+					going is true;
+				;;
+				return true;
+			;;
+		;;
+	[end: false]
+
+	[Starts: ptr<u8> name: 0; ptr<u8> what: 0;]
+		int k: 0;
+		while what:k is not 0
+			if name:k is not what:k return false;
+			k++;
+		;;
+	[end: true]
+
+	[Begin: ptr<u8> name: 0;]
+		log '=== suite begin ' name '\n';
+	[end]
+
+	[Finish: ptr<u8> name: 0;]
+		log '\n=== suite end ' name '\n';
+	[end]
+}
