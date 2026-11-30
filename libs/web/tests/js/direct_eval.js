@@ -54,3 +54,35 @@ function t3(a = eval("var other = 2; other"), b = a + 1) { return b; }
 console.log("another name:", t3());
 function t4() { let inner = 1; { try { eval("var inner = 2"); } catch (err) { return err instanceof SyntaxError; } } }
 console.log("a var past a let:", t4());
+
+// ---- what eval's code declares is the calling function's from then on
+function a() { eval("var fresh = 3"); return fresh + " " + typeof fresh; }
+console.log("a new var, seen after:", a(), typeof fresh);
+function b() { eval("function made() { return 'made ' + (this === undefined || this === globalThis); }"); return made(); }
+console.log("a new function:", b(), typeof made);
+function c() { var before = typeof later; eval("var later = 1"); return before + " " + later; }
+console.log("not there until it runs:", c());
+function d() { eval("var x = 1"); eval("x++; var y = x * 10"); return x + " " + y; }
+console.log("two evals:", d());
+function e() { eval("var gone = 1"); var was = delete gone; return was + " " + typeof gone; }
+console.log("delete takes it away:", e());
+function f() { eval("var inner = 'eval'"); return (function () { return inner; })(); }
+console.log("seen from a nested function:", f());
+function g() { var keep = "own"; eval("var keep; var other = keep + '!'"); return keep + " " + other; }
+console.log("a var the function has is that one:", g());
+function h() { var toString = 1; eval("var valueOf = 2"); return typeof hasOwnProperty + " " + toString + " " + valueOf; }
+console.log("an object's names don't leak in:", h());
+var top1 = "g"; function i() { eval("var top1 = 'local'"); return top1; }
+console.log("shadows a global:", i(), top1);
+function j() { return [1, 2].map(function (v) { eval("var doubled = v * 2"); return doubled; }).join(); }
+console.log("each call its own:", j());
+function k() { for (var n = 0; n < 2; n++) { eval("var count = (typeof count === 'undefined' ? 0 : count) + 1"); } return count; }
+console.log("kept across a loop:", k());
+function l() { eval("var x = 1"); return (() => { eval("var x = 2"); return x; })() + " " + x; }
+console.log("an arrow's own:", l());
+function m() { "use strict"; eval("var s = 1"); return typeof s; }
+console.log("strict: nothing added:", m());
+function n(p = eval("var q = 5; q"), r = () => q) { return p + " " + r(); }
+console.log("from a parameter:", n());
+function o() { eval("var x = 1; { function blockfn() { return x; } }"); return typeof blockfn; }
+console.log("a function in a block of eval's code:", o());

@@ -424,6 +424,12 @@ phi.JsCompile:Library
 
 	# ---- a direct eval's place (JsScopes: direct eval) ----
 
+	# for a direct eval's code: the variable of the function it was called from that holds what
+	# evals declare there, or 0 (it was called from a script's top, or from strict code)
+	[EvalVarsOf: ptr<JsFnInfo> info: 0; : ptr<JsVar>]
+		if (info.node.flags & JsN.FN_EVAL) is 0 or info.parent is 0 return 0;
+	[end: info.parent.evalvars_var]
+
 	# A constant for the place eval is called from: [[each function's flags, innermost first], what the
 	# call may write (its X_EVAL_ flags), then for each block here that has a scope, innermost first:
 	# [its kind, which function it's of, then for each variable its name, kind, slot and whether a
@@ -1261,7 +1267,14 @@ phi.JsCompile:Library
 				u32 miss: (WithHas: r callee.name);
 				call GetVarOp: r.info as ptr<JsVar> false;
 				call Line: callee.line;
-				call OpA: JsOp.METHOD (Atom: callee.name);
+				if (r.flags & JsN.X_EVALVARS) is not 0
+					# (a variable an eval declared, not an object's method: no this)
+					call OpA: JsOp.GETFIELD (Atom: callee.name);
+					call Op: JsOp.UNDEF;
+				;;
+				else
+					call OpA: JsOp.METHOD (Atom: callee.name);
+				;;
 				done is (Jump: JsOp.JMP done);
 				call Adjust: -2;
 				call Bind: miss;
@@ -2845,11 +2858,24 @@ phi.JsCompile:Library
 				ptr<JsCode> c: (CompileFn: t.a);
 				call OpA: JsOp.CLOSURE (ConstNew: (JsV.Cell: c as ptr<u8>));
 				ptr<JsVar> v: (JsScopes.Lookup: b t.a.name);
-				if v is 0 and b.kind is JsScopes.B_GLOBAL and b.parent is not 0 and b.parent.outside
+				if b.kind is JsScopes.B_GLOBAL and b.parent is not 0 and b.parent.outside
 					# (a direct eval's function, where the calling function has a variable of its name: that one)
-					ptr<JsVar> theirs: (JsScopes.OutsideVar: b.parent t.a.name t.line false);
+					ptr<JsVar> theirs: 0;
+					if v is 0
+						theirs is (JsScopes.OutsideVar: b.parent t.a.name t.line false);
+					;;
 					if theirs is not 0
 						call SetVarOp: theirs false;
+						s is s.next;
+						continue;
+					;;
+					ptr<JsVar> held: (EvalVarsOf: cf.info);
+					if held is not 0
+						# [function] -> []: on the calling function's object for what its evals declare
+						call GetVarOp: held false;
+						call Op: JsOp.SWAP;
+						call OpA: JsOp.SETFIELD (Atom: t.a.name);
+						call Op: JsOp.POP;
 						s is s.next;
 						continue;
 					;;
@@ -3175,7 +3201,17 @@ phi.JsCompile:Library
 		if n.info is 0
 			if not (cf.block.kind is JsScopes.B_GLOBAL)
 				call GetVarOp: inner false;
-				call OpA: JsOp.ANNEX_GLOBAL (Atom: n.a.name);
+				ptr<JsVar> held: (EvalVarsOf: cf.info);
+				if held is not 0
+					# (in a direct eval's code: the var is the calling function's, among what its evals declared)
+					call GetVarOp: held false;
+					call Op: JsOp.SWAP;
+					call OpA: JsOp.SETFIELD (Atom: n.a.name);
+					call Op: JsOp.POP;
+				;;
+				else
+					call OpA: JsOp.ANNEX_GLOBAL (Atom: n.a.name);
+				;;
 			;;
 			return;
 		;;
@@ -3767,7 +3803,26 @@ phi.JsCompile:Library
 		# declare the globals: they all exist before any code runs, or none do
 		ptr<JsObj> list: (JsObjs.NewArray: 8);
 		bln is_eval: (f.flags & JsN.FN_EVAL) is not 0;
+		# (a direct eval called from a function: what it declares is that function's, kept in the
+		# function's object for them: JsScopes, eval's own variables)
+		ptr<JsVar> theirs: (EvalVarsOf: info);
 		ptr<JsVar> v: top.vars;
+		if theirs is not 0 and top.kind is JsScopes.B_GLOBAL
+			bln any: false;
+			while v is not 0
+				if v.kind is JsScopes.V_VAR or v.kind is JsScopes.V_FUNC
+					if not any
+						call GetVarOp: theirs false;
+						any is true;
+					;;
+					call OpA: JsOp.EVAL_DECL (Atom: v.name);
+				;;
+				v is v.next;
+			;;
+			if any
+				call SetVarOp: theirs false;
+			;;
+		;;
 		while v is not 0
 			u32 k: v.kind;
 			if k is JsScopes.V_VAR or k is JsScopes.V_FUNC or k is JsScopes.V_LET or k is JsScopes.V_CONST or k is JsScopes.V_CLASS

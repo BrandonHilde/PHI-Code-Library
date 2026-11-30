@@ -48,6 +48,7 @@ struct.JsFnInfo
 	ptr<JsVar> func_var;
 	ptr<JsVar> args_var;
 	ptr<JsVar> fname_var;
+	ptr<JsVar> evalvars_var;   # (JsScopes: eval's own variables)
 	u32 mapped_skip;       # parameters repeated later on: not mapped to arguments
 	u32 nparams;           # how many stack slots hold arguments
 	bln uses_this;
@@ -84,6 +85,7 @@ phi.JsScopes:Library
 	const u32 V_CLASS_NAME: 17;  # a class's name inside itself: can't be assigned
 	const u32 V_BLOCK_FUNC2: 18; # an async function or generator in a block: may not repeat
 	const u32 V_IMPORT: 19;    # a module's imported name: a reference reads its namespace
+	const u32 V_EVALVARS: 20;  # a function's object for the variables its evals declared (or nothing, until one does)
 
 	# block kinds
 	const u32 B_GLOBAL: 1;     # a script's top: its names are global variables, not slots
@@ -370,14 +372,71 @@ phi.JsScopes:Library
 		;;
 	[end: 0 as ptr<JsVar>]
 
+	# ---- eval's own variables ----
+	#
+	# A var (or function) that a direct eval's code declares, which the function calling it hasn't,
+	# is a new variable of that function, there from then on for everything in the function. A
+	# function's variables are laid out when it's compiled, so these are kept apart: a function that
+	# calls eval by name in sloppy code (FN_HAS_EVAL) has one more variable, an object that holds
+	# what its evals declared (nothing until one does), and every name in the function that isn't
+	# one of its own variables is looked for there first, as a name inside a with is looked for on
+	# the with's object. The same steps do both: a name's e is the list of objects to ask, innermost
+	# first, and one of these is marked X_EVALVARS (a function called through it has no this).
+
+	# n's e, with the eval-variable objects of the functions round it put in among the withs'
+	[EvalVarNames: ptr<JsNode> n: 0;]
+		# (once a name)
+		ptr<JsNode> had: n.e;
+		while had is not 0
+			if (had.flags & JsN.X_EVALVARS) is not 0 return;
+			had is had.e;
+		;;
+		ptr<JsFnInfo> f: fn;
+		while f is not 0
+			if f.evalvars_var is not 0
+				ptr<JsNode> r: (arena.Alloc: sizeof JsNode) as ptr<JsNode>;
+				r.kind is JsN.IDENT as u16;
+				r.line is n.line;
+				r.pos is n.pos;
+				r.name is JsRt.A.evalvars;
+				r.flags is JsN.X_EVALVARS;
+				r.info is f.evalvars_var as ptr<u8>;
+				u32 depth: (BlockDepth: f.evalvars_var.block);
+				# after every object of a deeper block, before the rest
+				ptr<JsNode> before: n;
+				while before.e is not 0 and before.e.info is not 0
+					ptr<JsVar> theirs: before.e.info as ptr<JsVar>;
+					if (BlockDepth: theirs.block) <= depth break;
+					before is before.e;
+				;;
+				r.e is before.e;
+				before.e is r;
+			;;
+			f is f.parent;
+		;;
+	[end]
+
+	[BlockDepth: ptr<JsBlock> b: 0; : u32]
+		u32 depth: 0;
+		while b is not 0
+			depth++;
+			b is b.parent;
+		;;
+	[end: depth]
+
 	[NoteRef: ptr<JsNode> n: 0;]
 		# (inside a with: the names for the objects around it, too)
 		if n.e is not 0 and n.kind is JsN.IDENT
 			ptr<JsNode> r: n.e;
 			while r is not 0
-				r.info is (Resolve: r.name) as ptr<u8>;
+				if (r.flags & JsN.X_EVALVARS) is 0
+					r.info is (Resolve: r.name) as ptr<u8>;
+				;;
 				r is r.e;
 			;;
+		;;
+		if n.kind is JsN.IDENT
+			call EvalVarNames: n;
 		;;
 		ptr<JsVar> v: (Resolve: n.name);
 		n.info is v as ptr<u8>;
@@ -563,6 +622,9 @@ phi.JsScopes:Library
 				;;
 				elif kind is V_FNAME
 					of.fname_var is v;
+				;;
+				elif kind is V_EVALVARS
+					of.evalvars_var is v;
 				;;
 				count++;
 				at_++ 4;
@@ -1298,9 +1360,12 @@ phi.JsScopes:Library
 			# (inside a with: the names for the objects around it, as NoteRef has them)
 			ptr<JsNode> r: t.e;
 			while r is not 0
-				r.info is (Resolve: r.name) as ptr<u8>;
+				if (r.flags & JsN.X_EVALVARS) is 0
+					r.info is (Resolve: r.name) as ptr<u8>;
+				;;
 				r is r.e;
 			;;
+			call EvalVarNames: t;
 			return;
 		;;
 		if k is JsN.DEFAULT
@@ -1351,6 +1416,11 @@ phi.JsScopes:Library
 		info.top is top;
 		info.body is top;
 		cur is top;
+		if (f.flags & JsN.FN_HAS_EVAL) is not 0
+			info.evalvars_var is (AddVar: top JsRt.A.evalvars V_EVALVARS 0);
+			info.evalvars_var.captured is true;
+			info.evalvars_var.used is true;
+		;;
 		bln simple: (f.flags & JsN.FN_SIMPLE) is not 0;
 		# parameters
 		if (f.flags & JsN.FN_FIELDS) is 0

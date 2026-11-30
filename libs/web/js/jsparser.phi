@@ -50,6 +50,7 @@ struct.JsPCtx
 	bln in_field;           # a class field's initializer: `arguments` is an error
 	bln in_static_block;
 	bln in_params;          # parameters of a generator or async function: no yield or await expressions
+	bln has_eval;           # eval(...) is called by name in it, in sloppy code: its code may declare variables here
 }
 
 # the node kinds and their flags
@@ -150,6 +151,7 @@ phi.JsN:Library
 	const u32 FN_STATIC_INIT: 131072;
 	const u32 FN_NAME_REF: 262144;
 	const u32 FN_MODULE: 524288;   # a module's function: its top-level functions are lexical, as a module's are
+	const u32 FN_HAS_EVAL: 1048576;    # eval(...) is called by name in it, in sloppy code: a var its code declares is this function's (JsScopes: eval's own variables)
 
 	# flags on others
 	const u32 X_COMPUTED: 1;
@@ -167,6 +169,7 @@ phi.JsN:Library
 	const u32 X_EVAL_SUPERCALL: 0x20000000;   # ... where super() may be
 	const u32 X_EVAL_FIELD: 0x40000000;       # ... in a class field's initializer: no `arguments`
 	const u32 X_EVAL_PARAMS: 0x80000000;      # ... among a function's parameters, when they have a scope of their own (set by JsScopes)
+	const u32 X_EVALVARS: 0x4000000;  # on a name's e: not a with's object but a function's own for what its evals declared (a call through it has no this)
 	const u32 X_AWAIT: 256;
 	const u32 X_PROTO: 512;    # __proto__: value
 	const u32 X_COMMA_AFTER: 1024;
@@ -1902,6 +1905,9 @@ phi.JsParse:Library
 				n.b is (Arguments);
 				if e.kind is JsN.IDENT and e.name is JsRt.A.eval
 					n.flags is n.flags | JsN.X_EVAL;
+					if not JsLex.strict
+						ctx.has_eval is true;
+					;;
 					if ctx.new_target
 						n.flags is n.flags | JsN.X_EVAL_NT;
 					;;
@@ -2604,6 +2610,9 @@ phi.JsParse:Library
 			f.flags is f.flags | JsN.FN_STRICT;
 		;;
 		f.d is ctx.vars;
+		if ctx.has_eval
+			f.flags is f.flags | JsN.FN_HAS_EVAL;
+		;;
 		ctx is outer;
 		JsLex.strict is saved_strict;
 		no_in is saved_in;
@@ -2893,6 +2902,9 @@ phi.JsParse:Library
 			call CheckParams: f;
 		;;
 		f.d is ctx.vars;
+		if ctx.has_eval
+			f.flags is f.flags | JsN.FN_HAS_EVAL;
+		;;
 		ctx is outer;
 		JsLex.strict is saved_strict;
 		no_in is saved_in;
@@ -3396,6 +3408,9 @@ phi.JsParse:Library
 		call Next;
 		f.b is (StatementList);
 		f.d is ctx.vars;
+		if ctx.has_eval
+			f.flags is f.flags | JsN.FN_HAS_EVAL;
+		;;
 		ctx is outer;
 		call Next;
 		p.b is (Done: f);
@@ -3481,6 +3496,9 @@ phi.JsParse:Library
 			;;
 		;;
 		m.d is ctx.vars;
+		if ctx.has_eval
+			m.flags is m.flags | JsN.FN_HAS_EVAL;
+		;;
 		ctx is c;
 		module_ctx is 0;
 		# the exports of its own names, first
