@@ -388,8 +388,28 @@ phi.JsScopes:Library
 		# (once a name)
 		ptr<JsNode> had: n.e;
 		while had is not 0
-			if (had.flags & JsN.X_EVALVARS) is not 0 return;
+			if (had.flags & (JsN.X_EVALVARS | JsN.X_OUTSIDE_WITH)) is not 0 return;
 			had is had.e;
+		;;
+		# in a direct eval's code: the withs its call was inside
+		while u32 w: 0; w < outside_with_count; w++;
+			ptr<JsVar> object: outside_withs:w;
+			ptr<JsNode> wr: (arena.Alloc: sizeof JsNode) as ptr<JsNode>;
+			wr.kind is JsN.IDENT as u16;
+			wr.line is n.line;
+			wr.pos is n.pos;
+			wr.name is object.name;
+			wr.flags is JsN.X_OUTSIDE_WITH;
+			wr.info is object as ptr<u8>;
+			u32 wdepth: (BlockDepth: object.block);
+			ptr<JsNode> wbefore: n;
+			while wbefore.e is not 0 and wbefore.e.info is not 0
+				ptr<JsVar> other: wbefore.e.info as ptr<JsVar>;
+				if (BlockDepth: other.block) <= wdepth break;
+				wbefore is wbefore.e;
+			;;
+			wr.e is wbefore.e;
+			wbefore.e is wr;
 		;;
 		ptr<JsFnInfo> f: fn;
 		while f is not 0
@@ -429,7 +449,7 @@ phi.JsScopes:Library
 		if n.e is not 0 and n.kind is JsN.IDENT
 			ptr<JsNode> r: n.e;
 			while r is not 0
-				if (r.flags & JsN.X_EVALVARS) is 0
+				if (r.flags & (JsN.X_EVALVARS | JsN.X_OUTSIDE_WITH)) is 0
 					r.info is (Resolve: r.name) as ptr<u8>;
 				;;
 				r is r.e;
@@ -518,6 +538,10 @@ phi.JsScopes:Library
 	# are counted when it's compiled, and there's nowhere there for a new one.
 
 	bln outside_params: false;      # the direct eval being compiled was called among a function's parameters (X_EVAL_PARAMS)
+	# the objects of the withs the direct eval being compiled was called inside (their variables, as
+	# BuildOutside made them), outermost first
+	ptr<JsVar> outside_withs[16];
+	u32 outside_with_count: 0;
 
 	[NoteDirectEval]
 		# (among an arrow function's parameters, which the parser read as an expression before it knew:
@@ -634,6 +658,13 @@ phi.JsScopes:Library
 				elif kind is V_EVALVARS
 					of.evalvars_var is v;
 				;;
+				elif kind is V_CONST and name.bytes > 5 and name.data:0 is '%' and name.data:1 is 'w' and name.data:2 is 'i' and name.data:3 is 't' and name.data:4 is 'h'
+					# (the object of a with the call was inside: the code's names are looked for on it too)
+					if outside_with_count < 16
+						outside_withs:outside_with_count is v;
+						outside_with_count++;
+					;;
+				;;
 				count++;
 				at_++ 4;
 			;;
@@ -717,6 +748,8 @@ phi.JsScopes:Library
 		arena is a;
 		cur is 0;
 		fn is 0;
+		outside_with_count is 0;
+		outside_params is false;
 		ptr<JsFnInfo> info: (arena.Alloc: sizeof JsFnInfo) as ptr<JsFnInfo>;
 		info.node is f;
 		if (JsV.IsObj: site)
@@ -1368,7 +1401,7 @@ phi.JsScopes:Library
 			# (inside a with: the names for the objects around it, as NoteRef has them)
 			ptr<JsNode> r: t.e;
 			while r is not 0
-				if (r.flags & JsN.X_EVALVARS) is 0
+				if (r.flags & (JsN.X_EVALVARS | JsN.X_OUTSIDE_WITH)) is 0
 					r.info is (Resolve: r.name) as ptr<u8>;
 				;;
 				r is r.e;

@@ -91,3 +91,15 @@ console.log("a function in a block of eval's code:", o());
 var outside = "outside";
 console.log("an arrow's parameters:", ((a = function () { return outside; }, b = (eval('var outside = "inside";'), 1)) => a())(), outside);
 (function (same) { eval("{ function same() {} }"); console.log("a block function over a parameter:", typeof same); })(123);
+
+// ---- eval inside a with: its code's names are looked for on the with's object too
+(function () {
+  var held = { a1: 1, f1: function () { return this === held; } }, a1 = "outer", late1 = "outer";
+  with (held) { console.log("in a with:", eval("a1"), eval("a1 = 2; a1"), eval("f1()"), eval("typeof nothere1"), eval("var late1 = 5; late1")); }
+  console.log("after it:", held.a1, a1, late1, held.late1);
+  function inFn(obj) { var a1 = "local"; with (obj) { return eval("(function () { return a1 + ':' + b1; })()"); } }
+  console.log("a function made by eval:", inFn({ a1: "theirs", b1: "b" }), (function () { try { return inFn({}); } catch (e) { return e.name; } })());
+  with ({ x1: 1 }) { with ({ y1: 2 }) { console.log("two withs:", eval("x1 + y1"), eval("(() => x1 * 10 + y1)()")); } }
+  function mixed() { var v1 = "var"; with ({ w1: "with" }) { eval("var made1 = v1 + '+' + w1"); } return made1; }
+  console.log("a var made there:", mixed());
+})();
