@@ -754,10 +754,67 @@ phi.JsCompile:Library
 
 	# [] -> []: whether the name is on r's object; the jump returned is taken when it isn't
 	[WithHas: ptr<JsNode> r: 0; ptr<JsStr> name: 0; : u32]
-		call PushStr: name;
 		call GetVarOp: r.info as ptr<JsVar> false;
-		call Op: JsOp.IN;
+		call OpA: JsOp.WITH_HAS (Atom: name);
 	[end: (Jump: JsOp.JF 0)]
+
+	# whether a name's place is looked for on the objects of the withs round it
+	[InWith: ptr<JsNode> t: 0; : bln]
+	[end: t.kind is JsN.IDENT and t.e is not 0 and (WithApplies: t t.e)]
+
+	# A name that's read and then set (x += 1, x++, x = value) is found once, before anything else of
+	# the expression runs: the with's object that has it then is where it's set, whatever has been
+	# done to the object since.
+	# [] -> [base]: the innermost with's object that has the name, or undefined if none has
+	[WithBase: ptr<JsNode> t: 0;]
+		u32 done: 0;
+		ptr<JsNode> r: t.e;
+		while r is not 0 and (WithApplies: t r)
+			u32 miss: (WithHas: r t.name);
+			call GetVarOp: r.info as ptr<JsVar> false;
+			done is (Jump: JsOp.JMP done);
+			call Adjust: -1;
+			call Bind: miss;
+			r is r.e;
+		;;
+		call Op: JsOp.UNDEF;
+		call Bind: done;
+	[end]
+
+	# [base] -> [base value]
+	[LoadWithBase: ptr<JsNode> t: 0;]
+		call Op: JsOp.DUP;
+		u32 plain: (Jump: JsOp.JNIL_POP 0);
+		call Line: t.line;
+		call OpA: JsOp.GETFIELD (Atom: t.name);
+		u32 done: (Jump: JsOp.JMP 0);
+		call Adjust: -1;
+		call Bind: plain;
+		call ExprIdentPlain: t;
+		call Bind: done;
+	[end]
+
+	# [base value] -> [], or [value] if it's kept
+	[StoreWithBase: ptr<JsNode> t: 0; u32 mode: 0; bln keep: false;]
+		call Op: JsOp.SWAP;
+		u32 plain: (Jump: JsOp.JNIL_POP 0);
+		call Op: JsOp.SWAP;
+		call Line: t.line;
+		call OpA: JsOp.WITH_SET (Atom: t.name);
+		if not keep
+			call Op: JsOp.POP;
+		;;
+		u32 done: (Jump: JsOp.JMP 0);
+		if not keep
+			call Adjust: 1;
+		;;
+		call Bind: plain;
+		if keep
+			call Op: JsOp.DUP;
+		;;
+		call StoreIdentPlain: t mode;
+		call Bind: done;
+	[end]
 
 	[ExprIdent: ptr<JsNode> n: 0;]
 		if n.e is not 0 and (WithApplies: n n.e)
@@ -1071,11 +1128,26 @@ phi.JsCompile:Library
 			return;
 		;;
 		if k is JsN.IDENT
+			u32 with_done: 0;
+			bln in_with: (InWith: a);
+			if in_with
+				# (a with's object's, if one has it)
+				call WithBase: a;
+				u32 not_theirs: (Jump: JsOp.JNIL_POP 0);
+				call Line: a.line;
+				call OpA: JsOp.DELFIELD (Atom: a.name);
+				with_done is (Jump: JsOp.JMP 0);
+				call Adjust: -1;
+				call Bind: not_theirs;
+			;;
 			if a.info is 0
 				call OpA: JsOp.DELGLOBAL (Atom: a.name);
 			;;
 			else
 				call Op: JsOp.FALSE;
+			;;
+			if in_with
+				call Bind: with_done;
 			;;
 			return;
 		;;
@@ -1396,6 +1468,12 @@ phi.JsCompile:Library
 		if op is JsT.ASSIGN
 			u32 k: t.kind;
 			if k is JsN.IDENT
+				if (InWith: t)
+					call WithBase: t;
+					call Expr: n.b;
+					call StoreWithBase: t M_ASSIGN want;
+					return;
+				;;
 				call Expr: n.b;
 				if want
 					call Op: JsOp.DUP;
@@ -1431,6 +1509,15 @@ phi.JsCompile:Library
 		u32 bin: (BinOp: op + 19);
 		u32 k2: t.kind;
 		if k2 is JsN.IDENT
+			if (InWith: t)
+				call WithBase: t;
+				call LoadWithBase: t;
+				call Expr: n.b;
+				call Line: n.line;
+				call Op: bin;
+				call StoreWithBase: t M_ASSIGN want;
+				return;
+			;;
 			call ExprIdent: t;
 			call Expr: n.b;
 			call Line: n.line;
@@ -1459,6 +1546,25 @@ phi.JsCompile:Library
 		;;
 		elif op is JsT.NULLISH_A
 			jop is JsOp.JNOTNIL;
+		;;
+		if (InWith: t)
+			# [base value]; if it stops short the value stays, else: [base new] -> [new]
+			call WithBase: t;
+			call LoadWithBase: t;
+			u32 stop_short: (Jump: jop 0);
+			call Adjust: -1;
+			call Expr: n.b;
+			call StoreWithBase: t M_ASSIGN true;
+			u32 past: (Jump: JsOp.JMP 0);
+			call Adjust: 1;
+			call Bind: stop_short;
+			call Op: JsOp.SWAP;
+			call Op: JsOp.POP;
+			call Bind: past;
+			if not want
+				call Op: JsOp.POP;
+			;;
+			return;
 		;;
 		u32 refs: (RefDepth: t);
 		call PreTarget: t;
@@ -1613,6 +1719,23 @@ phi.JsCompile:Library
 					call OpA: JsOp.INCLOC v.slot as u32;
 					return;
 				;;
+			;;
+			if (InWith: t)
+				call WithBase: t;
+				call LoadWithBase: t;
+				call Line: n.line;
+				if prefix or not want
+					call Op: op;
+					call StoreWithBase: t M_ASSIGN want;
+					return;
+				;;
+				# [base old] -> [old base new] -> [old]
+				call Op: JsOp.TONUM;
+				call Op: JsOp.DUP;
+				call Op: JsOp.ROT3;
+				call Op: op;
+				call StoreWithBase: t M_ASSIGN false;
+				return;
 			;;
 			call ExprIdent: t;
 			call Line: n.line;
@@ -2868,8 +2991,16 @@ phi.JsCompile:Library
 		while d is not 0
 			if d.b is not 0
 				if d.a.kind is JsN.IDENT and is_var
-					call Expr: d.b;
-					call StoreIdent: d.a M_VAR;
+					if (InWith: d.a)
+						# (var x = v inside a with: x is found first, on the with's object if it has one)
+						call WithBase: d.a;
+						call Expr: d.b;
+						call StoreWithBase: d.a M_VAR false;
+					;;
+					else
+						call Expr: d.b;
+						call StoreIdent: d.a M_VAR;
+					;;
 				;;
 				elif (d.flags & JsN.X_WITH) is not 0
 					# (a with's object: made one, or a TypeError)
