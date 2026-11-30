@@ -989,7 +989,7 @@ struct.HtmlParser
 		if target is 0
 			target is open:(open_n - 1).node;
 		;;
-		ptr<DomNode> ref: 0;
+		ptr<DomNode> anchor: 0;
 		if foster and target.ns is DomNs.HTML
 			u32 t: target.tag.tag;
 			if t is HtmlTag.TABLE or t is HtmlTag.TBODY or t is HtmlTag.TFOOT or t is HtmlTag.THEAD or t is HtmlTag.TR
@@ -1005,7 +1005,7 @@ struct.HtmlParser
 					ptr<DomNode> table: open:(table_at - 1).node;
 					if table.parent is not 0
 						target is table.parent;
-						ref is table;
+						anchor is table;
 					;;
 					else
 						target is open:(table_at - 2).node;
@@ -1016,22 +1016,22 @@ struct.HtmlParser
 		if target.content is not 0 and target.type is DomType.ELEMENT
 			# a template's contents
 			target is target.content;
-			ref is 0;
+			anchor is 0;
 		;;
 		elif target is frag_html
 			target is fragment;
-			ref is 0;
+			anchor is 0;
 		;;
 		place_parent is target;
-		place_ref is ref;
+		place_ref is anchor;
 	[end]
 
 	# node, which has no parent, into parent before ref, without Dom's check that it isn't going
 	# inside itself: that walks up the tree, and this is called for every node
-	[Link: ptr<DomNode> parent: 0; ptr<DomNode> ref: 0; ptr<DomNode> node: 0;]
+	[Link: ptr<DomNode> parent: 0; ptr<DomNode> anchor: 0; ptr<DomNode> node: 0;]
 		node.parent is parent;
-		node.next is ref;
-		if ref is 0
+		node.next is anchor;
+		if anchor is 0
 			ptr<DomNode> last: parent.last_child;
 			node.prev is last;
 			if last is not 0
@@ -1043,7 +1043,7 @@ struct.HtmlParser
 			parent.last_child is node;
 		;;
 		else
-			ptr<DomNode> before: ref.prev;
+			ptr<DomNode> before: anchor.prev;
 			node.prev is before;
 			if before is not 0
 				before.next is node;
@@ -1051,7 +1051,7 @@ struct.HtmlParser
 			else
 				parent.first_child is node;
 			;;
-			ref.prev is node;
+			anchor.prev is node;
 		;;
 		if (Dom.IsSheetNode: node)
 			node.doc.sheet_version++;
@@ -1079,10 +1079,10 @@ struct.HtmlParser
 
 	[InsertAtPlace: ptr<DomNode> node: 0;]
 		ptr<DomNode> parent: place_parent;
-		ptr<DomNode> ref: place_ref;
-		if ref is not 0 and ref.parent is not parent return;
+		ptr<DomNode> anchor: place_ref;
+		if anchor is not 0 and anchor.parent is not parent return;
 		if (DocumentHasElement: parent) return;
-		call Link: parent ref node;
+		call Link: parent anchor node;
 	[end]
 
 	# an HTML element for the token in tok, on the stack
@@ -1110,12 +1110,12 @@ struct.HtmlParser
 		if count is 0 return;
 		call FindPlace;
 		ptr<DomNode> parent: place_parent;
-		ptr<DomNode> ref: place_ref;
+		ptr<DomNode> anchor: place_ref;
 		if parent.type is DomType.DOCUMENT return;
-		if ref is not 0 and ref.parent is not parent return;
+		if anchor is not 0 and anchor.parent is not parent return;
 		ptr<DomNode> before: parent.last_child;
-		if ref is not 0
-			before is ref.prev;
+		if anchor is not 0
+			before is anchor.prev;
 		;;
 		if before is not 0 and before.type is DomType.TEXT
 			call Dom.AddText: before text count;
@@ -1123,17 +1123,17 @@ struct.HtmlParser
 		;;
 		ptr<DomNode> made: (Dom.NewNode: doc DomType.TEXT);
 		call Dom.AddText: made text count;
-		call Link: parent ref made;
+		call Link: parent anchor made;
 	[end]
 
 	# a comment or processing instruction from tok, into parent (0: at the appropriate place)
 	[InsertMisc: ptr<DomNode> parent: 0;]
-		ptr<DomNode> ref: 0;
+		ptr<DomNode> anchor: 0;
 		if parent is 0
 			call FindPlace;
 			parent is place_parent;
-			ref is place_ref;
-			if ref is not 0 and ref.parent is not parent return;
+			anchor is place_ref;
+			if anchor is not 0 and anchor.parent is not parent return;
 		;;
 		ptr<DomNode> n: 0;
 		if tok.kind is HtmlT.PI
@@ -1144,7 +1144,7 @@ struct.HtmlParser
 			n is (Dom.NewNode: doc DomType.COMMENT);
 		;;
 		call Dom.AddText: n tok.chars tok.chars_len;
-		call Link: parent ref n;
+		call Link: parent anchor n;
 	[end]
 
 	# for a place that isn't the current node: the root of the stack, in the fragment case, stands
@@ -1455,10 +1455,10 @@ struct.HtmlParser
 		ptr<DomNode> n: (MakeFromToken: DomNs.HTML tok.name);
 		call FindPlace;
 		ptr<DomNode> parent: place_parent;
-		ptr<DomNode> ref: place_ref;
+		ptr<DomNode> anchor: place_ref;
 		call Push: n tok.name;
 		place_parent is parent;
-		place_ref is ref;
+		place_ref is anchor;
 		if (Declarative: n parent) return;
 		call InsertAtPlace: n;
 	[end]
@@ -2316,14 +2316,14 @@ struct.HtmlParser
 		# last node goes where the common ancestor says
 		call FindPlace: common;
 		ptr<DomNode> target: place_parent;
-		ptr<DomNode> ref: place_ref;
-		bln ref_good: ref is 0 or ref.parent is target;
+		ptr<DomNode> anchor: place_ref;
+		bln ref_good: anchor is 0 or anchor.parent is target;
 		if last_node is not 0 and last_node.parent is not 0 and ref_good
 			call Dom.Remove: last_node;
 		;;
 		if last_node is not 0 and last_node.parent is 0 and ref_good
 			if (DocumentHasElement: target) is false and (CycleFree: last_node target)
-				call Link: target ref last_node;
+				call Link: target anchor last_node;
 			;;
 		;;
 		# a new element for the formatting element's token takes the furthest block's children
