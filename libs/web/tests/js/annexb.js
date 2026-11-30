@@ -151,3 +151,12 @@ console.log(Object.getPrototypeOf(registry) === FinalizationRegistry.prototype, 
 var asyncProto = Object.getPrototypeOf(Object.getPrototypeOf(async function* () {}.prototype));
 var closed = 0, it = { return: function () { closed++; return {}; } };
 asyncProto[Symbol.asyncDispose].call(it).then(function (v) { console.log("disposed", closed, v); });
+
+// ---- JSON: a value's own text for a reviver, and text to be written as it is
+console.log(JSON.stringify(JSON.parse('{"big": 12345678901234567890, "list": [1.0, "s"], "t": true}', function (key, value, context) {
+  return typeof value === "object" ? value : key + "=" + context.source;
+})));
+console.log(JSON.parse("[1, 2]", function (key, value, context) { if (key === "0") this[1] = 9; return context.source === undefined ? value : context.source; }).join());
+var raw = JSON.rawJSON("12345678901234567890");
+console.log(JSON.stringify({ n: raw, a: [JSON.rawJSON('"text"'), JSON.rawJSON("null")] }), JSON.isRawJSON(raw), JSON.isRawJSON({ rawJSON: "1" }), Object.isFrozen(raw), raw.rawJSON, Object.getPrototypeOf(raw));
+["{}", " 1", "", "nope"].forEach(function (bad) { try { JSON.rawJSON(bad); console.log("no error"); } catch (e) { console.log(e instanceof SyntaxError); } });

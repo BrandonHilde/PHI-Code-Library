@@ -24,24 +24,71 @@ phi.JsJson:Library
 		call JsObjs.DefineValue: j JsRt.S.toStringTag as ptr<u8> (Js.NewStringZ: 'JSON') JsObjs.C;
 		call Js.DefineNative: j 'parse' addr Parse 2;
 		call Js.DefineNative: j 'stringify' addr Stringify 3;
+		if raw_class is 0
+			raw_class is (JsObjs.NewClass: 'RawJSON');
+		;;
+		call Js.DefineNative: j 'rawJSON' addr RawJson 1;
+		call Js.DefineNative: j 'isRawJSON' addr IsRawJson 1;
 	[end]
 
-	[Parse: ptr<u64> args: 0; int argc: 0;]
+	# ---- JSON.rawJSON(text): an object that stringify writes as that text, as it is (a number too
+	# big for a number, say). The text has to be JSON for one value that isn't an object or an array,
+	# with no space round it.
+	ptr<JsClass> raw_class: 0;
+
+	[RawJson: ptr<u64> args: 0; int argc: 0;]
 		ptr<JsStr> s: (JsStrs.Flat: (JsOps.ToStr: (Js.Arg: args argc 0)));
+		if s.bytes is 0
+			call JsErr.Syntax: 'JSON.rawJSON: the text is empty';
+		;;
+		u32 first: s.data:0;
+		u32 last: s.data:(s.bytes - 1);
+		if first is 9 or first is 10 or first is 13 or first is 32 or last is 9 or last is 10 or last is 13 or last is 32
+			call JsErr.Syntax: 'JSON.rawJSON: the text starts or ends with white space';
+		;;
+		if first is '{' or first is '['
+			call JsErr.Syntax: 'JSON.rawJSON: the text is an object or an array';
+		;;
 		src is s.data;
 		src_len is s.bytes;
 		pos is 0;
+		call Value;
+		if pos < src_len
+			call Fail;
+		;;
+		ptr<JsObj> o: (JsObjs.NewHost: raw_class 0 0);
+		call JsObjs.DefineValue: o (JsStrs.InternZ: 'rawJSON') as ptr<u8> (JsV.Str: s) JsObjs.E;
+		o.flags is o.flags | JsObjs.F_NOEXT as u16;
+	[end: (JsV.Obj: o)]
+
+	[IsRaw: u64 v: 0; : bln]
+		if not (JsV.IsObj: v) return false;
+		ptr<JsObj> o: (JsV.AsObj: v);
+	[end: o.cls is raw_class and raw_class is not 0]
+
+	[IsRawJson: ptr<u64> args: 0; int argc: 0;]
+	[end: (JsV.Bool: (IsRaw: (Js.Arg: args argc 0)))]
+
+	[Parse: ptr<u64> args: 0; int argc: 0;]
+		ptr<JsStr> s: (JsStrs.Flat: (JsOps.ToStr: (Js.Arg: args argc 0)));
+		u64 reviver: (Js.Arg: args argc 1);
+		src is s.data;
+		src_len is s.bytes;
+		pos is 0;
+		recording is (JsOps.IsCallable: reviver);
+		last_record is JsV.UNDEF;
 		call SkipSpace;
 		u64 v: (Value);
+		u64 whole: last_record;
+		recording is false;
 		call SkipSpace;
 		if pos < src_len
 			call Fail;
 		;;
-		u64 reviver: (Js.Arg: args argc 1);
 		if (JsOps.IsCallable: reviver)
 			ptr<JsObj> root: (JsObjs.NewObject);
 			call JsObjs.CreateData: root (JsObjs.KeyOfStr: JsRt.blank) v;
-			return (Revive: root (JsV.Str: JsRt.blank) reviver);
+			return (Revive: root (JsV.Str: JsRt.blank) reviver whole);
 		;;
 	[end: v]
 
@@ -62,7 +109,31 @@ phi.JsJson:Library
 		;;
 	[end]
 
+	# ---- for a reviver: what each value was in the text (JSON.parse's third argument to it, { source })
+	# While recording, each value parsed leaves a record in last_record: [the value, its text (for one
+	# that isn't an object or an array), its parts' records (an array's in an array, an object's in an
+	# object by name)].
+	bln recording: false;
+	u64 last_record: 0;
+
+	[Record: u64 v: 0; u64 source: 0; u64 parts: 0;]
+		ptr<JsObj> rec: (JsObjs.NewArray: 3);
+		call JsObjs.ArrayPush: rec v;
+		call JsObjs.ArrayPush: rec source;
+		call JsObjs.ArrayPush: rec parts;
+		last_record is (JsV.Obj: rec);
+	[end]
+
 	[Value]
+		if not recording or pos >= src_len or src:pos is '{' or src:pos is '['
+			return (Plain);
+		;;
+		u32 from: pos;
+		u64 v: (Plain);
+		call Record: v (JsV.Str: (JsStrs.FromUtf8: src + from pos - from)) JsV.UNDEF;
+	[end: v]
+
+	[Plain]
 		if pos >= src_len
 			call Fail;
 		;;
@@ -256,14 +327,24 @@ phi.JsJson:Library
 		call WlStack.Check;
 		pos++;
 		ptr<JsObj> a: (JsObjs.NewArray: 0);
+		ptr<JsObj> parts: 0;
+		if recording
+			parts is (JsObjs.NewArray: 0);
+		;;
 		call SkipSpace;
 		if pos < src_len and src:pos is ']'
 			pos++;
+			if recording
+				call Record: (JsV.Obj: a) JsV.UNDEF (JsV.Obj: parts);
+			;;
 			return (JsV.Obj: a);
 		;;
 		while true
 			call SkipSpace;
 			call JsObjs.ArrayPush: a (Value);
+			if recording
+				call JsObjs.ArrayPush: parts last_record;
+			;;
 			call SkipSpace;
 			if pos >= src_len
 				call Fail;
@@ -276,15 +357,25 @@ phi.JsJson:Library
 				call Fail;
 			;;
 		;;
+		if recording
+			call Record: (JsV.Obj: a) JsV.UNDEF (JsV.Obj: parts);
+		;;
 	[end: (JsV.Obj: a)]
 
 	[ObjectValue]
 		call WlStack.Check;
 		pos++;
 		ptr<JsObj> o: (JsObjs.NewObject);
+		ptr<JsObj> parts: 0;
+		if recording
+			parts is (JsObjs.NewWithProto: 0);
+		;;
 		call SkipSpace;
 		if pos < src_len and src:pos is '}'
 			pos++;
+			if recording
+				call Record: (JsV.Obj: o) JsV.UNDEF (JsV.Obj: parts);
+			;;
 			return (JsV.Obj: o);
 		;;
 		while true
@@ -301,6 +392,10 @@ phi.JsJson:Library
 			call SkipSpace;
 			u64 v: (Value);
 			call JsObjs.CreateData: o (JsObjs.KeyOfStr: name) v;
+			if recording
+				# (a name given twice: the last one's, as the value is)
+				call JsObjs.CreateData: parts (JsObjs.KeyOfStr: name) last_record;
+			;;
 			call SkipSpace;
 			if pos >= src_len
 				call Fail;
@@ -313,35 +408,63 @@ phi.JsJson:Library
 				call Fail;
 			;;
 		;;
+		if recording
+			call Record: (JsV.Obj: o) JsV.UNDEF (JsV.Obj: parts);
+		;;
 	[end: (JsV.Obj: o)]
 
 	# InternalizeJSONProperty
-	[Revive: ptr<JsObj> holder: 0; u64 name: 0; u64 reviver: 0;]
+	# record: what the value here was in the text (Record's), while it's still that value
+	[Revive: ptr<JsObj> holder: 0; u64 name: 0; u64 reviver: 0; u64 record: 0;]
 		call WlStack.Check;
 		u64 hv: (JsV.Obj: holder);
 		u64 k: (JsObjs.KeyOf: name);
 		u64 v: (JsObjs.Get: holder k hv);
+		# the reviver's third argument: { source: the value's text } for one that isn't an object or an
+		# array and hasn't been changed since it was read
+		ptr<JsObj> context: (JsObjs.NewObject);
+		u64 parts: JsV.UNDEF;
+		if (JsV.IsObj: record)
+			ptr<JsObj> rec: (JsV.AsObj: record);
+			if (JsOps.SameValue: rec.elems:0 v)
+				if not (JsV.IsObj: v)
+					call JsObjs.CreateData: context (JsObjs.KeyZ: 'source') rec.elems:1;
+				;;
+				parts is rec.elems:2;
+			;;
+		;;
 		if (JsV.IsObj: v)
 			ptr<JsObj> o: (JsV.AsObj: v);
 			if (JsOps.IsArray: v)
 				f64 len: (JsArrayBuiltins.LengthOf: o);
 				f64 i: 0.0;
 				while i < len
-					call ReviveOne: o (JsV.Str: (JsOps.NumToStr: i)) reviver;
+					u64 one: JsV.UNDEF;
+					if (JsV.IsObj: parts) and (JsOps.IsArray: parts)
+						ptr<JsObj> list: (JsV.AsObj: parts);
+						if i < (list.length as f64)
+							one is list.elems:(i as u32);
+						;;
+					;;
+					call ReviveOne: o (JsV.Str: (JsOps.NumToStr: i)) reviver one;
 					i is i + 1.0;
 				;;
 			;;
 			else
 				ptr<JsObj> keys: (EnumerableKeys: o);
 				while u32 j: 0; j < keys.length; j++;
-					call ReviveOne: o keys.elems:j reviver;
+					u64 its: JsV.UNDEF;
+					if (JsV.IsObj: parts) and not (JsOps.IsArray: parts)
+						its is (JsObjs.GetV: parts (JsObjs.KeyOf: keys.elems:j));
+					;;
+					call ReviveOne: o keys.elems:j reviver its;
 				;;
 			;;
 		;;
-	[end: (JsVm.Call2: reviver hv name v)]
+	[end: (JsVm.Call3: reviver hv name v (JsV.Obj: context))]
 
-	[ReviveOne: ptr<JsObj> o: 0; u64 name: 0; u64 reviver: 0;]
-		u64 nv: (Revive: o name reviver);
+	[ReviveOne: ptr<JsObj> o: 0; u64 name: 0; u64 reviver: 0; u64 record: 0;]
+		u64 nv: (Revive: o name reviver record);
 		u64 k: (JsObjs.KeyOf: name);
 		if nv is JsV.UNDEF
 			call JsObjs.Delete: o k;
@@ -477,6 +600,12 @@ phi.JsJson:Library
 		;;
 		if w.replacer is not JsV.UNDEF
 			v is (JsVm.Call2: w.replacer holder name v);
+		;;
+		if (IsRaw: v)
+			# (JSON.rawJSON's: its text as it is)
+			ptr<JsStr> raw: (JsStrs.Flat: (JsOps.ToStr: (JsObjs.GetV: v (JsV.Str: (JsStrs.InternZ: 'rawJSON')))));
+			call w.text.AddN: raw.data raw.bytes;
+			return true;
 		;;
 		if (JsV.IsObj: v)
 			ptr<JsObj> o: (JsV.AsObj: v);
