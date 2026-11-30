@@ -2817,6 +2817,33 @@
     }
   })();
   nameClass("Location", global.location);
+  // navigator.credentials and PublicKeyCredential: here, and saying there's nothing to sign in with
+  // (no passkeys, no stored passwords), which is what a page asks before it offers them. Pages
+  // written for today's browsers ask without looking whether the classes are there.
+  if (global.navigator && !("credentials" in global.navigator)) {
+    var noCredentials = function () {
+      return Promise.reject(new global.DOMException("The operation is not supported.", "NotSupportedError"));
+    };
+    class Credential {
+      constructor() { throw new TypeError("Illegal constructor"); }
+      static isConditionalMediationAvailable() { return Promise.resolve(false); }
+    }
+    class PublicKeyCredential extends Credential {
+      static isUserVerifyingPlatformAuthenticatorAvailable() { return Promise.resolve(false); }
+      static isConditionalMediationAvailable() { return Promise.resolve(false); }
+      static getClientCapabilities() { return Promise.resolve({}); }
+    }
+    class CredentialsContainer {
+      get() { return Promise.resolve(null); }
+      create() { return noCredentials(); }
+      store() { return noCredentials(); }
+      preventSilentAccess() { return Promise.resolve(undefined); }
+    }
+    define("Credential", Credential);
+    define("PublicKeyCredential", PublicKeyCredential);
+    define("CredentialsContainer", CredentialsContainer);
+    hidden(global.navigator, "credentials", new CredentialsContainer());
+  }
   nameClass("Navigator", global.navigator);
   nameClass("Screen", global.screen);
   nameClass("Storage", global.localStorage);
