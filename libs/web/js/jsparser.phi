@@ -285,6 +285,7 @@ phi.JsParse:Library
 		c.in_field is (eval_allows & JsN.X_EVAL_FIELD) is not 0;
 		eval_allows is 0;
 		JsLex.strict is starts_strict;
+		JsLex.in_module is false;
 		call JsLex.Next;
 		ptr<JsNode> f: (Node: JsN.FUNC);
 		f.flags is JsN.FN_SCRIPT | JsN.FN_SIMPLE;
@@ -1486,6 +1487,10 @@ phi.JsParse:Library
 	[CheckSimpleTarget: ptr<JsNode> t: 0;]
 		u32 k: t.kind;
 		if k is JsN.IDENT
+			# (import.meta is a name of the parser's own, %meta: not something to assign to)
+			if t.name.bytes > 0 and t.name.data:0 is '%'
+				call FailAt: 'Invalid left-hand side in assignment' t.line;
+			;;
 			call CheckNotEvalArgs: t.name;
 			return;
 		;;
@@ -1517,6 +1522,9 @@ phi.JsParse:Library
 		u32 k: e.kind;
 		if k is JsN.IDENT
 			if binding and (e.flags & JsN.X_PARENS) is not 0
+				call FailAt: 'Invalid destructuring assignment target' e.line;
+			;;
+			if e.name.bytes > 0 and e.name.data:0 is '%'
 				call FailAt: 'Invalid destructuring assignment target' e.line;
 			;;
 			call CheckNotEvalArgs: e.name;
@@ -3491,12 +3499,16 @@ phi.JsParse:Library
 		reexport_names.n is 0;
 		star_request.n is 0;
 		JsLex.strict is true;
+		JsLex.in_module is true;
 		call JsLex.Next;
 		ptr<JsNode> script: (Node: JsN.FUNC);
 		script.flags is JsN.FN_SCRIPT | JsN.FN_SIMPLE | JsN.FN_STRICT;
 		ptr<JsNode> m: (Node: JsN.FUNC);
 		m.flags is JsN.FN_ASYNC | JsN.FN_SIMPLE | JsN.FN_STRICT | JsN.FN_MODULE;
 		call EnterCtx: JsN.FN_ASYNC;
+		# (a module's own code is no function's: no return and no new.target there)
+		ctx.is_function is false;
+		ctx.new_target is false;
 		module_ctx is ctx;
 		ptr<JsNode> head: 0;
 		ptr<JsNode> tail: 0;
@@ -3649,6 +3661,8 @@ phi.JsParse:Library
 	[end: k]
 
 	[ImportNode: ptr<JsStr> local: 0; ptr<JsStr> imported: 0;]
+		# (a module is strict: nothing is imported as eval or arguments)
+		call CheckNotEvalArgs: local;
 		ptr<JsNode> n: (Node: JsN.IMPORT);
 		n.name is local;
 		n.raw is imported;

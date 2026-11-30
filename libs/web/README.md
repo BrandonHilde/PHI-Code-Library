@@ -123,7 +123,7 @@ figures are the same on Windows and Linux, except for `built-ins`, which was cou
 | html5lib / WPT tree construction | 14,792 of 14,792 runs |
 | html5lib tokenizer | 14,084 of 14,084 runs |
 | CSS parsing tests | 8,331 of 8,338 |
-| test262, all of it (macOS, 2026-11-30) | 45,630 of 53,764 (84.9%), no crashes; without `Temporal`'s 6,652: 45,630 of 47,112 (96.9%) |
+| test262, all of it (macOS, 2026-11-30) | 45,647 of 53,764 (84.9%), no crashes; without `Temporal`'s 6,652: 45,647 of 47,112 (96.9%) |
 | test262, `language`, modules included (macOS, 2026-11-30) | 23,265 of 23,832 (97.6%) |
 | test262, `built-ins` (macOS, 2026-11-30) | 18,644 of 23,861 (78.1%); `annexB` 1,031 of 1,086 (94.9%) |
 | (before 2026-11-30: direct eval as global code, `with` by halves, no Annex B `var` rule for block functions) | all of it 44,524 (82.8%) |
@@ -140,7 +140,7 @@ which families those were wasn't written down. `Intl` is in test262's `intl402`,
 its failures there are tests of other locales' formats, of calendars and numbering systems other than
 Gregorian and Latin digits, and of Temporal's objects.)
 
-Most of the test262 failures are things deliberately not here (see below): `Temporal` (6,652 of the 8,132 that fail), realms (181), `ShadowRealm`, decorators and `accessor` fields, and `Atomics` tests that need other agents (112). Whole families are at or near 100%: `Reflect`, `parseInt`, `Number`, `Object`, `String`, `Date`, `RegExp` (98.6%), `TypedArray` (99.7%), `Iterator` (99.7%), `ArrayBuffer`, `DataView`, `Uint8Array`.
+Most of the test262 failures are things deliberately not here (see below): `Temporal` (6,652 of the 8,115 that fail), realms (181), `ShadowRealm`, decorators and `accessor` fields, and `Atomics` tests that need other agents (112). Whole families are at or near 100%: `Reflect`, `parseInt`, `Number`, `Object`, `String`, `Date`, `RegExp` (98.6%), `TypedArray` (99.7%), `Iterator` (99.7%), `ArrayBuffer`, `DataView`, `Uint8Array`.
 
 Every JS fixture also runs with a garbage collection at every safepoint, which is how missing roots are found, and the HTML, CSS and JS parsers are fuzzed with fixed seeds. `test_page` runs a whole page, normally and under that stress, and insists the two come out the same. `test_canvas` draws on a canvas from a page (rectangles, transforms, a circle, a gradient, a stroke, `putImageData`, `Path2D`, a clip, text and pictures from a pretend browser, `toDataURL`) and checks the pixels through `getImageData`, with the values a browser gives.
 
