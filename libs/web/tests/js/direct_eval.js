@@ -1,6 +1,8 @@
 // eval(text), called by that name, runs its code where the call is: it sees the variables there,
 // this, new.target and arguments. Any other way of calling it (and a function of the page's own
-// called eval) doesn't. The .out is what Node 26 logs for this file.
+// called eval) doesn't. The .out is what Node 26 logs for this file, but for one line: a parameter's
+// eval declaring `var arguments`, which the standard, test262 and Safari's engine make a
+// SyntaxError and V8 lets by.
 function a() { var x = 1; return eval("x + 1"); }
 console.log("reads a local:", a());
 function b() { var x = 1; eval("x = 5"); return x; }
@@ -42,3 +44,13 @@ function s2() { var z = 2; return [1, 2, 3].map(v => eval("v * z")).join(); }
 console.log("in an arrow:", s2());
 function* gen() { var w = 1; yield eval("w"); w = 2; yield eval("w"); }
 console.log("in a generator:", Array.from(gen()).join());
+// among the parameters (which have a scope of their own when one has a default): a var of a
+// parameter's name, or of arguments, is an error
+function t1(a = eval("var a = 2"), b) { return a; }
+try { t1(); console.log("no error"); } catch (err) { console.log("a parameter's name:", err instanceof SyntaxError); }
+function t2(a = eval("var arguments = 2")) { return a; }
+try { t2(); console.log("no error"); } catch (err) { console.log("arguments:", err instanceof SyntaxError); }
+function t3(a = eval("var other = 2; other"), b = a + 1) { return b; }
+console.log("another name:", t3());
+function t4() { let inner = 1; { try { eval("var inner = 2"); } catch (err) { return err instanceof SyntaxError; } } }
+console.log("a var past a let:", t4());

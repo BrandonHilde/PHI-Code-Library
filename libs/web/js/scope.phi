@@ -458,6 +458,8 @@ phi.JsScopes:Library
 	# is a global variable, as all were when a direct eval ran as global code: a function's variables
 	# are counted when it's compiled, and there's nowhere there for a new one.
 
+	bln outside_params: false;      # the direct eval being compiled was called among a function's parameters (X_EVAL_PARAMS)
+
 	[NoteDirectEval]
 		ptr<JsFnInfo> f: (ThisFn);
 		ptr<JsVar> t: (HiddenVar: f V_THIS);
@@ -585,6 +587,11 @@ phi.JsScopes:Library
 			ptr<JsVar> v: (Lookup: b name);
 			if v is not 0
 				u32 k: v.kind;
+				# (called among the parameters, which have a scope of their own there: a var of a
+				# parameter's name, or of arguments, would be a second one in it)
+				if checking and outside_params and (k is V_PARAM or k is V_ARGS) and b is first.top
+					call Fail: name line;
+				;;
 				if k is V_VAR or k is V_FUNC or k is V_PARAM or k is V_ARGS return v;
 				if checking and ((IsLexical: k) or k is V_CATCH_PAT)
 					call Fail: name line;
@@ -647,6 +654,8 @@ phi.JsScopes:Library
 			# what this, new.target and arguments are
 			info.parent is (BuildOutside: (JsV.AsObj: site));
 			f.flags is f.flags | JsN.FN_ARROW;
+			ptr<JsObj> place: (JsV.AsObj: site);
+			outside_params is ((JsV.AsInt: place.elems:1) & 32) is not 0;
 		;;
 		fn is info;
 		f.info is info as ptr<u8>;
@@ -956,6 +965,9 @@ phi.JsScopes:Library
 			is JsN.CALL
 				if (n.flags & JsN.X_EVAL) is not 0
 					call NoteDirectEval;
+					if cur is fn.top and fn.body is not fn.top
+						n.flags is n.flags | JsN.X_EVAL_PARAMS;
+					;;
 				;;
 				if n.a.kind is JsN.SUPER
 					# super(...) needs the running constructor, new.target, and this
