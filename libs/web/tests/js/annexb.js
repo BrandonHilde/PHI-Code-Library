@@ -100,3 +100,27 @@ for (var i = 0; i < 40; i++) {
   try { (0, eval)("with ({}) { let z; let z; }"); } catch (e) { if (e instanceof SyntaxError) failed++; }
 }
 console.log(failed, (0, eval)("with ({ inside: 'found' }) inside"), (0, eval)("typeof inside"));
+
+// ---- RegExp's own record of the last match: $1 ... $9, input, lastMatch, lastParen, the contexts
+console.log(JSON.stringify([RegExp.$1, RegExp.lastParen, RegExp.leftContext]));
+/(a)(b)(x)?/.exec("xaby");
+console.log(RegExp.$1, RegExp.$2, JSON.stringify(RegExp.$3), JSON.stringify(RegExp.$9), RegExp.lastMatch, RegExp["$&"]);
+console.log(RegExp.leftContext, RegExp["$`"], RegExp.rightContext, RegExp["$'"], RegExp.input, RegExp.$_, JSON.stringify(RegExp.lastParen), JSON.stringify(RegExp["$+"]));
+"2026-11-30".replace(/(\d+)-(\d+)-(\d+)/, "x");
+console.log(RegExp.$1, RegExp.$2, RegExp.$3, RegExp.lastParen);
+/q/.test("zzz");
+console.log(RegExp.$1, "(a match that failed leaves them)");
+"a1b22".split(/(\d+)/); "k9".match(/(\d)/g); "see 7".search(/(\d)/);
+console.log(RegExp.$1, RegExp.leftContext);
+RegExp.input = 42;
+console.log(typeof RegExp.input, RegExp.$_);
+var dollar = Object.getOwnPropertyDescriptor(RegExp, "$1");
+console.log(typeof dollar.get, dollar.enumerable, dollar.configurable, dollar.get.name, Object.getOwnPropertyDescriptor(RegExp, "input").set.name);
+
+// ---- Promise.withResolvers and Promise.try
+var held = Promise.withResolvers();
+held.promise.then(function (v) { console.log("resolved", v); });
+held.resolve(7);
+Promise.try(function (a, b) { return a + b; }, 1, 2).then(function (v) { console.log("try", v); });
+Promise.try(function () { throw new Error("thrown"); }).catch(function (e) { console.log("try caught", e.message); });
+console.log(Promise.withResolvers.length, Promise.try.length, Object.keys(held).join());

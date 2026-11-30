@@ -36,6 +36,8 @@ struct.JsRePayload
 	ptr<JsReProg> prog;
 	u64 source;
 	u64 flags;
+	bln quiet;             # a literal in the engine's own script: its matches aren't a page's, and change nothing RegExp tells of
+	bln legacy;            # made by RegExp itself (a literal, RegExp(...), new RegExp(...)): its matches are what RegExp.$1 and the rest tell of
 }
 
 struct.JsReFrame
@@ -229,6 +231,8 @@ phi.JsRegExp:Library
 		ptr<JsObj> proto: (JsObjs.NewObject);
 		JsRt.P.regexp is proto;
 		ptr<JsNativeFn> c: (Js.DefineClass: 'RegExp' addr Construct 2 proto);
+		JsRt.P.regexp_ctor is c as ptr<JsObj>;
+		call LegacyInit: c as ptr<JsObj>;
 		call Js.DefineSymbolGetter: c as ptr<JsObj> JsRt.S.species '[Symbol.species]' addr JsArrayBuiltins.Species 0;
 		call Js.DefineNative: c as ptr<JsObj> 'escape' addr Escape 1;
 		ptr<JsNativeFn> ex: (Js.DefineNative: proto 'exec' addr Exec 1);
@@ -3017,13 +3021,15 @@ phi.JsRegExp:Library
 	[end: o.data as ptr<JsRePayload>]
 
 	# a regexp object, with a program for this pattern and these flags
-	[Create: ptr<JsStr> pattern: 0; ptr<JsStr> flags: 0; ptr<JsObj> proto: 0;]
+	[Create: ptr<JsStr> pattern: 0; ptr<JsStr> flags: 0; ptr<JsObj> proto: 0; bln legacy: false;]
 		ptr<JsReProg> g: (Get: pattern flags);
 		ptr<JsRePayload> d: new JsRePayload;
 		if d is 0
 			call Release: g;
 			throw 'out of memory';
 		;;
+		d.legacy is legacy;
+		d.quiet is false;
 		d.prog is g;
 		d.source is (JsV.Str: pattern);
 		d.flags is (JsV.Str: flags);
@@ -3032,7 +3038,12 @@ phi.JsRegExp:Library
 	[end: o]
 
 	[Literal: ptr<JsStr> pattern: 0; ptr<JsStr> flags: 0;]
-	[end: (JsV.Obj: (Create: pattern flags JsRt.P.regexp))]
+		ptr<JsObj> made: (Create: pattern flags JsRt.P.regexp true);
+		if JsRt.r.regexp_internal
+			ptr<JsRePayload> d: made.data as ptr<JsRePayload>;
+			d.quiet is true;
+		;;
+	[end: (JsV.Obj: made)]
 
 	[CheckLiteral: ptr<JsStr> pattern: 0; ptr<JsStr> flags: 0;]
 		ptr<JsReProg> g: (Get: pattern flags);
@@ -3086,15 +3097,22 @@ phi.JsRegExp:Library
 			fs is (JsOps.ToStr: fv);
 		;;
 		ptr<JsObj> proto: JsRt.P.regexp;
+		# (one that RegExp itself makes, not a class that extends it)
+		bln legacy: true;
 		if (JsV.IsObj: nt)
 			proto is (JsOps.ProtoFromCtor: nt JsRt.P.regexp);
+			legacy is ((JsV.AsObj: nt) is JsRt.P.regexp_ctor);
 		;;
-	[end: (JsV.Obj: (Create: ps fs proto))]
+	[end: (JsV.Obj: (Create: ps fs proto legacy))]
 
 	[CompileFn: ptr<u64> args: 0; int argc: 0;]
 		u64 t: args:(-1);
 		if not (IsRe: t)
 			call JsErr.Type: 'RegExp.prototype.compile called on an incompatible receiver';
+		;;
+		ptr<JsRePayload> own: (Payload: t);
+		if not own.legacy
+			call JsErr.Type: 'RegExp.prototype.compile called on an object of a class that extends RegExp';
 		;;
 		u64 pattern: (Js.Arg: args argc 0);
 		u64 flags: (Js.Arg: args argc 1);
@@ -3155,6 +3173,126 @@ phi.JsRegExp:Library
 		;;
 	[end: reg_buf]
 
+	# ---- RegExp.$1 ... $9, input ($_), lastMatch ($&), lastParen ($+), leftContext ($`), rightContext ($'):
+	# what the last match by a RegExp of RegExp's own making left, as pages written long ago read it.
+	# Kept in JsRt.P.regexp_legacy, an array: 0 the text matched against; 1 how many groups the pattern
+	# had, with the whole match (-1: the last match was by an object of a class that extends RegExp,
+	# and reading any of them is a TypeError until another match); 2 and 3, where the whole match
+	# began and ended; then each of groups 1 to 9; 22 and 23, the last group's.
+
+	const u32 LEGACY_INPUT: 10;
+	const u32 LEGACY_LAST_MATCH: 11;
+	const u32 LEGACY_LAST_PAREN: 12;
+	const u32 LEGACY_LEFT: 13;
+	const u32 LEGACY_RIGHT: 14;
+
+	[LegacyInit: ptr<JsObj> c: 0;]
+		ptr<JsObj> st: (JsObjs.NewArray: 24);
+		JsRt.P.regexp_legacy is st;
+		call JsObjs.ArrayPush: st (JsV.Str: JsRt.blank);
+		call JsObjs.ArrayPush: st (JsV.Int: 1);
+		while u32 i: 0; i < 22; i++;
+			call JsObjs.ArrayPush: st (JsV.Int: 0 - 1);
+		;;
+		st.elems:2 is (JsV.Int: 0);
+		st.elems:3 is (JsV.Int: 0);
+		call LegacyProp: c '$1' 1 false;
+		call LegacyProp: c '$2' 2 false;
+		call LegacyProp: c '$3' 3 false;
+		call LegacyProp: c '$4' 4 false;
+		call LegacyProp: c '$5' 5 false;
+		call LegacyProp: c '$6' 6 false;
+		call LegacyProp: c '$7' 7 false;
+		call LegacyProp: c '$8' 8 false;
+		call LegacyProp: c '$9' 9 false;
+		call LegacyProp: c 'input' LEGACY_INPUT true;
+		call LegacyProp: c '$_' LEGACY_INPUT true;
+		call LegacyProp: c 'lastMatch' LEGACY_LAST_MATCH false;
+		call LegacyProp: c '$&' LEGACY_LAST_MATCH false;
+		call LegacyProp: c 'lastParen' LEGACY_LAST_PAREN false;
+		call LegacyProp: c '$+' LEGACY_LAST_PAREN false;
+		call LegacyProp: c 'leftContext' LEGACY_LEFT false;
+		call LegacyProp: c '$`' LEGACY_LEFT false;
+		call LegacyProp: c 'rightContext' LEGACY_RIGHT false;
+		call LegacyProp: c '$\'' LEGACY_RIGHT false;
+	[end]
+
+	[LegacyProp: ptr<JsObj> c: 0; ptr<u8> name: 0; u32 which: 0; bln settable: false;]
+		u64 gv: (Js.AccessorFn: addr LegacyGet 'get ' name 0);
+		ptr<JsNativeFn> g: (JsV.AsObj: gv) as ptr<JsNativeFn>;
+		g.magic is which;
+		u64 sv: JsV.UNDEF;
+		if settable
+			sv is (Js.AccessorFn: addr LegacySet 'set ' name 1);
+		;;
+		call JsObjs.DefineGetter: c (JsStrs.InternZ: name) as ptr<u8> gv sv JsObjs.C;
+	[end]
+
+	# after a match: what it was of and where its groups were
+	[NoteLegacy: bln legacy: false; ptr<JsStr> subject: 0; ptr<int> r: 0; u32 groups: 0;]
+		ptr<JsObj> st: JsRt.P.regexp_legacy;
+		if not legacy
+			st.elems:1 is (JsV.Int: 0 - 1);
+			return;
+		;;
+		st.elems:0 is (JsV.Str: subject);
+		st.elems:1 is (JsV.Int: groups as int);
+		while u32 i: 0; i < 10; i++;
+			int from: -1;
+			int upto: -1;
+			if i < groups
+				from is r:(i * 2);
+				upto is r:(i * 2 + 1);
+			;;
+			st.elems:(2 + i * 2) is (JsV.Int: from);
+			st.elems:(3 + i * 2) is (JsV.Int: upto);
+		;;
+		st.elems:22 is (JsV.Int: r:((groups - 1) * 2));
+		st.elems:23 is (JsV.Int: r:((groups - 1) * 2 + 1));
+	[end]
+
+	# the state, for a getter or setter called on RegExp itself
+	[LegacyState: u64 this_val: 0; bln reading: false;]
+		if not (JsV.IsObj: this_val) or (JsV.AsObj: this_val) is not JsRt.P.regexp_ctor
+			call JsErr.Type: 'This property is RegExp\'s own: it can\'t be read or set through another object';
+		;;
+		ptr<JsObj> st: JsRt.P.regexp_legacy;
+		if reading and (JsV.AsInt: st.elems:1) < 0
+			call JsErr.Type: 'The last match was by an object of a class that extends RegExp, which RegExp doesn\'t tell of';
+		;;
+	[end: st]
+
+	[LegacyPart: ptr<JsObj> st: 0; int from: 0; int upto: 0;]
+		if from < 0 or upto < from
+			return (JsV.Str: JsRt.blank);
+		;;
+	[end: (JsV.Str: (JsStrs.Slice: (JsV.AsStr: st.elems:0) from as u32 upto as u32))]
+
+	[LegacyGet: ptr<u64> args: 0; int argc: 0;]
+		ptr<JsNativeFn> self: (Js.CalleeOf: args);
+		ptr<JsObj> st: (LegacyState: args:(-1) true);
+		u32 which: self.magic;
+		ptr<JsStr> input: (JsV.AsStr: st.elems:0);
+		int groups: (JsV.AsInt: st.elems:1);
+		if which is LEGACY_INPUT return st.elems:0;
+		if which is LEGACY_LAST_MATCH return (LegacyPart: st (JsV.AsInt: st.elems:2) (JsV.AsInt: st.elems:3));
+		if which is LEGACY_LEFT return (LegacyPart: st 0 (JsV.AsInt: st.elems:2));
+		if which is LEGACY_RIGHT return (LegacyPart: st (JsV.AsInt: st.elems:3) input.len as int);
+		if which is LEGACY_LAST_PAREN
+			# (with no groups, nothing)
+			if groups < 2 return (JsV.Str: JsRt.blank);
+			return (LegacyPart: st (JsV.AsInt: st.elems:22) (JsV.AsInt: st.elems:23));
+		;;
+	[end: (LegacyPart: st (JsV.AsInt: st.elems:(2 + which * 2)) (JsV.AsInt: st.elems:(3 + which * 2)))]
+
+	# RegExp.input = text (and RegExp.$_)
+	[LegacySet: ptr<u64> args: 0; int argc: 0;]
+		ptr<JsObj> st: (LegacyState: args:(-1) false);
+		ptr<JsStr> text: (JsOps.ToStr: (Js.Arg: args argc 0));
+		st is JsRt.P.regexp_legacy;
+		st.elems:0 is (JsV.Str: text);
+	[end: JsV.UNDEF]
+
 	# RegExpBuiltinExec: an array of what matched, or null
 	[BuiltinExec: u64 rv: 0; ptr<JsStr> subject: 0;]
 		ptr<JsRePayload> d: (Payload: rv);
@@ -3179,6 +3317,9 @@ phi.JsRegExp:Library
 		;;
 		if tracks
 			call SetLastIndex: rv r:1 as f64;
+		;;
+		if not d.quiet
+			call NoteLegacy: d.legacy subject r g.groups;
 		;;
 		ptr<JsObj> a: (JsObjs.NewArray: g.groups);
 		while u32 i: 0; i < g.groups; i++;

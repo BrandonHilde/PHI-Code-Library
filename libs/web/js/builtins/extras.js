@@ -557,4 +557,50 @@
     apply(weakSet, this, [key, value]);
     return value;
   };
+
+  // ---- Promise.withResolvers and Promise.try ----
+
+  // NewPromiseCapability(C)
+  function promiseCapability(C) {
+    if (!isConstructor(C)) throw new TypeError("Promise capability needs a constructor");
+    var resolve, reject;
+    var promise = construct(C, [(res, rej) => {
+      if (resolve !== undefined || reject !== undefined) {
+        throw new TypeError("Promise executor has already been invoked");
+      }
+      resolve = res;
+      reject = rej;
+    }]);
+    if (!isCallable(resolve) || !isCallable(reject)) {
+      throw new TypeError("Promise capability resolver is not callable");
+    }
+    return { promise: promise, resolve: resolve, reject: reject };
+  }
+
+  exports.promiseWithResolvers = function () {
+    var cap = promiseCapability(this);
+    var out = {};
+    dataProperty(out, "promise", cap.promise);
+    dataProperty(out, "resolve", cap.resolve);
+    dataProperty(out, "reject", cap.reject);
+    return out;
+  };
+
+  var promiseResolve = Promise.resolve;
+
+  exports.promiseTry = function (callbackfn) {
+    if (!isObject(this)) throw new TypeError("Promise.try called on a non-object");
+    var value;
+    try {
+      var args = [];
+      for (var i = 1; i < arguments.length; i++) dataProperty(args, i - 1, arguments[i]);
+      value = apply(callbackfn, undefined, args);
+    } catch (e) {
+      var cap = promiseCapability(this);
+      apply(cap.reject, undefined, [e]);
+      return cap.promise;
+    }
+    // (a promise of this class comes back as it is)
+    return apply(promiseResolve, this, [value]);
+  };
 })
