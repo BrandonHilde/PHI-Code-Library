@@ -10,6 +10,10 @@
 # its next Tick (a worker's requests are the owner's to the host; the answers come back the same
 # way, Page.DeliverNow), so a host knows nothing of workers. importScripts is the one thing that
 # must have its answer at once: PageHost.load_now, which a host may not have (then it fails).
+#
+# A worker's record, its messages and its asks are objects made for refs (ref T r: new T;), freed
+# by hand through a ref (Drop, Free, Ask): its page refers to its record (Page.worker), so a page
+# that outlives its record finds the ref empty, where a pointer would have gone on pointing.
 
 use page.page;
 
@@ -18,7 +22,7 @@ struct.PageWorkerMsg
 	int kind;
 	ptr<u8> bytes;
 	u32 n;
-	ptr<PageWorkerMsg> next;
+	ref PageWorkerMsg next;
 }
 
 # a request a worker made, for its owner to make at its next Tick
@@ -26,7 +30,7 @@ struct.PageWorkerAsk
 {
 	u32 id;                 # the worker's number for it
 	PageLoad kind;
-	ptr<PageWorkerAsk> next;
+	ref PageWorkerAsk next;
 }
 
 struct.PageWorkerRec
@@ -43,13 +47,13 @@ struct.PageWorkerRec
 	bln started;
 	bln ended;              # terminate(): it goes at the owner's next Tick
 	bln closing;            # close() inside it: what it posted goes out, then it goes
-	ptr<PageWorkerMsg> inbox;
-	ptr<PageWorkerMsg> inbox_last;
-	ptr<PageWorkerMsg> outbox;
-	ptr<PageWorkerMsg> outbox_last;
-	ptr<PageWorkerAsk> asks;
-	ptr<PageWorkerAsk> asks_last;
-	ptr<PageWorkerRec> next;
+	ref PageWorkerMsg inbox;
+	ref PageWorkerMsg inbox_last;
+	ref PageWorkerMsg outbox;
+	ref PageWorkerMsg outbox_last;
+	ref PageWorkerAsk asks;
+	ref PageWorkerAsk asks_last;
+	ref PageWorkerRec next;
 }
 
 phi.PageWorker:Library
@@ -58,7 +62,7 @@ phi.PageWorker:Library
 	const int ERROR: 2;         # an uncaught error in it (its bytes: JSON, message, filename, lineno, colno)
 	const int FAILED: 3;        # its script couldn't be had: a plain error event
 
-	ptr<PageWorkerRec> all: 0;
+	ref PageWorkerRec all;
 	int next_id: 1;
 
 	[Install]
@@ -78,8 +82,8 @@ phi.PageWorker:Library
 	[New: ptr<u64> args: 0; int argc: 0;]
 		ptr<Page> p: Page.current;
 		if p is 0 return (JsV.Int: 0);
-		ptr<PageWorkerRec> w: new PageWorkerRec;
-		if w is 0 return (JsV.Int: 0);
+		ref PageWorkerRec w: new PageWorkerRec;
+		if w is empty return (JsV.Int: 0);
 		w.id is next_id;
 		next_id++;
 		w.owner is p;
@@ -95,12 +99,12 @@ phi.PageWorker:Library
 			w.has_text is true;
 		;;
 		# (last: a worker made later runs after)
-		if all is 0
+		if all is empty
 			all is w;
 		;;
 		else
-			ptr<PageWorkerRec> last: all;
-			while last.next is not 0
+			ref PageWorkerRec last: all;
+			while last.next exists
 				last is last.next;
 			;;
 			last.next is w;
@@ -109,11 +113,11 @@ phi.PageWorker:Library
 
 	# %workerPost(id, bytes): a message for the worker (an ArrayBuffer of what platform.js packed)
 	[Post: ptr<u64> args: 0; int argc: 0;]
-		ptr<PageWorkerRec> w: (ById: Page.current (JsOps.ToInteger: (Js.Arg: args argc 0)) as int);
-		if w is 0 or w.ended or w.closing return JsV.UNDEF;
-		ptr<PageWorkerMsg> m: (Message: MESSAGE (Js.Arg: args argc 1));
-		if m is 0 return JsV.UNDEF;
-		if w.inbox_last is 0
+		ref PageWorkerRec w: (ById: Page.current (JsOps.ToInteger: (Js.Arg: args argc 0)) as int);
+		if w is empty or w.ended or w.closing return JsV.UNDEF;
+		ref PageWorkerMsg m: (Message: MESSAGE (Js.Arg: args argc 1));
+		if m is empty return JsV.UNDEF;
+		if w.inbox_last is empty
 			w.inbox is m;
 		;;
 		else
@@ -124,8 +128,8 @@ phi.PageWorker:Library
 
 	# %workerEnd(id): terminate()
 	[End: ptr<u64> args: 0; int argc: 0;]
-		ptr<PageWorkerRec> w: (ById: Page.current (JsOps.ToInteger: (Js.Arg: args argc 0)) as int);
-		if w is not 0
+		ref PageWorkerRec w: (ById: Page.current (JsOps.ToInteger: (Js.Arg: args argc 0)) as int);
+		if w exists
 			w.ended is true;
 		;;
 	[end: JsV.UNDEF]
@@ -134,17 +138,17 @@ phi.PageWorker:Library
 
 	# %toOwner(kind, bytes): a message (or an uncaught error) for the owner's Worker
 	[ToOwner: ptr<u64> args: 0; int argc: 0;]
-		ptr<PageWorkerRec> w: (Mine: Page.current);
-		if w is 0 or w.ended return JsV.UNDEF;
-		ptr<PageWorkerMsg> m: (Message: (JsOps.ToInteger: (Js.Arg: args argc 0)) as int (Js.Arg: args argc 1));
-		if m is 0 return JsV.UNDEF;
+		ref PageWorkerRec w: (Mine: Page.current);
+		if w is empty or w.ended return JsV.UNDEF;
+		ref PageWorkerMsg m: (Message: (JsOps.ToInteger: (Js.Arg: args argc 0)) as int (Js.Arg: args argc 1));
+		if m is empty return JsV.UNDEF;
 		call Out: w m;
 	[end: JsV.UNDEF]
 
 	# %closeSelf(): close() in the worker. What it's posted still goes; no more of its timers run.
 	[CloseSelf: ptr<u64> args: 0; int argc: 0;]
-		ptr<PageWorkerRec> w: (Mine: Page.current);
-		if w is not 0
+		ref PageWorkerRec w: (Mine: Page.current);
+		if w exists
 			w.closing is true;
 		;;
 	[end: JsV.UNDEF]
@@ -184,15 +188,15 @@ phi.PageWorker:Library
 
 	# a worker's page's host.load: what it asks for, for its owner to ask at its next Tick
 	[Load: ptr<Page> p: 0; ptr<u8> url: 0; PageLoad kind: PageLoad.FETCH; u32 id: 0;]
-		ptr<PageWorkerRec> w: (Mine: p);
-		if w is 0 or w.ended
+		ref PageWorkerRec w: (Mine: p);
+		if w is empty or w.ended
 			call Page.Delivered: p id 0 0 0;
 			return;
 		;;
-		ptr<PageWorkerAsk> a: new PageWorkerAsk;
+		ref PageWorkerAsk a: new PageWorkerAsk;
 		a.id is id;
 		a.kind is kind;
-		if w.asks_last is 0
+		if w.asks_last is empty
 			w.asks is a;
 		;;
 		else
@@ -203,22 +207,22 @@ phi.PageWorker:Library
 
 	# a worker's page's host.load_now: its owner's
 	[LoadNow: ptr<Page> p: 0; ptr<u8> url: 0; ptr<WlBuf> into_: 0; : int]
-		ptr<PageWorkerRec> w: (Mine: p);
-		if w is 0 or w.owner.host.load_now is 0 return 0;
+		ref PageWorkerRec w: (Mine: p);
+		if w is empty or w.owner.host.load_now is 0 return 0;
 	[end: (w.owner.host.load_now: w.owner url into_)]
 
 	# a worker's page's logger: its owner's
 	[Logger: ptr<Page> p: 0; ptr<u8> text: 0; u32 n: 0; int level: 0;]
-		ptr<PageWorkerRec> w: (Mine: p);
-		if w is 0 or w.owner.host.logger is 0 return;
+		ref PageWorkerRec w: (Mine: p);
+		if w is empty or w.owner.host.logger is 0 return;
 		call w.owner.host.logger: w.owner text n level;
 	[end]
 
 	# an uncaught error in worker p (Page.ReportException, with Js.exception): platform.js's
 	# %workerError tells the owner
 	[Uncaught: ptr<Page> p: 0; u64 exc: 0;]
-		ptr<PageWorkerRec> w: (Mine: p);
-		if w is 0 return;
+		ref PageWorkerRec w: (Mine: p);
+		if w is empty return;
 		u64 fn: (Js.GetProp: (JsV.Obj: JsRt.r.global) '%workerError');
 		if not (JsV.IsObj: fn) return;
 		Js.failed is false;
@@ -233,11 +237,11 @@ phi.PageWorker:Library
 	# its Tick, and what it posted given the owner; one that's ended or closed goes. The owner is in
 	# use after.
 	[Tick: ptr<Page> p: 0; f64 now: 0.0;]
-		if all is 0 return;
+		if all is empty return;
 		# (w.next read after: a worker's own Tick may take its ended workers out of the list, but
 		# never p's)
-		ptr<PageWorkerRec> w: all;
-		while w is not 0
+		ref PageWorkerRec w: all;
+		while w exists
 			if w.owner is p and not w.ended
 				if not w.started
 					call Start: w;
@@ -261,7 +265,7 @@ phi.PageWorker:Library
 	[end]
 
 	# a new worker's page, made a worker's global, and its script started
-	[Start: ptr<PageWorkerRec> w: 0;]
+	[Start: ref PageWorkerRec w;]
 		w.started is true;
 		ptr<Page> o: w.owner;
 		PageHost h;
@@ -312,12 +316,12 @@ phi.PageWorker:Library
 
 	# what the worker's asked for, asked of the owner's host as the owner's (the answer goes to the
 	# worker: Page.DeliverNow)
-	[Ask: ptr<PageWorkerRec> w: 0;]
-		while w.asks is not 0
-			ptr<PageWorkerAsk> a: w.asks;
+	[Ask: ref PageWorkerRec w;]
+		while w.asks exists
+			ref PageWorkerAsk a: w.asks;
 			w.asks is a.next;
-			if w.asks is 0
-				w.asks_last is 0;
+			if w.asks is empty
+				w.asks_last is empty;
 			;;
 			ptr<PageRequest> r: 0;
 			if w.page is not 0
@@ -335,12 +339,12 @@ phi.PageWorker:Library
 	[end]
 
 	# the owner's messages, to the worker's %ownerEvent(kind, bytes)
-	[GiveIn: ptr<PageWorkerRec> w: 0;]
-		while w.inbox is not 0 and w.page is not 0 and not w.closing and not w.ended
-			ptr<PageWorkerMsg> m: w.inbox;
+	[GiveIn: ref PageWorkerRec w;]
+		while w.inbox exists and w.page is not 0 and not w.closing and not w.ended
+			ref PageWorkerMsg m: w.inbox;
 			w.inbox is m.next;
-			if w.inbox is 0
-				w.inbox_last is 0;
+			if w.inbox is empty
+				w.inbox_last is empty;
 			;;
 			ptr<Page> wp: w.page;
 			call Page.Use: wp;
@@ -361,13 +365,13 @@ phi.PageWorker:Library
 	[end]
 
 	# what the worker posted, to the owner's %workerEvent(id, kind, bytes)
-	[GiveOut: ptr<PageWorkerRec> w: 0;]
+	[GiveOut: ref PageWorkerRec w;]
 		ptr<Page> o: w.owner;
-		while w.outbox is not 0 and not w.ended
-			ptr<PageWorkerMsg> m: w.outbox;
+		while w.outbox exists and not w.ended
+			ref PageWorkerMsg m: w.outbox;
 			w.outbox is m.next;
-			if w.outbox is 0
-				w.outbox_last is 0;
+			if w.outbox is empty
+				w.outbox_last is empty;
 			;;
 			call Page.Use: o;
 			u64 fn: (Js.GetProp: (JsV.Obj: JsRt.r.global) '%workerEvent');
@@ -388,8 +392,8 @@ phi.PageWorker:Library
 	[end]
 
 	# a message for the owner from the worker's side (or from here: FAILED)
-	[Out: ptr<PageWorkerRec> w: 0; ptr<PageWorkerMsg> m: 0;]
-		if w.outbox_last is 0
+	[Out: ref PageWorkerRec w; ref PageWorkerMsg m;]
+		if w.outbox_last is empty
 			w.outbox is m;
 		;;
 		else
@@ -401,13 +405,13 @@ phi.PageWorker:Library
 	# the ended ones of p's gone: their pages freed, their messages dropped
 	# (taken out of the list first, then dropped: freeing a worker's page drops its own)
 	[Sweep: ptr<Page> p: 0;]
-		ptr<PageWorkerRec> gone: 0;
-		ptr<PageWorkerRec> prev: 0;
-		ptr<PageWorkerRec> w: all;
-		while w is not 0
-			ptr<PageWorkerRec> after: w.next;
+		ref PageWorkerRec gone;
+		ref PageWorkerRec prev;
+		ref PageWorkerRec w: all;
+		while w exists
+			ref PageWorkerRec after: w.next;
 			if w.owner is p and w.ended
-				if prev is 0
+				if prev is empty
 					all is after;
 				;;
 				else
@@ -421,8 +425,8 @@ phi.PageWorker:Library
 			;;
 			w is after;
 		;;
-		while gone is not 0
-			ptr<PageWorkerRec> d: gone;
+		while gone exists
+			ref PageWorkerRec d: gone;
 			gone is d.next;
 			call Drop: d;
 		;;
@@ -430,8 +434,8 @@ phi.PageWorker:Library
 
 	# all of p's workers gone (Page.Free), and theirs
 	[Forget: ptr<Page> p: 0;]
-		ptr<PageWorkerRec> w: all;
-		while w is not 0
+		ref PageWorkerRec w: all;
+		while w exists
 			if w.owner is p
 				w.ended is true;
 			;;
@@ -440,25 +444,25 @@ phi.PageWorker:Library
 		call Sweep: p;
 	[end]
 
-	[Drop: ptr<PageWorkerRec> w: 0;]
+	[Drop: ref PageWorkerRec w;]
 		if w.page is not 0
 			ptr<Page> wp: w.page;
 			w.page is 0;
-			wp.worker is 0;
+			wp.worker is empty;
 			call Page.Free: wp;
 		;;
-		while w.inbox is not 0
-			ptr<PageWorkerMsg> m: w.inbox;
+		while w.inbox exists
+			ref PageWorkerMsg m: w.inbox;
 			w.inbox is m.next;
 			call Free: m;
 		;;
-		while w.outbox is not 0
-			ptr<PageWorkerMsg> m2: w.outbox;
+		while w.outbox exists
+			ref PageWorkerMsg m2: w.outbox;
 			w.outbox is m2.next;
 			call Free: m2;
 		;;
-		while w.asks is not 0
-			ptr<PageWorkerAsk> a: w.asks;
+		while w.asks exists
+			ref PageWorkerAsk a: w.asks;
 			w.asks is a.next;
 			free a;
 		;;
@@ -474,30 +478,30 @@ phi.PageWorker:Library
 
 	# whether worker page p is still there (an answer the owner had for it goes to it only then)
 	[Alive: ptr<Page> p: 0; : bln]
-		ptr<PageWorkerRec> w: all;
-		while w is not 0
+		ref PageWorkerRec w: all;
+		while w exists
 			if w.page is p and p is not 0 and not w.ended return true;
 			w is w.next;
 		;;
 	[end: false]
 
-	[ById: ptr<Page> owner: 0; int id: 0; : ptr<PageWorkerRec>]
-		ptr<PageWorkerRec> w: all;
-		while w is not 0
+	[ById: ptr<Page> owner: 0; int id: 0; : ref PageWorkerRec]
+		ref PageWorkerRec w: all;
+		while w exists
 			if w.id is id and w.owner is owner return w;
 			w is w.next;
 		;;
-	[end: 0 as ptr<PageWorkerRec>]
+	[end: empty]
 
 	# the worker page p is, if it's one
-	[Mine: ptr<Page> p: 0; : ptr<PageWorkerRec>]
-		if p is 0 return 0 as ptr<PageWorkerRec>;
+	[Mine: ptr<Page> p: 0; : ref PageWorkerRec]
+		if p is 0 return empty;
 	[end: p.worker]
 
 	# a message of an ArrayBuffer's bytes (anything else: none)
-	[Message: int kind: 0; u64 buf: 0; : ptr<PageWorkerMsg>]
-		ptr<PageWorkerMsg> m: new PageWorkerMsg;
-		if m is 0 return m;
+	[Message: int kind: 0; u64 buf: 0; : ref PageWorkerMsg]
+		ref PageWorkerMsg m: new PageWorkerMsg;
+		if m is empty return m;
 		m.kind is kind;
 		if (JsV.IsObj: buf) and (JsTyped.IsBuffer: buf)
 			u32 n: (JsTyped.BytesLen: buf);
@@ -505,7 +509,7 @@ phi.PageWorker:Library
 				m.bytes is new u8[n];
 				if m.bytes is 0
 					free m;
-					return 0 as ptr<PageWorkerMsg>;
+					return empty;
 				;;
 				call Mem.Copy: m.bytes (JsTyped.BytesOf: buf) n;
 				m.n is n;
@@ -514,7 +518,7 @@ phi.PageWorker:Library
 	[end: m]
 
 	# a message's bytes as an ArrayBuffer of the runtime in use
-	[Bytes: ptr<PageWorkerMsg> m: 0; : u64]
+	[Bytes: PageWorkerMsg m; : u64]
 		ptr<JsObj> b: (JsTyped.NewBuffer: m.n as f64 JsRt.P.arraybuffer);
 		u64 v: (JsV.Obj: b);
 		if m.n > 0
@@ -522,7 +526,7 @@ phi.PageWorker:Library
 		;;
 	[end: v]
 
-	[Free: ptr<PageWorkerMsg> m: 0;]
+	[Free: ref PageWorkerMsg m;]
 		if m.bytes is not 0
 			free m.bytes;
 		;;
