@@ -195,6 +195,12 @@ phi.PageAnim:Library
 		call Start;
 		call Use: p;
 		f64 now: p.now;
+		if (Hidden: n made)
+			# (nothing runs where nothing's shown: what was running ends, and an animation starts
+			# again from its beginning when it is)
+			call EndAll: n;
+			return made;
+		;;
 		call Animations: e n made now;
 		if old is not 0 and old is not made
 			call Transitions: n old made now;
@@ -223,6 +229,38 @@ phi.PageAnim:Library
 			;;
 		;;
 	[end: s]
+
+	# Whether n isn't shown: display: none on it (s, its style) or on an element it's in. CSS
+	# Animations: setting display to none ends the animations running on an element and on what's in
+	# it, and none starts there; it's the same for transitions. (YouTube's player keeps its loading
+	# spinner turning in a box that's hidden: some seventy elements were styled again every frame.)
+	[Hidden: ptr<DomNode> n: 0; ptr<CssComputed> s: 0; : bln]
+		if s is not 0 and (s.Kw: CssP.DISPLAY) is CssK.NONE return true;
+		ptr<DomNode> up: n.parent;
+		int hops: 0;
+		while up is not 0 and hops < 4096
+			hops++;
+			if up.type is DomType.FRAGMENT and (up.flags & Dom.SHADOW_ROOT) is not 0
+				# (from a shadow tree's top on to its host)
+				up is up.shadow;
+				continue;
+			;;
+			if up.type is not DomType.ELEMENT return false;
+			ptr<CssComputed> st: up.style as ptr<CssComputed>;
+			if st is not 0 and (st.Kw: CssP.DISPLAY) is CssK.NONE return true;
+			up is up.parent;
+		;;
+	[end: false]
+
+	# what's running on n ends (without its events: it was cut off)
+	[EndAll: ptr<DomNode> n: 0;]
+		while int i: 0; i < count; i++;
+			ptr<PageAnimRun> r: (Run: i);
+			if r.node is n
+				r.gone is true;
+			;;
+		;;
+	[end]
 
 	# the animations animation-name names: new ones begin now, ones no longer named end
 	[Animations: ptr<CssEngine> e: 0; ptr<DomNode> n: 0; ptr<CssComputed> s: 0; f64 now: 0.0;]
@@ -1061,6 +1099,13 @@ phi.PageAnim:Library
 			ptr<PageAnimRun> r: (Run: i);
 			ptr<DomNode> n: r.node;
 			if r.gone or not (Dom.IsConnected: n)
+				call RemoveAt: i;
+				continue;
+			;;
+			if (Hidden: n n.style as ptr<CssComputed>)
+				# (it's no longer shown: it ends, and its style is worked out again without it)
+				call p.css.MarkDirty: n;
+				any is true;
 				call RemoveAt: i;
 				continue;
 			;;

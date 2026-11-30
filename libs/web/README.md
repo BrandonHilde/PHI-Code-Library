@@ -67,9 +67,31 @@ The newer builtins that are mostly choosing among options are JavaScript (`js/bu
 **So is the heap's size.** Scripts share the program's heap with the DOM, styles and whatever else
 the host keeps, and the engine can't see its limit. A host whose heap has one gives
 `Js.SetRoomHook: hook` (a `method<:u64>` giving how many bytes the heap can still give: its limit less
-what's in use). Each collection then leaves garbage at most half of that before the next, and one
+what's in use, or 0 when it has no limit). Each collection then leaves garbage at most half of that before the next, and one
 comes early when there's under 96 MB left. Without it, garbage can grow to as much as is alive (up to
 256 MB) between collections, which a 64-bit program with a limit can't always spare.
+
+A collection that comes at a script's safepoint marks at once and sweeps a slice at a time after:
+4,096 cells at each later safepoint, and 65,536 at the end of each `Page.Frame`. A host can sweep
+more when it has time with `Js.Sweep: most` (0 for all that's left). `Js.Collect` sweeps at once.
+
+**Video can be decoded on a thread of the host's.** A host that sets `PageMedia.threads` before a
+page plays anything, and starts a thread that runs `PageVideo.Work` over and over (sleeping a
+moment when it gives false), has every video decoded there (`page/vthread.phi`): the page's thread
+only hands it packets and takes its pictures. Without it, videos are decoded on the page's thread
+in `Page.Frame`, the same pictures every run, as the tests need.
+
+**What changed, for a host that paints and lays out only that.** With `CssEngine.keep_changed` on,
+the style engine lists each element whose computed style came out different
+(`changed_list`, `changed_n`; `changed_over` when there were more than `CssCascade.CHANGED_MOST`);
+the host reads the list and empties it. A document's `on_change` hook is told of every change, and
+for an attribute's, `Dom.changed_attr` names it. Animations and transitions don't run in an element
+that isn't shown (`display: none` on it or on one it's in): they end, and an animation starts again
+from its beginning when it is, as CSS Animations has it.
+
+**Copying.** `navigator.clipboard.writeText` and `document.execCommand('copy')` and `('cut')` (the
+copy event first, then what the page set or what's selected) give the text to
+`PageHost.clipboard_write`; without it, writeText is refused. Reading the clipboard isn't allowed.
 
 ## How it's checked
 
@@ -137,7 +159,7 @@ Every JS fixture also runs with a garbage collection at every safepoint, which i
 ## What it doesn't do yet
 
 - **JavaScript:** no `with`, and direct `eval` runs as global code. `Intl` has only English (above). `String.normalize` returns text as it is. No `Temporal`, no `ShadowRealm`, and no `Error.prototype.stack` accessor (an error has a `stack` of its own, as in browsers now).
-- **CSS:** no nesting, no `@container`, `@property` or `@counter-style`. Animations and transitions are parsed and kept, but don't run. `ex` and `ch` are 0.5em. Colours are 8-bit sRGB. Logical properties assume left-to-right text.
+- **CSS:** no nesting, no `@container`, `@property` or `@counter-style`. `ex` and `ch` are 0.5em. Colours are 8-bit sRGB. Logical properties assume left-to-right text.
 - **HTML:** input is always read as UTF-8, with no `<meta charset>` or encoding sniffing.
 - **DOM:** no customized built-in elements or `::part`; no WebGL, streams, WebSocket or workers; `Range` doesn't take content out or copy it, and nothing is ever selected. `Date`'s local time is one fixed offset (`JsDate.tz_minutes`), UTC until a browser sets it, with no daylight saving (`Intl.DateTimeFormat` knows the named zones' rules). `localStorage` lasts as long as the page. `attributes` is a snapshot, not live.
 - **Nodes aren't freed until their document is.** A long-lived page that makes and drops many nodes keeps growing until it's left.

@@ -3,7 +3,11 @@
 # clipboardData (a DataTransfer) holds the text being pasted and can't be written then; a copy or
 # cut the page lets be (the browser copies what's selected; cut takes it out, deleteByCut), one it
 # cancels after setting its own text/plain (that's what's copied), one it cancels with nothing set
-# (nothing is), a paste it cancels (nothing goes in).
+# (nothing is), a paste it cancels (nothing goes in). Then what a script copies: navigator.clipboard
+# .writeText (to the host's clipboard_write), readText (refused), document.execCommand("copy") with
+# the field's first five characters selected (the copy event, then the selection: the field is
+# " XYworld" by then), and with the page setting its
+# own text; and writeText with no clipboard_write (refused: NotAllowedError).
 use weblib;
 
 phi.TestPageClipboard:Library
@@ -19,6 +23,7 @@ phi.TestPageClipboard:Library
 		call Weblib.Start: 900000;
 		html is '<!doctype html><body><input id=i value="hello world"><script>window.__log=[];function L(s){console.log(s);}\nfunction mode(){return document.body.getAttribute("data-mode")||"";}\n["copy","cut","paste"].forEach(function(ty){document.addEventListener(ty,function(e){var d=e.clipboardData;var s=ty+" at "+(e.target.id||e.target.nodeName)+" "+e.constructor.name+" trusted "+e.isTrusted+" "+e.bubbles+" "+e.cancelable+" "+e.composed+" types "+JSON.stringify(d.types)+" text "+JSON.stringify(d.getData("text"));if(ty==="paste"){d.setData("text/plain","changed");s+=" after setData "+JSON.stringify(d.getData("text/plain"));}if(mode()==="set"){d.setData("text/plain","the page\'s own");e.preventDefault();}if(mode()==="cancel")e.preventDefault();L(s);});});\n["beforeinput","input"].forEach(function(ty){document.getElementById("i").addEventListener(ty,function(e){var f=e.target;L(ty+" "+e.inputType+" "+JSON.stringify(e.data)+" "+JSON.stringify(f.value)+" "+f.selectionStart+","+f.selectionEnd);});});\n</script>';
 		host.logger is addr Print;
+		host.clipboard_write is addr Wrote;
 		page is (Page.New: addr host 800.0 600.0);
 		call Page.Load: page html html.len as u32 'https://clip.example/';
 		call Page.Tick: page 5.0;
@@ -43,7 +48,30 @@ phi.TestPageClipboard:Library
 		call Paste: page field 'no';
 		call Dom.SetAttrZ: body 'data-mode' 'set';
 		call Copy: page 'cut' field;
+
+		# a script's own copying
+		call Dom.SetAttrZ: body 'data-mode' '';
+		call Page.MoveFocus: page field false;
+		call Page.PlaceCaret: page field 0 5;
+		call Script: page 'navigator.clipboard.writeText("https://youtu.be/x?si=1").then(function(){L("writeText done");},function(e){L("writeText refused "+e.name);});navigator.clipboard.readText().then(function(t){L("read "+t);},function(e){L("readText refused "+e.name);});L("supported "+document.queryCommandSupported("copy")+" "+document.queryCommandSupported("bold"));';
+		call Script: page 'L("execCommand copy: "+document.execCommand("copy"));';
+		call Dom.SetAttrZ: body 'data-mode' 'set';
+		call Script: page 'L("execCommand copy: "+document.execCommand("copy"));';
+		call Dom.SetAttrZ: body 'data-mode' '';
+		page.host.clipboard_write is 0;
+		call Script: page 'navigator.clipboard.writeText("x").then(function(){L("writeText done");},function(e){L("writeText refused "+e.name);});';
 		call Page.Free: page;
+	[end]
+
+	# a script run, and what it started (its promises' reactions)
+	[Script: ptr<Page> page: 0; ptr<u8> js: 0;]
+		call Page.RunSource: page js (WlText.LenZ: js) 'x';
+		call Page.Tick: page 10.0;
+	[end]
+
+	# what the page's scripts put on the clipboard
+	[Wrote: ptr<Page> p: 0; ptr<u8> text: 0; u32 n: 0;]
+		log '-> the clipboard has "' text '" (' n ')\n';
 	[end]
 
 	[Print: ptr<Page> p: 0; ptr<u8> text: 0; u32 n: 0; int level: 0;]

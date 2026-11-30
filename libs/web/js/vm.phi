@@ -100,11 +100,23 @@ phi.JsVm:Library
 		;;
 		# (or sooner, when the host's heap is nearly full and some of what's been made is likely garbage)
 		bln low: false;
+		# (0 from the hook: the heap has no limit, so never low)
 		if r.allocated > 4000000 and JsGc.room_hook is not 0
-			low is ((JsGc.room_hook) < 96000000);
+			u64 room: (JsGc.room_hook);
+			low is room > 0 and room < 96000000;
+		;;
+		# (a slice of the last collection's sweep, each time: see JsGc.SweepSome)
+		if r.sweeping
+			call JsGc.SweepSome: 4096;
 		;;
 		if r.stress or r.allocated > r.threshold or low
-			call JsGc.Collect;
+			# (under stress, swept at once, so what's freed is scribbled on at once)
+			if r.stress
+				call JsGc.Collect;
+			;;
+			else
+				call JsGc.CollectLazily;
+			;;
 			if r.live > r.memory_limit
 				fuel is r.fuel_period;
 				if r.stress

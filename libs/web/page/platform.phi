@@ -18,6 +18,8 @@ phi.PagePlatform:Library
 		call Js.DefineNative: JsRt.r.global '%styleText' addr StyleText 2;
 		call Js.DefineNative: JsRt.r.global '%linkText' addr LinkText 1;
 		call Js.DefineNative: JsRt.r.global '%popover' addr Popover 2;
+		call Js.DefineNative: JsRt.r.global '%clipboardWrite' addr ClipboardWrite 1;
+		call Js.DefineNative: JsRt.r.global '%execCopy' addr ExecCopy 1;
 		call Js.DefineNative: JsRt.r.global '%utf8Encode' addr Utf8Encode 1;
 		call Js.DefineNative: JsRt.r.global '%utf8Decode' addr Utf8Decode 4;
 		call Js.DefineNative: JsRt.r.global '%dialog' addr Dialog 2;
@@ -413,4 +415,55 @@ phi.PagePlatform:Library
 			call Random.Fill: (JsTyped.At: view 0) n;
 		;;
 	[end: v]
+
+	# %clipboardWrite(text): text to the clipboard, through the host's clipboard_write (false without)
+	[ClipboardWrite: ptr<u64> args: 0; int argc: 0;]
+		ptr<Page> p: Page.current;
+		if p is 0 or p.host.clipboard_write is 0 return JsV.FALSE;
+		WlBuf b;
+		if argc > 0
+			call Js.TextOf: args:0 addr b;
+		;;
+		call b.Add: 0;
+		call p.host.clipboard_write: p b.data b.len - 1;
+		call b.Free;
+	[end: JsV.TRUE]
+
+	# %execCopy("copy" or "cut"): document.execCommand's: the copy (or cut) event at what has the focus,
+	# as Ctrl+C makes it (Page.Clipboard); then what the page set, or else what's selected in the
+	# field with the focus, goes to the clipboard (and is cut from it). True if the host has one.
+	[ExecCopy: ptr<u64> args: 0; int argc: 0;]
+		ptr<Page> p: Page.current;
+		if p is 0 or p.host.clipboard_write is 0 return JsV.FALSE;
+		WlBuf kind;
+		if argc > 0
+			call Js.TextOf: args:0 addr kind;
+		;;
+		call kind.Add: 0;
+		bln cut: (WlText.EqZ: kind.data kind.len - 1 'cut');
+		ptr<u8> what: 'copy';
+		if cut
+			what is 'cut';
+		;;
+		call kind.Free;
+		WlBuf put;
+		int said: (Page.Clipboard: p what 0 as ptr<u8> addr put);
+		if said is Page.CLIP_SET
+			call put.Add: 0;
+			call p.host.clipboard_write: p put.data put.len - 1;
+		;;
+		elif said is Page.CLIP_GO and p.focused is not 0
+			WlBuf b;
+			call Page.SelectedText: p p.focused addr b;
+			if b.len > 0
+				call b.Add: 0;
+				call p.host.clipboard_write: p b.data b.len - 1;
+				if cut
+					bln gone: (Page.Edit: p p.focused 0 as ptr<u8> Page.EDIT_CUT);
+				;;
+			;;
+			call b.Free;
+		;;
+		call put.Free;
+	[end: JsV.TRUE]
 }

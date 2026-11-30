@@ -12,6 +12,7 @@
 # turning.
 
 use medialib;
+use page.vthread;
 
 struct.PageMediaEl
 {
@@ -61,6 +62,7 @@ struct.PageMediaEl
 	bln stalled;                # playing, but what comes next hasn't come: the clock waits
 	bln loaded_once;            # loadeddata has fired
 	u32 vsetup;                 # the video setup its decoder was made for
+	ptr<PageVJob> vjob;         # its decoder's on another thread (threads): vdec is that job's, not to be touched here
 	int error_due;              # an error endOfStream gave, for the next turn
 	bln duration_due;           # durationchange, next turn
 }
@@ -72,6 +74,7 @@ phi.PageMedia:Library
 
 	ptr<PageMediaEl> els[256];
 	int count: 0;
+	bln threads: false;         # videos are decoded on the host's thread that runs PageVideo.Work (page/vthread.phi)
 	u32 seen_version: 0xFFFFFFFF;
 	ptr<Page> owner: 0;         # the page els are of
 	u32 changes: 0;             # goes up when what shows changes: a picture, the clock, playing or not
@@ -123,10 +126,7 @@ phi.PageMedia:Library
 	[end]
 
 	[Drop: ptr<PageMediaEl> e: 0;]
-		if e.vdec is not 0
-			call MdVideo.Free: e.vdec;
-			e.vdec is 0;
-		;;
+		call VClose: e;
 		if e.pic is not 0
 			free e.pic;
 			e.pic is 0;
@@ -180,6 +180,12 @@ phi.PageMedia:Library
 		call Mix: p;
 		while int i: 0; i < count; i++;
 			call Advance: p els:i;
+			# (decoded on another thread: a picture asked for while it isn't playing, the first or
+			# one sought, comes a turn or more later)
+			ptr<PageMediaEl> e: els:i;
+			if e.vjob is not 0 and e.m is not 0 and (e.paused or e.ended or e.stalled or e.seeking)
+				call TPictures: p e e.pos_us;
+			;;
 		;;
 	[end]
 
@@ -339,7 +345,7 @@ phi.PageMedia:Library
 			e.duration is (e.m.duration_us as f64) / 1000000.0;
 		;;
 		if e.m.has_video
-			e.vdec is (MdVideo.Open: e.m);
+			call VOpen: e e.m;
 			if e.vdec is not 0
 				# the first picture, shown before it plays
 				call Pictures: p e 0;
@@ -808,7 +814,7 @@ phi.PageMedia:Library
 			;;
 			e.duration is s.duration;
 			if m.has_video
-				e.vdec is (MdVideo.Open: m);
+				call VOpen: e m;
 				e.vsetup is m.vsetup;
 			;;
 			m.achanged is 0xFFFFFFFF;
@@ -830,10 +836,8 @@ phi.PageMedia:Library
 		;;
 		if m.has_video and (e.vdec is 0 or m.vsetup is not e.vsetup)
 			# (another setup: another decoder, from the key frame before now)
-			if e.vdec is not 0
-				call MdVideo.Free: e.vdec;
-			;;
-			e.vdec is (MdVideo.Open: m);
+			call VClose: e;
+			call VOpen: e m;
 			e.vsetup is m.vsetup;
 			m.vchanged is 0;
 		;;
@@ -953,6 +957,10 @@ phi.PageMedia:Library
 	# machine; more than a second behind, it goes on from the next key frame that's due, as a player
 	# that can't keep up does.
 	[Pictures: ptr<Page> p: 0; ptr<PageMediaEl> e: 0; i64 t: 0;]
+		if e.vjob is not 0
+			call TPictures: p e t;
+			return;
+		;;
 		ptr<MdMedia> m: e.m;
 		ptr<MdVideo> v: e.vdec;
 		f64 began: (JsDate.Current);
@@ -1053,10 +1061,127 @@ phi.PageMedia:Library
 			;;
 			k++;
 		;;
-		call e.vdec.Reset;
+		if e.vjob is not 0
+			call PageVideo.Restart: e.vjob;
+		;;
+		else
+			call e.vdec.Reset;
+		;;
 		e.vflushed is false;
 		e.vnext is key;
 		call Pictures: p e t;
+	[end]
+
+	# ---- video decoded on another thread (threads: page/vthread.phi)
+
+	# e's decoder, for m's video: on the worker's thread if there is one
+	[VOpen: ptr<PageMediaEl> e: 0; ptr<MdMedia> m: 0;]
+		e.vjob is 0;
+		if threads
+			e.vjob is (PageVideo.Open: m);
+			e.vdec is 0;
+			if e.vjob is not 0
+				e.vdec is e.vjob.v;
+			;;
+			return;
+		;;
+		e.vdec is (MdVideo.Open: m);
+	[end]
+
+	[VClose: ptr<PageMediaEl> e: 0;]
+		if e.vjob is not 0
+			# (the worker frees the decoder)
+			call PageVideo.Close: e.vjob;
+			e.vjob is 0;
+			e.vdec is 0;
+		;;
+		if e.vdec is not 0
+			call MdVideo.Free: e.vdec;
+			e.vdec is 0;
+		;;
+	[end]
+
+	# As Pictures, with the decoding on the worker's thread: the pictures it's made that are due
+	# taken (the last of them shown, and the first always), then packets given it while there's room.
+	# More than a second behind, it goes on from the next key frame that's due.
+	[TPictures: ptr<Page> p: 0; ptr<PageMediaEl> e: 0; i64 t: 0;]
+		ptr<PageVJob> j: e.vjob;
+		ptr<MdMedia> m: e.m;
+		bln shown: false;
+		while true
+			int k: (PageVideo.Ready: j);
+			if k < 0
+				break;
+			;;
+			if j.out_us:k > t and (e.pic is not 0 or shown)
+				break;
+			;;
+			call TShow: p e j k;
+			shown is true;
+		;;
+		# (a RESET that hasn't gone yet goes before any packet)
+		if not (PageVideo.Pending: j) return;
+		if (PageVideo.Failed: j)
+			# (a broken packet: the rest of the video is passed over)
+			e.vnext is m.vcount;
+		;;
+		if e.pic is not 0 and e.vnext < m.vcount
+			ptr<MdPacket> first: m.vpackets + e.vnext * sizeof MdPacket;
+			if first.us < t - 1000000
+				u32 k2: e.vnext + 1;
+				u32 key: 0xFFFFFFFF;
+				while k2 < m.vcount
+					ptr<MdPacket> pk2: m.vpackets + k2 * sizeof MdPacket;
+					if pk2.us > t
+						break;
+					;;
+					if (pk2.flags & MdMedia.KEY) is not 0
+						key is k2;
+					;;
+					k2++;
+				;;
+				if key is not 0xFFFFFFFF
+					call PageVideo.Restart: j;
+					e.vnext is key;
+					e.vflushed is false;
+					if not (PageVideo.Pending: j) return;
+				;;
+			;;
+		;;
+		while e.vnext < m.vcount
+			ptr<MdPacket> pk: m.vpackets + e.vnext * sizeof MdPacket;
+			if not (PageVideo.Give: j PageVideo.DECODE m.data + pk.pos pk.size pk.us pk.flags)
+				break;
+			;;
+			e.vnext++;
+		;;
+		if e.vnext >= m.vcount and not e.vflushed
+			# (a MediaSource's next packets haven't come yet: the decoder keeps what it has)
+			if e.mse is not 0 and not (PageMse.Ended: e.mse) return;
+			if (PageVideo.Give: j PageVideo.FLUSH 0 0 0 0)
+				e.vflushed is true;
+			;;
+		;;
+	[end]
+
+	# the worker's picture at k becomes the element's, and the element's buffer goes back for reuse
+	[TShow: ptr<Page> p: 0; ptr<PageMediaEl> e: 0; ptr<PageVJob> j: 0; int k: 0;]
+		ptr<u32> old: e.pic;
+		int ow: e.pic_w;
+		int oh: e.pic_h;
+		int w: j.out_w:k;
+		int h: j.out_h:k;
+		if e.pic is 0 or w is not e.pic_w or h is not e.pic_h
+			# (its size is the element's: laid out again)
+			call Page.Invalidate: p;
+		;;
+		e.pic is j.out_pic:k;
+		e.pic_w is w;
+		e.pic_h is h;
+		e.pic_us is j.out_us:k;
+		call PageVideo.Took: j k old ow oh;
+		e.pic_version++;
+		changes++;
 	[end]
 
 	# the record of a media element, if it has one (for the host: its picture, its state)

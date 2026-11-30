@@ -247,7 +247,7 @@ phi.Js:Library
 		u64 result: JsV.UNDEF;
 		failed is false;
 		if JsRt.r.allocated > JsRt.r.threshold
-			call JsGc.Collect;
+			call JsGc.CollectLazily;
 		;;
 		JsTryState t;
 		call TryBegin: addr t;
@@ -333,7 +333,7 @@ phi.Js:Library
 		failed is false;
 		# if memory's short, make room first: compiling isn't at a safepoint
 		if JsRt.r.allocated > JsRt.r.threshold
-			call JsGc.Collect;
+			call JsGc.CollectLazily;
 		;;
 		JsTryState t;
 		call TryBegin: addr t;
@@ -417,8 +417,9 @@ phi.Js:Library
 		JsDate.clock_hook is hook;
 	[end]
 
-	# The host's heap: how many bytes it can still give (its limit less what's in use). Collections
-	# leave garbage at most half of that, and come early when it's nearly gone (JsGc.room_hook).
+	# The host's heap: how many bytes it can still give (its limit less what's in use; 0 when it has
+	# no limit). Collections leave garbage at most half of that, and come early when it's nearly gone
+	# (JsGc.room_hook).
 	[SetRoomHook: method<:u64> hook: 0;]
 		JsGc.room_hook is hook;
 	[end]
@@ -633,6 +634,12 @@ phi.Js:Library
 	# a collection now, unless a native that isn't gc_safe is running (then nothing happens)
 	[Collect]
 		call JsGc.Collect;
+	[end]
+
+	# Some of the last collection's sweep (at most cells; 0: all of it), which is otherwise done a
+	# slice at a time at the script's safepoints. A host calls this once a turn, between frames.
+	[Sweep: u32 most: 0;]
+		call JsGc.SweepSome: most;
 	[end]
 
 	# how many bytes may stay alive after a collection; past that, script gets a RangeError at its

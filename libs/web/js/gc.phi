@@ -96,6 +96,7 @@ phi.JsGc:Library
 		c.gc_next is r.all;
 		r.all is c;
 		c.kind is kind as u8;
+		c.mark is r.live_mark;
 		c.size is size;
 		r.allocated is r.allocated + size;
 		if r.allocated > r.threshold
@@ -134,15 +135,31 @@ phi.JsGc:Library
 	[end]
 
 	[MarkCell: ptr<JsCell> c: 0;]
-		if c is 0 or c.mark is not 0 return;
-		c.mark is 1;
+		if c is 0 return;
+		ptr<JsRuntime> r: JsRt.r;
+		if c.mark is r.live_mark return;
+		c.mark is r.live_mark;
+		# (what it keeps alive, counted as the sweep used to count it: the cell, an object's
+		# properties and elements, a string's own text)
+		u32 kind: c.kind;
+		u32 bytes: c.size;
+		if kind >= K_OBJECT
+			ptr<JsObj> o: c as ptr<JsObj>;
+			bytes is bytes + o.cap * sizeof JsProp + o.elem_cap * 8;
+		;;
+		elif kind is K_STRING
+			ptr<JsStr> ks: c as ptr<JsStr>;
+			if (ks.flags & JsStrs.F_OWN_DATA) is not 0
+				bytes is bytes + ks.bytes;
+			;;
+		;;
+		r.marked_bytes is r.marked_bytes + bytes;
 		# a BigInt reaches nothing; a flat string nothing else, unless it knows its interned twin
-		if c.kind is K_BIGINT return;
-		if c.kind is K_STRING
+		if kind is K_BIGINT return;
+		if kind is K_STRING
 			ptr<JsStr> s: c as ptr<JsStr>;
 			if s.left is 0 return;
 		;;
-		ptr<JsRuntime> r: JsRt.r;
 		if r.mark_top >= r.mark_cap
 			if not (GrowMarkStack)
 				# the rescan after the stack empties will get to it
@@ -166,7 +183,7 @@ phi.JsGc:Library
 		u32 tag: (v >> 48) as u32;
 		if tag < JsV.TAG_OBJ or tag > JsV.TAG_BIG return true;
 		ptr<JsCell> c: (v & JsV.PTR_MASK) as ptr<JsCell>;
-	[end: c.mark is not 0]
+	[end: c.mark is JsRt.r.live_mark]
 
 	[GrowMarkStack]
 		ptr<JsRuntime> r: JsRt.r;
@@ -196,7 +213,7 @@ phi.JsGc:Library
 			r.mark_overflow is false;
 			ptr<JsCell> c: r.all;
 			while c is not 0
-				if c.mark is not 0
+				if c.mark is r.live_mark
 					call Trace: c;
 				;;
 				c is c.gc_next;
@@ -380,10 +397,24 @@ phi.JsGc:Library
 
 	# ---- collecting ----
 
-	# A whole collection, if it's safe now. The VM calls this at a safepoint.
+	# A whole collection, if it's safe now: marked and swept.
 	[Collect]
 		if no_gc > 0 return;
+		call CollectLazily;
+		call FinishSweep;
+	[end]
+
+	# A collection, if it's safe now, whose sweep is left for SweepSome to do a slice at a time
+	# (the VM's safepoints and the host's turns): what's dead is freed over the next while, and
+	# what's alive was known at once. The VM calls this at a safepoint. A pause of 100 ms on a
+	# page that keeps 130 MB alive was half sweeping.
+	[CollectLazily]
+		if no_gc > 0 return;
 		ptr<JsRuntime> r: JsRt.r;
+		# (the last one's sweep is finished first: marking starts from every cell unmarked)
+		call FinishSweep;
+		r.live_mark is (3 - r.live_mark as u32) as u8;
+		r.marked_bytes is 0;
 		r.mark_top is 0;
 		r.weak_count is 0;
 		r.mark_overflow is false;
@@ -409,7 +440,13 @@ phi.JsGc:Library
 		;;
 		r.walk_str is 0;
 		call Mem.Fill: r.unit_strs as ptr<u8> 0 128 * sizeof ptr<u8>;
-		call Sweep;
+		# every cell there is now is swept; what's made from here on goes on a list of its own
+		r.sweep_at is r.all;
+		r.all is 0;
+		r.swept is 0;
+		r.swept_tail is 0;
+		r.sweeping is true;
+		r.live is r.marked_bytes;
 		r.collections is r.collections + 1;
 		r.allocated is 0;
 		u32 want: r.live;
@@ -442,44 +479,54 @@ phi.JsGc:Library
 		r.threshold is want;
 	[end]
 
-	[Sweep]
+	# Up to most of the cells the last collection found are swept (0: all that are left): the dead
+	# freed, the alive kept. A dead cell waiting its turn is never reached (nothing alive points at
+	# it), but for the string table, which knows its strings by their text: JsStrs.Intern passes
+	# over a dead one.
+	[SweepSome: u32 most: 0;]
 		ptr<JsRuntime> r: JsRt.r;
-		ptr<JsCell> c: r.all;
-		ptr<JsCell> kept: 0;
-		ptr<JsCell> kept_tail: 0;
-		u32 live: 0;
+		if r is 0 or not r.sweeping return;
+		u8 alive: r.live_mark;
+		ptr<JsCell> c: r.sweep_at;
+		u32 n: 0;
 		while c is not 0
+			if most > 0 and n >= most
+				break;
+			;;
 			ptr<JsCell> following: c.gc_next;
-			if c.mark is not 0
-				c.mark is 0;
+			if c.mark is alive
 				c.gc_next is 0;
-				if kept_tail is 0
-					kept is c;
+				if r.swept_tail is 0
+					r.swept is c;
 				;;
 				else
-					kept_tail.gc_next is c;
+					r.swept_tail.gc_next is c;
 				;;
-				kept_tail is c;
-				live is live + c.size;
-				if c.kind >= K_OBJECT
-					ptr<JsObj> o: c as ptr<JsObj>;
-					live is live + o.cap * sizeof JsProp + o.elem_cap * 8;
-				;;
-				elif c.kind is K_STRING
-					ptr<JsStr> ks: c as ptr<JsStr>;
-					if (ks.flags & JsStrs.F_OWN_DATA) is not 0
-						live is live + ks.bytes;
-					;;
-				;;
+				r.swept_tail is c;
 			;;
 			else
 				call FreeCell: c;
 			;;
 			c is following;
+			n++;
 		;;
-		r.all is kept;
-		r.live is live;
+		r.sweep_at is c;
+		if c is 0
+			# (done: what was kept joins what's been made since)
+			if r.swept_tail is not 0
+				r.swept_tail.gc_next is r.all;
+				r.all is r.swept;
+			;;
+			r.swept is 0;
+			r.swept_tail is 0;
+			r.sweeping is false;
+		;;
 	[end]
+
+	[FinishSweep]
+		call SweepSome: 0;
+	[end]
+
 
 	[FreeCell: ptr<JsCell> c: 0;]
 		u32 k: c.kind;
@@ -536,6 +583,7 @@ phi.JsGc:Library
 	# everything goes: the runtime is being freed
 	[FreeAll]
 		ptr<JsRuntime> r: JsRt.r;
+		call FinishSweep;
 		ptr<JsCell> c: r.all;
 		while c is not 0
 			ptr<JsCell> following: c.gc_next;

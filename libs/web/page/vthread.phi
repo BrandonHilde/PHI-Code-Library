@@ -1,0 +1,338 @@
+# A video decoded on another thread: the host's (page/media.phi's when PageMedia.threads is on).
+# H.264 at 720p takes most of a core to decode as it plays; on the page's own thread that was the
+# time its scripts, layout and painting needed, and the picture fell behind and jumped.
+#
+# The host starts a thread that runs, for as long as the program does:
+#
+#   while true
+#       if not (PageVideo.Work)                 # one step of decoding, if there's one to do
+#           call OS.Sleep: 1;
+#       ;;
+#   ;;
+#
+# and sets PageMedia.threads before the page plays anything. Without it, page/media.phi decodes on
+# the page's thread, as it always has (render, and the tests, whose pictures must be the same
+# every run, do).
+#
+# Each video has a PageVJob. Its decoder (an MdVideo) is the worker's alone once it's handed over.
+# The page's thread copies each packet into the job's ring of packets (in) and takes the pictures
+# the worker leaves in its ring of pictures (out), by swapping its own picture's buffer for the
+# one in the ring, so nothing big is copied. A seek, or a jump ahead when decoding has fallen
+# behind, starts a new epoch: packets and pictures of the old one are passed over.
+#
+# The rings' places are only read and changed inside the vq lock, so what one thread wrote before
+# moving a place along (a packet's bytes, a picture) is what the other sees after it.
+
+use medialib;
+
+struct.PageVJob
+{
+	ptr<MdVideo> v;             # the worker's
+	ptr<MdMedia> shadow;        # what v reads a packet from: its data is the packet's copy
+	MdPacket pk;
+	# packets in, the page's thread adding at in_head and the worker taking at in_tail (each counts
+	# up for ever; the place in the ring is the count modulo IN)
+	ptr<u8> in_data[16];
+	u32 in_size[16];
+	i64 in_us[16];
+	u32 in_flags[16];
+	int in_cmd[16];
+	int in_epoch[16];
+	int in_head;
+	int in_tail;
+	# pictures out, the worker adding at out_head and the page's thread taking at out_tail
+	ptr<u32> out_pic[6];
+	int out_w[6];
+	int out_h[6];
+	i64 out_us[6];
+	int out_epoch[6];
+	int out_head;
+	int out_tail;
+	int epoch;                  # the page's: what's of an older one is passed over
+	int work_epoch;             # the worker's: the last RESET it's done
+	int failed_at;              # a packet of epoch failed_at - 1 couldn't be decoded (0: none; the worker's)
+	bln reset_due;              # a RESET that didn't fit in the ring yet (Pending gives it)
+	bln drop;                   # the page is done with it: the worker frees it
+}
+
+phi.PageVideo:Library
+{
+	const int IN: 16;
+	const int OUT: 6;
+	const int DECODE: 1;
+	const int FLUSH: 2;
+	const int RESET: 3;
+	const int MOST: 32;
+
+	lock vq;
+	ptr<PageVJob> jobs[32];     # the worker's list: the page's thread adds, the worker takes away
+
+	# ---- the page's thread
+
+	# a job for a decoder of m's video (0 if there's no room, or m's video can't be decoded): the
+	# decoder's made here, and is the worker's from now on
+	[Open: ptr<MdMedia> m: 0; : ptr<PageVJob>]
+		ptr<MdVideo> v: (MdVideo.Open: m);
+		if v is 0 return 0 as ptr<PageVJob>;
+		ptr<PageVJob> j: new PageVJob;
+		ptr<MdMedia> sh: new MdMedia;
+		if j is 0 or sh is 0
+			if j is not 0
+				free j;
+			;;
+			if sh is not 0
+				free sh;
+			;;
+			call MdVideo.Free: v;
+			return 0 as ptr<PageVJob>;
+		;;
+		call Mem.Fill: j as ptr<u8> 0 sizeof PageVJob;
+		call Mem.Fill: sh as ptr<u8> 0 sizeof MdMedia;
+		j.v is v;
+		j.shadow is sh;
+		v.m is sh;
+		bln placed: false;
+		locked vq
+			while int i: 0; i < MOST; i++;
+				if jobs:i is 0
+					jobs:i is j;
+					placed is true;
+					break;
+				;;
+			;;
+		;;
+		if not placed
+			call Free: j;
+			return 0 as ptr<PageVJob>;
+		;;
+	[end: j]
+
+	# the page is done with j: the worker frees it
+	[Close: ptr<PageVJob> j: 0;]
+		if j is 0 return;
+		locked vq
+			j.drop is true;
+		;;
+	[end]
+
+	# room for another packet
+	[Room: ptr<PageVJob> j: 0; : bln]
+		bln room: false;
+		locked vq
+			room is (j.in_head - j.in_tail < IN);
+		;;
+	[end: room]
+
+	# a packet (its bytes copied: data, size, when it's shown, its flags) for the worker to decode;
+	# FLUSH and RESET take none. False if there's no room or no memory.
+	[Give: ptr<PageVJob> j: 0; int cmd: 0; ptr<u8> data: 0; u32 size: 0; i64 us: 0; u32 flags: 0; : bln]
+		if not (Room: j) return false;
+		ptr<u8> copy: 0;
+		if cmd is DECODE
+			copy is new u8[size + 64];
+			if copy is 0 return false;
+			call Mem.Copy: copy data size;
+			# (zeros after it, as a reader that looks a little past the end finds in a file)
+			call Mem.Fill: copy + size 0 64;
+		;;
+		locked vq
+			int at_: j.in_head % IN;
+			j.in_data:at_ is copy;
+			j.in_size:at_ is size;
+			j.in_us:at_ is us;
+			j.in_flags:at_ is flags;
+			j.in_cmd:at_ is cmd;
+			j.in_epoch:at_ is j.epoch;
+			j.in_head is j.in_head + 1;
+		;;
+	[end: true]
+
+	# a new epoch: what's waiting, in and out, is passed over, and the decoder starts again (from the
+	# key frame the next packet given is)
+	[Restart: ptr<PageVJob> j: 0;]
+		locked vq
+			j.epoch is j.epoch + 1;
+		;;
+		# (a RESET always goes: if the ring's full, the worker passes over what's in it, being of the
+		# old epoch, and there's room again soon; Pending gives it then)
+		if not (Give: j RESET 0 0 0 0)
+			locked vq
+				j.reset_due is true;
+			;;
+		;;
+	[end]
+
+	# a RESET that didn't fit, given now if there's room: false while it's still waiting
+	[Pending: ptr<PageVJob> j: 0; : bln]
+		bln due: false;
+		locked vq
+			due is j.reset_due;
+		;;
+		if not due return true;
+		if not (Give: j RESET 0 0 0 0) return false;
+		locked vq
+			j.reset_due is false;
+		;;
+	[end: true]
+
+	# the oldest picture of this epoch that's ready: its place in the out ring, or -1 (older ones are
+	# passed over); taken with Took
+	[Ready: ptr<PageVJob> j: 0; : int]
+		int at_: -1;
+		locked vq
+			while j.out_tail < j.out_head
+				int k: j.out_tail % OUT;
+				if j.out_epoch:k is j.epoch
+					at_ is k;
+					break;
+				;;
+				j.out_tail is j.out_tail + 1;
+			;;
+		;;
+	[end: at_]
+
+	# the picture at k is the page's now: it gives the buffer it had (pic, w by h, or 0) for the worker
+	# to use again
+	[Took: ptr<PageVJob> j: 0; int k: 0; ptr<u32> pic: 0; int w: 0; int h: 0;]
+		locked vq
+			j.out_pic:k is pic;
+			j.out_w:k is w;
+			j.out_h:k is h;
+			j.out_tail is j.out_tail + 1;
+		;;
+	[end]
+
+	# whether a packet of this epoch couldn't be decoded
+	[Failed: ptr<PageVJob> j: 0; : bln]
+		bln failed: false;
+		locked vq
+			failed is (j.failed_at is j.epoch + 1);
+		;;
+	[end: failed]
+
+	# ---- the worker's thread
+
+	# one step: a picture moved out, or a packet decoded, of any job; false if there was nothing to do
+	[Work: : bln]
+		bln did: false;
+		while int i: 0; i < MOST; i++;
+			ptr<PageVJob> j: 0;
+			bln drop: false;
+			locked vq
+				j is jobs:i;
+				if j is not 0 and j.drop
+					drop is true;
+					jobs:i is 0;
+				;;
+			;;
+			if j is 0
+				continue;
+			;;
+			if drop
+				call Free: j;
+				continue;
+			;;
+			if (Step: j)
+				did is true;
+			;;
+		;;
+	[end: did]
+
+	[Step: ptr<PageVJob> j: 0; : bln]
+		ptr<MdVideo> v: j.v;
+		bln did: false;
+		# the pictures ready, out, while there's room
+		while (v.Peek)
+			int k: -1;
+			int epoch: 0;
+			locked vq
+				if j.out_head - j.out_tail < OUT
+					k is j.out_head % OUT;
+				;;
+				epoch is j.epoch;
+			;;
+			if k < 0 return did;
+			call v.Take;
+			did is true;
+			if j.work_epoch is not epoch
+				# (of an epoch that's over: a RESET is coming)
+				continue;
+			;;
+			ptr<u32> pic: j.out_pic:k;
+			if pic is 0 or j.out_w:k is not v.w or j.out_h:k is not v.h
+				if pic is not 0
+					free pic;
+				;;
+				pic is new u32[v.w * v.h];
+				j.out_pic:k is pic;
+				if pic is 0
+					continue;
+				;;
+				j.out_w:k is v.w;
+				j.out_h:k is v.h;
+			;;
+			call v.ToArgb: pic;
+			locked vq
+				j.out_us:k is v.us;
+				j.out_epoch:k is j.work_epoch;
+				j.out_head is j.out_head + 1;
+			;;
+		;;
+		# the next packet
+		int at_: -1;
+		int now_epoch: 0;
+		locked vq
+			if j.in_tail < j.in_head
+				at_ is j.in_tail % IN;
+			;;
+			now_epoch is j.epoch;
+		;;
+		if at_ < 0 return did;
+		int cmd: j.in_cmd:at_;
+		if cmd is RESET
+			call v.Reset;
+			j.work_epoch is j.in_epoch:at_;
+		;;
+		elif j.in_epoch:at_ is now_epoch and j.work_epoch is now_epoch
+			if cmd is DECODE and j.failed_at is not now_epoch + 1
+				j.shadow.data is j.in_data:at_;
+				j.shadow.length is j.in_size:at_;
+				j.pk.pos is 0;
+				j.pk.size is j.in_size:at_;
+				j.pk.us is j.in_us:at_;
+				j.pk.flags is j.in_flags:at_;
+				if (v.Decode: addr j.pk) < 0
+					locked vq
+						j.failed_at is now_epoch + 1;
+					;;
+				;;
+			;;
+			elif cmd is FLUSH
+				call v.Flush;
+			;;
+		;;
+		if j.in_data:at_ is not 0
+			free j.in_data:at_;
+			j.in_data:at_ is 0;
+		;;
+		locked vq
+			j.in_tail is j.in_tail + 1;
+		;;
+	[end: true]
+
+	[Free: ptr<PageVJob> j: 0;]
+		call MdVideo.Free: j.v;
+		while int i: 0; i < IN; i++;
+			if j.in_data:i is not 0
+				free j.in_data:i;
+			;;
+		;;
+		while int k: 0; k < OUT; k++;
+			if j.out_pic:k is not 0
+				free j.out_pic:k;
+			;;
+		;;
+		free j.shadow;
+		free j;
+	[end]
+}

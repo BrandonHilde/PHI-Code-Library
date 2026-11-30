@@ -117,6 +117,13 @@ struct.CssEngine
 	bln watch_full;
 	u32 restyled;           # how many elements the last Update worked out the styles of
 	u32 changed;            # and how many of those came out different
+	# The elements whose styles came out different, kept while keep_changed is on, for a browser
+	# that paints again only what changed: it reads changed_list and empties it (changed_n is 0).
+	# More than CssCascade.CHANGED_MOST since, and changed_over says so (and they're no longer listed).
+	bln keep_changed;
+	ptr<ptr<DomNode>> changed_list;
+	u32 changed_n;
+	bln changed_over;
 	bln has_cq;         # an @container rule: what applies depends on how wide boxes were laid out
 	bln has_layers;
 	ptr<CssLayerEntry> layers;
@@ -276,6 +283,7 @@ phi.CssCascade:Library
 	const u32 RANK_UNLAYERED: 0x7FFFFFF0;
 	const u32 RANK_INLINE: 0x7FFFFFF8;
 	const u32 RANK_HINTS: 1;
+	const u32 CHANGED_MOST: 2048;    # (the most elements listed in CssEngine.changed_list)
 	const u32 RANK_FIRST_LAYER: 2;
 	const u32 MAX_IMPORT_DEPTH: 8;
 	const u32 MAX_IMPORTS: 256;
@@ -337,6 +345,9 @@ phi.CssCascade:Library
 		;;
 		if e.frames is not 0
 			free e.frames;
+		;;
+		if e.changed_list is not 0
+			free e.changed_list;
 		;;
 		free e;
 	[end]
@@ -1621,7 +1632,28 @@ phi.CssCascade:Library
 		n.flags is n.flags | Dom.DIRTY_LAYOUT;
 		n.style is made as ptr<u8>;
 		call CssStyles.Release: old;
+		if e.keep_changed
+			call NoteChanged: e n;
+		;;
 	[end: true]
+
+	# n's style came out different: listed for the browser (e.keep_changed)
+	[NoteChanged: ptr<CssEngine> e: 0; ptr<DomNode> n: 0;]
+		if e.changed_over return;
+		if e.changed_list is 0
+			e.changed_list is new ptr<DomNode>[CHANGED_MOST];
+			if e.changed_list is 0
+				e.changed_over is true;
+				return;
+			;;
+		;;
+		if e.changed_n >= CHANGED_MOST
+			e.changed_over is true;
+			return;
+		;;
+		e.changed_list:(e.changed_n) is n;
+		e.changed_n is e.changed_n + 1;
+	[end]
 
 	# Before the walk, when there are :has() rules that are only about the element they match: each
 	# element whose style or children changed makes its ancestors (and, for :has(+ x), their earlier

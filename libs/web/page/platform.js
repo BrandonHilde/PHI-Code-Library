@@ -31,6 +31,10 @@
   delete global["%randomBytes"];
   var popoverNative = global["%popover"];
   delete global["%popover"];
+  var clipboardWrite = global["%clipboardWrite"];
+  delete global["%clipboardWrite"];
+  var execCopy = global["%execCopy"];
+  delete global["%execCopy"];
 
   function hidden(o, name, value) {
     Object.defineProperty(o, name, { value: value, writable: true, configurable: true, enumerable: false });
@@ -2774,6 +2778,43 @@
     });
     hidden(proto, "back", function back() { this.go(-1); });
     hidden(proto, "forward", function forward() { this.go(1); });
+  })();
+  // navigator.clipboard, text only: what's written goes to the browser's clipboard (PageHost's
+  // clipboard_write); reading it isn't allowed. And document.execCommand("copy") and ("cut"): the
+  // copy event, then what the page set or what's selected (%execCopy). YouTube's share dialog
+  // copies its link with writeText.
+  (function () {
+    class Clipboard {
+      writeText(text) {
+        var t = String(text);
+        return new Promise(function (resolve, reject) {
+          if (clipboardWrite(t)) resolve();
+          else reject(new DOMException("The clipboard can't be written here.", "NotAllowedError"));
+        });
+      }
+      readText() {
+        return Promise.reject(new DOMException("Reading the clipboard isn't allowed.", "NotAllowedError"));
+      }
+      read() {
+        return Promise.reject(new DOMException("Reading the clipboard isn't allowed.", "NotAllowedError"));
+      }
+    }
+    define("Clipboard", Clipboard);
+    if (global.navigator && !("clipboard" in global.navigator)) {
+      hidden(global.navigator, "clipboard", new Clipboard());
+    }
+    var docProto = global.document ? Object.getPrototypeOf(global.document) : null;
+    if (docProto && typeof docProto.execCommand !== "function") {
+      var copying = function (command) {
+        var c = String(command).toLowerCase();
+        return c === "copy" || c === "cut";
+      };
+      hidden(docProto, "execCommand", function execCommand(command) {
+        return copying(command) ? execCopy(String(command).toLowerCase()) : false;
+      });
+      hidden(docProto, "queryCommandSupported", function queryCommandSupported(command) { return copying(command); });
+      hidden(docProto, "queryCommandEnabled", function queryCommandEnabled(command) { return copying(command); });
+    }
   })();
   nameClass("Location", global.location);
   nameClass("Navigator", global.navigator);
