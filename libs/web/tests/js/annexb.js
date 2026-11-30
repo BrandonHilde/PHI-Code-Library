@@ -139,3 +139,15 @@ console.log(asker() === asker, strictAsker(), typeof asked.arguments, "caller" i
 try { (function () { "use strict"; }).caller; console.log("no error"); } catch (e) { console.log(e instanceof TypeError); }
 try { Math.max.caller; console.log("no error"); } catch (e) { console.log(e instanceof TypeError); }
 asked.caller = 1; console.log(asked.caller);
+
+// ---- small things: a registry checks what it's given and knows its tokens; a year before 0 in a
+// date's text; an async iterator disposed is its return(), awaited
+var registry = new FinalizationRegistry(function () {}), tok = {}, other = {};
+console.log(registry.register({}, 1, tok), registry.unregister(other), registry.unregister(tok), registry.unregister(tok));
+try { registry.register(tok, tok); } catch (e) { console.log(e instanceof TypeError); }
+try { registry.register(1, 2); } catch (e) { console.log(e instanceof TypeError); }
+try { new WeakMap().set(Symbol.for("shared"), 1); } catch (e) { console.log(e instanceof TypeError); }
+console.log(Object.getPrototypeOf(registry) === FinalizationRegistry.prototype, new Date(Date.UTC(-1, 0, 1)).toUTCString());
+var asyncProto = Object.getPrototypeOf(Object.getPrototypeOf(async function* () {}.prototype));
+var closed = 0, it = { return: function () { closed++; return {}; } };
+asyncProto[Symbol.asyncDispose].call(it).then(function (v) { console.log("disposed", closed, v); });

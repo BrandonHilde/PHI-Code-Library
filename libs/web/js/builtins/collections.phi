@@ -44,6 +44,11 @@ struct.JsWeakRefData
 	u64 target;
 }
 
+struct.JsRegistryData
+{
+	u64 tokens;            # an array of WeakRefs, one to the unregister token of each registration that has one
+}
+
 phi.JsCollections:Library
 {
 	ptr<JsClass> map_class: 0;
@@ -76,6 +81,8 @@ phi.JsCollections:Library
 			weakref_class.finalize is addr FreeWeakRef;
 			weakref_class.weak_clear is addr ClearWeakRef;
 			registry_class is (JsObjs.NewClass: 'FinalizationRegistry');
+			registry_class.trace is addr TraceRegistry;
+			registry_class.finalize is addr FreeWeakRef;
 			map_iter_class is (JsObjs.NewClass: 'Map Iterator');
 			map_iter_class.trace is addr TraceIter;
 			map_iter_class.finalize is addr FreeIter;
@@ -152,9 +159,10 @@ phi.JsCollections:Library
 		call JsObjs.DefineValue: wr JsRt.S.toStringTag as ptr<u8> (Js.NewStringZ: 'WeakRef') JsObjs.C;
 
 		ptr<JsObj> fr: (JsObjs.NewObject);
+		JsRt.P.finalization_registry is fr;
 		call Js.DefineClass: 'FinalizationRegistry' addr RegistryCtor 1 fr;
-		call Js.DefineNative: fr 'register' addr RegistryNothing 2;
-		call Js.DefineNative: fr 'unregister' addr RegistryNothing 1;
+		call Js.DefineNative: fr 'register' addr RegistryRegister 2;
+		call Js.DefineNative: fr 'unregister' addr RegistryUnregister 1;
 		call JsObjs.DefineValue: fr JsRt.S.toStringTag as ptr<u8> (Js.NewStringZ: 'FinalizationRegistry') JsObjs.C;
 
 		ptr<JsObj> mip: (JsObjs.NewWithProto: JsRt.P.iterator);
@@ -516,8 +524,17 @@ phi.JsCollections:Library
 		call Put: t (Js.Arg: args argc 0) JsV.UNDEF;
 	[end: args:(-1)]
 
+	# CanBeHeldWeakly: an object, or a symbol that Symbol.for didn't give (those are never gone)
+	[HeldWeakly: u64 k: 0; : bln]
+		if (JsV.IsObj: k) return true;
+		if (JsV.IsSym: k)
+			ptr<JsSym> s: (JsV.AsSym: k);
+			return (s.flags & JsStrs.SYM_REGISTERED) is 0;
+		;;
+	[end: false]
+
 	[WeakKey: u64 k: 0;]
-		if not (JsV.IsObj: k) and not (JsV.IsSym: k)
+		if not (HeldWeakly: k)
 			call JsErr.Type: 'Invalid value used as a weak key';
 		;;
 	[end]
@@ -1027,12 +1044,90 @@ phi.JsCollections:Library
 		if not (JsOps.IsCallable: (Js.Arg: args argc 0))
 			call JsErr.Type: 'FinalizationRegistry: cleanup must be callable';
 		;;
-		ptr<JsObj> proto: (JsOps.ProtoFromCtor: nt JsRt.P.object);
-		ptr<JsObj> o: (JsObjs.NewHost: registry_class proto 0);
+		ptr<JsObj> proto: (JsOps.ProtoFromCtor: nt JsRt.P.finalization_registry);
+		ptr<JsRegistryData> d: new JsRegistryData;
+		if d is 0
+			throw 'out of memory';
+		;;
+		d.tokens is JsV.UNDEF;
+		ptr<JsObj> o: (JsObjs.NewHost: registry_class proto d as ptr<u8>);
 	[end: (JsV.Obj: o)]
 
-	[RegistryNothing: ptr<u64> args: 0; int argc: 0;]
+	[TraceRegistry: ptr<JsObj> o: 0;]
+		ptr<JsRegistryData> d: o.data as ptr<JsRegistryData>;
+		call Js.Mark: d.tokens;
+	[end]
+
+	[ThisRegistry: ptr<u64> args: 0; : ptr<JsRegistryData>]
+		u64 v: args:(-1);
+		if (JsV.IsObj: v)
+			ptr<JsObj> o: (JsV.AsObj: v);
+			if o.cls is registry_class
+				return o.data as ptr<JsRegistryData>;
+			;;
+		;;
+		call JsErr.Type: 'Method called on an incompatible receiver, not a FinalizationRegistry';
+	[end: 0 as ptr<JsRegistryData>]
+
+	# registry.register(target, held, token): nothing is ever reported (the standard lets a
+	# registry find nothing), but what's asked is checked, and a token is remembered, weakly, so
+	# unregister can say whether there was one
+	[RegistryRegister: ptr<u64> args: 0; int argc: 0;]
+		ptr<JsRegistryData> d: (ThisRegistry: args);
+		u64 target: (Js.Arg: args argc 0);
+		u64 held: (Js.Arg: args argc 1);
+		u64 token: (Js.Arg: args argc 2);
+		if not (HeldWeakly: target)
+			call JsErr.Type: 'FinalizationRegistry.prototype.register: the target must be an object or a symbol that is not registered';
+		;;
+		if (JsOps.SameValue: target held)
+			call JsErr.Type: 'FinalizationRegistry.prototype.register: the target and the held value must not be the same';
+		;;
+		if not (HeldWeakly: token)
+			if token is not JsV.UNDEF
+				call JsErr.Type: 'FinalizationRegistry.prototype.register: the unregister token must be an object or a symbol that is not registered';
+			;;
+			return JsV.UNDEF;
+		;;
+		if not (JsV.IsObj: d.tokens)
+			d.tokens is (JsV.Obj: (JsObjs.NewArray: 4));
+		;;
+		ptr<JsWeakRefData> w: new JsWeakRefData;
+		if w is 0
+			throw 'out of memory';
+		;;
+		w.target is token;
+		ptr<JsObj> cell: (JsObjs.NewHost: weakref_class JsRt.P.weakref w as ptr<u8>);
+		call JsObjs.ArrayPush: (JsV.AsObj: d.tokens) (JsV.Obj: cell);
 	[end: JsV.UNDEF]
+
+	# registry.unregister(token): whether any registration had it
+	[RegistryUnregister: ptr<u64> args: 0; int argc: 0;]
+		ptr<JsRegistryData> d: (ThisRegistry: args);
+		u64 token: (Js.Arg: args argc 0);
+		if not (HeldWeakly: token)
+			call JsErr.Type: 'FinalizationRegistry.prototype.unregister: the token must be an object or a symbol that is not registered';
+		;;
+		bln removed: false;
+		if (JsV.IsObj: d.tokens)
+			ptr<JsObj> list: (JsV.AsObj: d.tokens);
+			u32 kept: 0;
+			while u32 i: 0; i < list.length; i++;
+				ptr<JsObj> cell: (JsV.AsObj: list.elems:i);
+				ptr<JsWeakRefData> w: cell.data as ptr<JsWeakRefData>;
+				if w.target is token
+					removed is true;
+				;;
+				elif w.target is not JsV.UNDEF
+					# (one whose token has gone is dropped too)
+					list.elems:kept is list.elems:i;
+					kept++;
+				;;
+			;;
+			list.elem_len is kept;
+			list.length is kept;
+		;;
+	[end: (JsV.Bool: removed)]
 }
 
 struct.JsGroupState

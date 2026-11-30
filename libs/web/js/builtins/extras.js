@@ -603,4 +603,26 @@
     // (a promise of this class comes back as it is)
     return apply(promiseResolve, this, [value]);
   };
+
+  // ---- %AsyncIteratorPrototype%[Symbol.asyncDispose]: the iterator's return(), awaited ----
+
+  exports.asyncIteratorDispose = function () {
+    var O = this;
+    return new PromiseCtor(function (resolve, reject) {
+      var ret, result, wrapper;
+      try {
+        ret = getMethod(O, "return");
+        if (ret === undefined) {
+          resolve(undefined);
+          return;
+        }
+        result = apply(ret, O, [undefined]);
+        wrapper = apply(promiseResolve, PromiseCtor, [result]);
+      } catch (e) {
+        reject(e);
+        return;
+      }
+      apply(promiseThen, wrapper, [function () { resolve(undefined); }, reject]);
+    });
+  };
 })
