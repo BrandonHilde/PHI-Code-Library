@@ -52,6 +52,18 @@ phi.FntKern:Library
 	int a2;
 	int o2;
 	bln second;
+	# what Lookup's subtables gave for a pair before (the same pairs come again and again as text is
+	# laid out): by font, script, lookup and the two glyphs; until a font is forgotten
+	const u32 PAIRS: 8192;
+	ptr<u64> pair_key;          # 0: nothing kept
+	ptr<ptr<FntTrueType>> pair_tt;
+	ptr<u32> pair_script;
+	ptr<int> pair_val;          # a1, o1, a2, o2, and 1 found | 2 second
+	# GDEF's glyph classes, as GlyphClass found them for class_tt
+	const u32 CLASSES: 1024;
+	u32 class_glyph[1024];      # the glyph + 1 (0: nothing kept)
+	u8 class_of[1024];
+	ptr<FntTrueType> class_tt;
 
 	# the font's kerning for a script (an OpenType tag), ready for Apply
 	[Setup: ptr<FntTrueType> tt: 0; u32 script: 0;]
@@ -69,6 +81,16 @@ phi.FntKern:Library
 	[Forget: ptr<FntTrueType> tt: 0;]
 		if tt is last_tt
 			last_tt is 0;
+		;;
+		if tt is class_tt
+			class_tt is 0;
+		;;
+		if pair_key is not 0
+			while u32 i: 0; i < PAIRS; i++;
+				if pair_tt:i is tt
+					pair_key:i is 0;
+				;;
+			;;
 		;;
 	[end]
 
@@ -323,13 +345,7 @@ phi.FntKern:Library
 				i++;
 				continue;
 			;;
-			bln done: false;
-			while u32 k: 0; k < nsub and not done; k++;
-				u64 sp: (Sub: lp k);
-				if sp is not 0
-					done is (Pair: sp glyphs:i glyphs:j);
-				;;
-			;;
+			bln done: (Kept: l nsub lp glyphs:i glyphs:j);
 			if not done
 				i++;
 				continue;
@@ -346,6 +362,64 @@ phi.FntKern:Library
 			;;
 		;;
 	[end]
+
+	# what lookup l (at lp, with nsub subtables) has for the pair (g1, g2): from what's kept, or its
+	# subtables, then kept
+	[Kept: u32 l: 0; u32 nsub: 0; u64 lp: 0; u32 g1: 0; u32 g2: 0; : bln]
+		if pair_key is 0
+			pair_key is new u64[PAIRS];
+			pair_tt is new ptr<FntTrueType>[PAIRS];
+			pair_script is new u32[PAIRS];
+			pair_val is new int[PAIRS * 5];
+			if pair_key is 0 or pair_tt is 0 or pair_script is 0 or pair_val is 0
+				pair_key is 0;
+			;;
+			else
+				while u32 i: 0; i < PAIRS; i++;
+					pair_key:i is 0;
+				;;
+			;;
+		;;
+		u64 key: ((l as u64) << 40 | (g1 as u64 & 0xFFFFF) << 20 | (g2 as u64 & 0xFFFFF)) + 1;
+		u32 h: 0;
+		if pair_key is not 0
+			h is (((key ^ (last_tt as u64 >> 4)) * 0x9E3779B97F4A7C15) >> 51) as u32;
+			if pair_key:h is key and pair_tt:h is last_tt and pair_script:h is last_script
+				ptr<int> v: pair_val + h * 5 * sizeof int;
+				int f: v:4;
+				if (f & 1) is 0 return false;
+				a1 is v:0;
+				o1 is v:1;
+				a2 is v:2;
+				o2 is v:3;
+				second is (f & 2) is not 0;
+				return true;
+			;;
+		;;
+		bln done: false;
+		while u32 k: 0; k < nsub and not done; k++;
+			u64 sp: (Sub: lp k);
+			if sp is not 0
+				done is (Pair: sp g1 g2);
+			;;
+		;;
+		if pair_key is not 0 and g1 <= 0xFFFFF and g2 <= 0xFFFFF
+			pair_key:h is key;
+			pair_tt:h is last_tt;
+			pair_script:h is last_script;
+			ptr<int> v: pair_val + h * 5 * sizeof int;
+			if done
+				v:0 is a1;
+				v:1 is o1;
+				v:2 is a2;
+				v:3 is o2;
+				v:4 is 1 | (second as int) * 2;
+			;;
+			else
+				v:4 is 0;
+			;;
+		;;
+	[end: done]
 
 	[Scaled: int v: 0; i64 mult: 0; : int]
 	[end: (((v as i64) * mult + 32768) >> 16) as int]
@@ -452,9 +526,13 @@ phi.FntKern:Library
 	[end: skip]
 
 	[Skips: u32 g: 0; u32 flag: 0; u32 set: 0; : bln]
+		# (a lookup that skips nothing needn't know the glyph's class)
+		if (flag & 0xFF1E) is 0
+			return false;
+		;;
 		u32 c: 0;
 		if glyph_classes is not 0
-			c is (ClassOf: glyph_classes g);
+			c is (GlyphClass: g);
 		;;
 		if c is 1 and (flag & 2) is not 0
 			return true;
@@ -479,6 +557,23 @@ phi.FntKern:Library
 			;;
 		;;
 	[end: false]
+
+	# GDEF's class for glyph g (ClassOf: glyph_classes g), kept for the font set up last
+	[GlyphClass: u32 g: 0; : u32]
+		if class_tt is not last_tt
+			while u32 i: 0; i < CLASSES; i++;
+				class_glyph:i is 0;
+			;;
+			class_tt is last_tt;
+		;;
+		u32 h: g & (CLASSES - 1);
+		if class_glyph:h is g + 1
+			return class_of:h;
+		;;
+		u32 c: (ClassOf: glyph_classes g);
+		class_glyph:h is g + 1;
+		class_of:h is c as u8;
+	[end: c]
 
 	# glyph g's index in the coverage table at p, or -1
 	[Coverage: u64 p: 0; u32 g: 0; : int]
