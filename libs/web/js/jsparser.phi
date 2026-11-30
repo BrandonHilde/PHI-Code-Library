@@ -2206,6 +2206,10 @@ phi.JsParse:Library
 		cover_err_msg is 0;
 		bln saved_ya: arg_yield_await;
 		arg_yield_await is false;
+		# (an eval(...) in the list is this function's, unless the list turns out to be an arrow
+		# function's parameters: then it's that function's)
+		bln outer_eval: ctx.has_eval;
+		ctx.has_eval is false;
 		ptr<JsNode> head: 0;
 		ptr<JsNode> tail: 0;
 		bln only_arrow: false;       # () or (...x) or (a,) can only be parameters
@@ -2243,6 +2247,8 @@ phi.JsParse:Library
 		;;
 		call Next;
 		no_in is saved_in;
+		bln list_eval: ctx.has_eval;
+		ctx.has_eval is outer_eval;
 		if JsLex.tok.kind is JsT.ARROW and not JsLex.tok.nl_before
 			if arg_yield_await
 				call Fail: 'Yield or await expression not allowed in formal parameter';
@@ -2250,8 +2256,10 @@ phi.JsParse:Library
 			arg_yield_await is saved_ya;
 			cover_err_msg is outer_msg;
 			cover_err_line is outer_line;
+			arrow_params_eval is list_eval;
 			return (ArrowFromList: head start start_line 0);
 		;;
+		ctx.has_eval is outer_eval or list_eval;
 		arg_yield_await is arg_yield_await or saved_ya;
 		if only_arrow
 			call Unexpected;
@@ -2833,6 +2841,8 @@ phi.JsParse:Library
 	[end: (ArrowFromList: id start start_line flags)]
 
 	# A list of expressions that are in fact parameters. JsLex.tok is the =>.
+	bln arrow_params_eval: false;      # the list about to become an arrow function's parameters calls eval(...) by name
+
 	[ArrowFromList: ptr<JsNode> list: 0; u32 start: 0; u32 start_line: 0; u32 flags: 0;]
 		call WlStack.Check;
 		if JsLex.tok.nl_before
@@ -2875,6 +2885,8 @@ phi.JsParse:Library
 		ptr<u8> saved_cover: cover_err_msg;
 		cover_err_msg is 0;
 		call EnterCtx: f.flags;
+		ctx.has_eval is arrow_params_eval and not JsLex.strict;
+		arrow_params_eval is false;
 		f.d is 0;
 		if JsLex.tok.kind is JsT.LBRACE
 			no_in is false;
@@ -3001,6 +3013,8 @@ phi.JsParse:Library
 		bln saved_await: saw_await_name;
 		bln comma_after_rest: false;
 		saw_await_name is false;
+		bln outer_eval2: ctx.has_eval;
+		ctx.has_eval is false;
 		while JsLex.tok.kind is not JsT.RPAREN
 			ptr<JsNode> e: 0;
 			if JsLex.tok.kind is JsT.ELLIPSIS
@@ -3029,6 +3043,8 @@ phi.JsParse:Library
 		;;
 		call Next;
 		no_in is saved_in;
+		bln list_eval2: ctx.has_eval;
+		ctx.has_eval is outer_eval2 or list_eval2;
 		bln await_in_list: saw_await_name;
 		saw_await_name is saved_await or await_in_list;
 		if JsLex.tok.kind is JsT.ARROW and not JsLex.tok.nl_before
@@ -3054,6 +3070,8 @@ phi.JsParse:Library
 				call CheckNoAwaitName: w;
 				w is w.next;
 			;;
+			ctx.has_eval is outer_eval2;
+			arrow_params_eval is list_eval2;
 			return (ArrowFromList: head start2 line2 JsN.FN_ASYNC);
 		;;
 		arg_yield_await is arg_yield_await or saved_ya;

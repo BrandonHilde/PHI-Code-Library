@@ -86,3 +86,8 @@ function n(p = eval("var q = 5; q"), r = () => q) { return p + " " + r(); }
 console.log("from a parameter:", n());
 function o() { eval("var x = 1; { function blockfn() { return x; } }"); return typeof blockfn; }
 console.log("a function in a block of eval's code:", o());
+// an arrow function's parameters: what eval declares there is the arrow's, and an earlier parameter's
+// function sees it; a function in a block of eval's code sets the caller's parameter of its name
+var outside = "outside";
+console.log("an arrow's parameters:", ((a = function () { return outside; }, b = (eval('var outside = "inside";'), 1)) => a())(), outside);
+(function (same) { eval("{ function same() {} }"); console.log("a block function over a parameter:", typeof same); })(123);
