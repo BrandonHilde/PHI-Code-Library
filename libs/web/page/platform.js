@@ -4433,6 +4433,89 @@
   // the last one that could), as in Chrome. What's outside the modal dialog on top is inert
   // (%blocking: Page.Inert), as is what's in an element with the inert attribute. Not kept:
   // closedby="any"'s light dismiss.
+  // ---- <iframe>: contentWindow and contentDocument, and the window's own frame properties ----
+  //
+  // A frame's page is another page, which the host draws and this page's scripts can't reach. So:
+  // a frame with an address of its own has a window that only takes messages, and no document to
+  // give (contentDocument is null and contentWindow.document throws, as a frame from another site's
+  // does in any browser). A frame with no address (none, or about:blank) has an empty document made
+  // here and a window that is this page's with that document for its own: enough for a script that
+  // makes one to take a clean copy of the builtins from, or to write a snippet into, to go on
+  // (what's written into it doesn't run).
+  define("opener", null);
+  define("frameElement", null);
+  if (typeof global.length === "undefined" && global.document) {
+    // (how many frames the page has)
+    Object.defineProperty(global, "length", {
+      get: function () { return global.document.getElementsByTagName("iframe").length; },
+      set: function (v) { Object.defineProperty(global, "length", { value: v, writable: true, configurable: true, enumerable: true }); },
+      configurable: true, enumerable: true
+    });
+  }
+  if (global.HTMLIFrameElement && !("contentWindow" in global.HTMLIFrameElement.prototype)) {
+    var frameStates = new WeakMap();
+    var frameOf = function (el) {
+      var st = frameStates.get(el);
+      if (st) return st;
+      var src = el.getAttribute("src");
+      var blank = (src === null || src === "" || /^about:blank/i.test(src)) && !el.hasAttribute("srcdoc");
+      var doc = blank ? global.document.implementation.createHTMLDocument("") : null;
+      var win = Object.create(global);
+      var events = new global.EventTarget();
+      hidden(win, "window", win);
+      hidden(win, "self", win);
+      hidden(win, "frames", win);
+      hidden(win, "globalThis", win);
+      hidden(win, "parent", global);
+      hidden(win, "top", global.top || global);
+      hidden(win, "frameElement", el);
+      hidden(win, "opener", null);
+      hidden(win, "length", 0);
+      hidden(win, "closed", false);
+      hidden(win, "name", el.getAttribute("name") || "");
+      if (doc) {
+        hidden(win, "document", doc);
+        var origin0 = global.location ? global.location.origin : "null";
+        hidden(win, "location", {
+          href: "about:blank", protocol: "about:", origin: origin0, host: "", hostname: "", port: "", pathname: "blank", search: "", hash: "",
+          assign: function () { }, replace: function () { }, reload: function () { },
+          toString: function () { return "about:blank"; }
+        });
+      }
+      else {
+        Object.defineProperty(win, "document", {
+          get: function () { throw new global.DOMException("Blocked a frame from accessing a cross-origin frame.", "SecurityError"); },
+          configurable: true
+        });
+      }
+      hidden(win, "addEventListener", function (type, listener, options) { events.addEventListener(type, listener, options); });
+      hidden(win, "removeEventListener", function (type, listener, options) { events.removeEventListener(type, listener, options); });
+      hidden(win, "dispatchEvent", function (event) { return events.dispatchEvent(event); });
+      hidden(win, "postMessage", function (message) {
+        if (!doc) return;       // (another page: nothing here hears it)
+        var origin = global.location ? global.location.origin : "null";
+        setTimeout(function () { events.dispatchEvent(new global.MessageEvent("message", { data: message, origin: origin, source: global })); }, 0);
+      });
+      hidden(win, "focus", function () { });
+      hidden(win, "blur", function () { });
+      hidden(win, "close", function () { });
+      if (doc) {
+        try { Object.defineProperty(doc, "defaultView", { get: function () { return win; }, configurable: true }); } catch (e) { }
+      }
+      st = { win: win, doc: doc };
+      frameStates.set(el, st);
+      return st;
+    };
+    Object.defineProperty(global.HTMLIFrameElement.prototype, "contentWindow", {
+      get: function () { return this.isConnected ? frameOf(this).win : null; },
+      configurable: true, enumerable: true
+    });
+    Object.defineProperty(global.HTMLIFrameElement.prototype, "contentDocument", {
+      get: function () { return this.isConnected ? frameOf(this).doc : null; },
+      configurable: true, enumerable: true
+    });
+  }
+
   var dialogNative = global["%dialog"], dialogHook = global["%dialogHook"], activations = global["%activations"], blocking = global["%blocking"];
   delete global["%dialog"]; delete global["%dialogHook"]; delete global["%activations"]; delete global["%blocking"];
   if (global.HTMLDialogElement && !global.HTMLDialogElement.prototype.showModal) {
