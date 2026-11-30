@@ -217,11 +217,36 @@ phi.Js:Library
 	[end: c]
 
 	bln starts_strict: false;
+	u64 eval_at: 0;         # for the next compile, a direct eval's: where it's called from (JsCompile.EvalSite)
+
+	# a direct eval's code, compiled for the place it's called from
+	[CompileEvalAt: ptr<u8> src: 0; u32 len: 0; bln strict: false; u64 site: 0;]
+		starts_strict is strict;
+		eval_at is site;
+		ptr<JsCode> c: (Compile: src len 0 true);
+	[end: c]
+
+	# runs it there: with the caller's scope for its own, and the caller's home object (for super)
+	[RunCodeIn: ptr<JsCode> code: 0; ptr<JsScope> scope: 0; ptr<JsFn> caller: 0;]
+		ptr<JsFn> f: (JsObjs.Alloc: sizeof JsFn JsGc.K_FUNCTION JsRt.P.function) as ptr<JsFn>;
+		f.o.flags is (JsObjs.F_CALLABLE | JsObjs.F_LAZY | JsObjs.F_SPECIAL) as u16;
+		f.code is code;
+		f.scope is scope;
+		if caller is not 0
+			f.home is caller.home;
+		;;
+	[end: (JsVm.Call0: (JsV.Obj: f as ptr<JsObj>) JsV.UNDEF)]
 
 	[CompileInArena: ptr<u8> src: 0; u32 len: 0; bln is_eval: false; ptr<WlArena> arena: 0;]
 		call JsLex.Begin: src len;
 		bln strict: starts_strict;
 		starts_strict is false;
+		u64 site: eval_at;
+		eval_at is 0;
+		if (JsV.IsObj: site)
+			ptr<JsObj> place: (JsV.AsObj: site);
+			JsParse.eval_allows is ((JsV.AsInt: place.elems:1) as u32) << 26;
+		;;
 		ptr<JsNode> tree: 0;
 		JsParse.module_mode is compiling_module;
 		if compiling_module
@@ -231,7 +256,7 @@ phi.Js:Library
 			tree is (JsParse.Script: is_eval strict);
 		;;
 		JsParse.module_mode is false;
-		call JsScopes.Program: tree arena;
+		call JsScopes.Program: tree arena site;
 	[end: (JsCompile.Program: tree)]
 
 	bln compiling_module: false;

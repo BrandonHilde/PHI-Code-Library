@@ -422,6 +422,60 @@ phi.JsCompile:Library
 		cf.ctl is cf.ctl.parent;
 	[end]
 
+	# ---- a direct eval's place (JsScopes: direct eval) ----
+
+	# A constant for the place eval is called from: [[each function's flags, innermost first], what the
+	# call may write (its X_EVAL_ flags), then for each block here that has a scope, innermost first:
+	# [its kind, which function it's of, then for each variable its name, kind, slot and whether a
+	# read is checked]]. JsScopes.BuildOutside makes blocks of it for the code eval is given.
+	[EvalSite: ptr<JsNode> call_node: 0; : u32]
+		ptr<JsObj> d: (JsObjs.NewArray: 8);
+		ptr<JsObj> fns: (JsObjs.NewArray: 4);
+		call JsObjs.ArrayPush: d (JsV.Obj: fns);
+		# (what the place allows: the call's X_EVAL_ flags, from bit 26 down)
+		call JsObjs.ArrayPush: d (JsV.Int: ((call_node.flags >> 26) & 31) as int);
+		ptr<JsFnInfo> f: cf.info;
+		while f is not 0
+			call JsObjs.ArrayPush: fns (JsV.Int: f.node.flags as int);
+			f is f.parent;
+		;;
+		ptr<JsBlock> b: cf.block;
+		while b is not 0
+			if b.heap_count > 0
+				ptr<JsObj> one: (JsObjs.NewArray: 8);
+				call JsObjs.ArrayPush: one (JsV.Int: b.kind as int);
+				int which: 0;
+				f is cf.info;
+				while f is not 0 and f is not b.fn
+					which++;
+					f is f.parent;
+				;;
+				call JsObjs.ArrayPush: one (JsV.Int: which);
+				ptr<JsVar> v: b.vars;
+				while v is not 0
+					if v.captured
+						if v.name is 0
+							call JsObjs.ArrayPush: one JsV.NULL;
+						;;
+						else
+							call JsObjs.ArrayPush: one (JsV.Str: v.name);
+						;;
+						call JsObjs.ArrayPush: one (JsV.Int: v.kind as int);
+						call JsObjs.ArrayPush: one (JsV.Int: v.slot);
+						int checked: 0;
+						if v.needs_tdz
+							checked is 1;
+						;;
+						call JsObjs.ArrayPush: one (JsV.Int: checked);
+					;;
+					v is v.next;
+				;;
+				call JsObjs.ArrayPush: d (JsV.Obj: one);
+			;;
+			b is b.parent;
+		;;
+	[end: (ConstNew: (JsV.Obj: d))]
+
 	# ---- scopes at run time ----
 
 	# whether a variable of this block is reached from the scope in place now, and how far up
@@ -1170,8 +1224,15 @@ phi.JsCompile:Library
 		u32 argc: (PushArgs: n.b);
 		call Line: n.line;
 		if k is JsN.IDENT and cf.strict and callee.name is JsRt.A.eval
-			# a direct eval in strict code is strict; that's all it inherits
+			# a direct eval in strict code is strict
 			call Op: JsOp.STRICT_EVAL;
+		;;
+		if (n.flags & JsN.X_EVAL) is not 0 and argc < 256
+			# if what's called is eval itself, its code runs here: what's in sight from here goes with it
+			u32 site: (EvalSite: n);
+			if site < 65536
+				call OpA: JsOp.EVAL_SITE (site << 8) | argc;
+			;;
 		;;
 		call NoteCall: callee;
 		call OpFx: JsOp.CALL argc 0 - (argc as int) - 1;
@@ -2661,6 +2722,15 @@ phi.JsCompile:Library
 				ptr<JsCode> c: (CompileFn: t.a);
 				call OpA: JsOp.CLOSURE (ConstNew: (JsV.Cell: c as ptr<u8>));
 				ptr<JsVar> v: (JsScopes.Lookup: b t.a.name);
+				if v is 0 and b.kind is JsScopes.B_GLOBAL and b.parent is not 0 and b.parent.outside
+					# (a direct eval's function, where the calling function has a variable of its name: that one)
+					ptr<JsVar> theirs: (JsScopes.OutsideVar: b.parent t.a.name t.line false);
+					if theirs is not 0
+						call SetVarOp: theirs false;
+						s is s.next;
+						continue;
+					;;
+				;;
 				if v is 0 or b.kind is JsScopes.B_GLOBAL
 					u32 eval_bit: 0;
 					if (cf.node.flags & JsN.FN_EVAL) is not 0

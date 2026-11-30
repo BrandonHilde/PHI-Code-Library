@@ -14,6 +14,11 @@ phi.JsBuiltins:Library
 	ptr<JsClass> array_iter_class: 0;
 	ptr<JsClass> string_iter_class: 0;
 	bln eval_strict: false;   # set just before a strict direct eval: eval's code starts strict
+	# set just before a direct eval (JsOp.EVAL_SITE), for the call that follows: the place it's
+	# called from (JsCompile.EvalSite's constant; 0: none), the scope there, and the function running
+	u64 eval_site: 0;
+	ptr<JsScope> eval_scope: 0;
+	ptr<JsFn> eval_caller: 0;
 
 	[Init]
 		ptr<JsRuntime> r: JsRt.r;
@@ -35,7 +40,8 @@ phi.JsBuiltins:Library
 		call JsObjs.DefineValue: g JsRt.A.undefined as ptr<u8> JsV.UNDEF 0;
 		call JsObjs.DefineValue: g JsRt.A.nan as ptr<u8> JsV.NAN 0;
 		call JsObjs.DefineValue: g JsRt.A.infinity as ptr<u8> (JsV.Double: (WlNum.FromBits: 0x7FF0000000000000)) 0;
-		call Js.DefineNativeSafe: g 'eval' addr GlobalEval 1;
+		ptr<JsNativeFn> ev: (Js.DefineNativeSafe: g 'eval' addr GlobalEval 1);
+		JsRt.P.eval_fn is ev as ptr<JsObj>;
 		call Js.DefineNative: g 'isNaN' addr GlobalIsNaN 1;
 		call Js.DefineNative: g 'isFinite' addr GlobalIsFinite 1;
 		# import(), which the compiler makes a call to this (it can't be named in a script)
@@ -76,9 +82,20 @@ phi.JsBuiltins:Library
 	[GlobalEval: ptr<u64> args: 0; int argc: 0;]
 		bln strict: eval_strict;
 		eval_strict is false;
+		u64 site: eval_site;
+		ptr<JsScope> scope: eval_scope;
+		ptr<JsFn> caller: eval_caller;
+		eval_site is 0;
+		eval_scope is 0;
+		eval_caller is 0;
 		u64 src: (Js.Arg: args argc 0);
 		if not (JsV.IsStr: src) return src;
 		ptr<JsStr> s: (JsStrs.Flat: (JsV.AsStr: src));
+		if (JsV.IsObj: site)
+			# a direct eval: the code runs where the call is
+			ptr<JsCode> here: (Js.CompileEvalAt: s.data s.bytes strict site);
+			return (Js.RunCodeIn: here scope caller);
+		;;
 		ptr<JsCode> code: (Js.CompileEval: s.data s.bytes strict);
 	[end: (Js.RunCode: code)]
 

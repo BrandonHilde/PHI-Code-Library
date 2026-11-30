@@ -161,6 +161,11 @@ phi.JsN:Library
 	const u32 X_OPT: 64;
 	const u32 X_PARENS: 0x1000000;
 	const u32 X_WITH: 0x2000000;      # on a declarator: the object of a with, made an object first
+	const u32 X_EVAL: 0x4000000;      # on a call: eval(...) by that name, which runs its code here if eval is still eval
+	const u32 X_EVAL_NT: 0x8000000;   # ... where new.target may be written
+	const u32 X_EVAL_SUPER: 0x10000000;       # ... where super.x may be
+	const u32 X_EVAL_SUPERCALL: 0x20000000;   # ... where super() may be
+	const u32 X_EVAL_FIELD: 0x40000000;       # ... in a class field's initializer: no `arguments`
 	const u32 X_AWAIT: 256;
 	const u32 X_PROTO: 512;    # __proto__: value
 	const u32 X_COMMA_AFTER: 1024;
@@ -257,6 +262,8 @@ phi.JsParse:Library
 
 	# ---- a whole program ----
 
+	u32 eval_allows: 0;     # for the next Script, a direct eval's: its call's X_EVAL_ flags
+
 	[Script: bln is_eval: false; bln starts_strict: false;]
 		ptr<JsPCtx> c: (arena.Alloc: sizeof JsPCtx) as ptr<JsPCtx>;
 		ctx is c;
@@ -266,6 +273,12 @@ phi.JsParse:Library
 		# (a script that failed to parse inside a with left its depth, and its names for the objects,
 		# which are another runtime's by now)
 		with_depth is 0;
+		# (a direct eval's code may write what the place it was called from may: JsN.X_EVAL_...)
+		c.new_target is (eval_allows & JsN.X_EVAL_NT) is not 0;
+		c.super_prop is (eval_allows & JsN.X_EVAL_SUPER) is not 0;
+		c.super_call is (eval_allows & JsN.X_EVAL_SUPERCALL) is not 0;
+		c.in_field is (eval_allows & JsN.X_EVAL_FIELD) is not 0;
+		eval_allows is 0;
 		JsLex.strict is starts_strict;
 		call JsLex.Next;
 		ptr<JsNode> f: (Node: JsN.FUNC);
@@ -1882,6 +1895,21 @@ phi.JsParse:Library
 				n is (Node: JsN.CALL);
 				n.a is e;
 				n.b is (Arguments);
+				if e.kind is JsN.IDENT and e.name is JsRt.A.eval
+					n.flags is n.flags | JsN.X_EVAL;
+					if ctx.new_target
+						n.flags is n.flags | JsN.X_EVAL_NT;
+					;;
+					if ctx.super_prop
+						n.flags is n.flags | JsN.X_EVAL_SUPER;
+					;;
+					if ctx.super_call
+						n.flags is n.flags | JsN.X_EVAL_SUPERCALL;
+					;;
+					if ctx.in_field
+						n.flags is n.flags | JsN.X_EVAL_FIELD;
+					;;
+				;;
 			;;
 			elif k is JsT.TEMPLATE
 				if in_chain

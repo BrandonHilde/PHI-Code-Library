@@ -1,0 +1,44 @@
+// eval(text), called by that name, runs its code where the call is: it sees the variables there,
+// this, new.target and arguments. Any other way of calling it (and a function of the page's own
+// called eval) doesn't. The .out is what Node 26 logs for this file.
+function a() { var x = 1; return eval("x + 1"); }
+console.log("reads a local:", a());
+function b() { var x = 1; eval("x = 5"); return x; }
+console.log("sets a local:", b());
+function c(p) { let q = 10; { const r = 100; return eval("p + q + r"); } }
+console.log("params, let, const in a block:", c(1));
+function d() { var x = 1; eval("var x = 2"); return x; }
+console.log("var of a name the function has:", d());
+function e() { eval("var fresh = 3"); return typeof fresh; }
+console.log("a new var:", e());
+function f() { return eval("this.tag + arguments.length"); }
+console.log("this and arguments:", f.call({ tag: "t" }, 1, 2));
+function g() { return eval("new.target === g"); }
+console.log("new.target:", new g() instanceof g, eval("typeof g"));
+var h = (function () { var kept = 7; return function () { return eval("kept++"); }; })();
+console.log("an outer function's variable:", h(), h());
+function i() { var out = []; for (let k = 0; k < 3; k++) out.push(eval("() => k")); return out.map(function (fn) { return fn(); }).join(); }
+console.log("a closure made by eval, per turn of a loop:", i());
+function j() { try { eval("early; let early = 1;"); } catch (err) { return err instanceof ReferenceError; } }
+console.log("its own let, before it's set:", j());
+function k() { try { return eval("late"); } catch (err) { return err instanceof ReferenceError; } let late = 1; }
+console.log("the caller's let, before it's set:", k());
+function l() { var x = "outer"; return eval("eval('x')"); }
+console.log("eval in eval:", l());
+function m() { var x = "local"; var e2 = eval; return e2("typeof x"); }
+console.log("not by name: global code:", m());
+function n() { var x = 1; function inner() { return eval("x"); } return inner(); }
+console.log("from a nested function:", n());
+function o() { "use strict"; var x = 1; eval("var y = x + 1; x = y;"); return x + " " + typeof y; }
+console.log("strict: its var is its own:", o());
+function p() { function fn() { return "old"; } eval("function fn() { return 'new'; }"); return fn(); }
+console.log("a function of a name the function has:", p());
+class Q { constructor() { this.v = 4; } get twice() { return eval("this.v * 2"); } static make() { return eval("new this()"); } }
+console.log("in a class:", new Q().twice, Q.make() instanceof Q);
+var top = "global"; console.log("at the top:", eval("top"), eval("var made = 1; made"), typeof made);
+function r() { var eval = function (t) { return "mine: " + t; }; return eval("x"); }
+console.log("a function of the page's called eval:", r());
+function s2() { var z = 2; return [1, 2, 3].map(v => eval("v * z")).join(); }
+console.log("in an arrow:", s2());
+function* gen() { var w = 1; yield eval("w"); w = 2; yield eval("w"); }
+console.log("in a generator:", Array.from(gen()).join());

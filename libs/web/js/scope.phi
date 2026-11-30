@@ -34,6 +34,7 @@ struct.JsBlock
 	u8 kind;               # JsScopes.B_...
 	bln is_switch;
 	bln in_heritage;       # a class's, while its extends clause is being walked
+	bln outside;           # a direct eval's code: a block of the code that called it, as that code's compiler left it (BuildOutside)
 }
 
 struct.JsFnInfo
@@ -196,6 +197,10 @@ phi.JsScopes:Library
 	[DeclareVar: ptr<JsStr> name: 0; u32 kind: 0; u32 line: 0; bln annexb: false;]
 		ptr<JsBlock> b: fn.body;
 		ptr<JsVar> have: (Lookup: b name);
+		if have is 0 and b.kind is B_GLOBAL and b.parent is not 0 and b.parent.outside
+			# (a direct eval's var: the calling function's own variable, where it has one)
+			if (OutsideVar: b.parent name line not annexb) is not 0 return;
+		;;
 		if have is not 0
 			if (IsLexical: have.kind as u32)
 				if annexb return;
@@ -347,7 +352,7 @@ phi.JsScopes:Library
 		ptr<JsBlock> b: cur;
 		while b is not 0
 			ptr<JsVar> v: (Lookup: b name);
-			if v is 0 and name is JsRt.A.arguments and b.kind is B_FUNCTION and b is b.fn.top and not (IsArrow: b.fn) and (b.fn.node.flags & (JsN.FN_FIELDS | JsN.FN_SCRIPT)) is 0
+			if v is 0 and not b.outside and name is JsRt.A.arguments and b.kind is B_FUNCTION and b is b.fn.top and not (IsArrow: b.fn) and (b.fn.node.flags & (JsN.FN_FIELDS | JsN.FN_SCRIPT)) is 0
 				ptr<JsFnInfo> saved: fn;
 				fn is b.fn;
 				v is (AddArguments: b);
@@ -435,6 +440,160 @@ phi.JsScopes:Library
 		v.used is true;
 	[end: v]
 
+	# ---- direct eval ----
+	#
+	# eval(text), called by that name, runs its code where the call is: the code sees every variable
+	# the call's place does, and this, new.target and arguments. It's compiled when it runs, as a
+	# function made at that place would be (an arrow function, for what this and the rest are), so:
+	#
+	# - Where a call to eval is written, everything in sight is kept in scopes, never in stack slots,
+	#   with this, new.target, the running function and arguments beside them (NoteDirectEval).
+	# - The call's place is written down for the code's compiler (JsCompile.EvalSite): each scope
+	#   that's there when the call runs, innermost first, with its variables' names, kinds and slots.
+	# - The code's own compile starts from blocks made of that (BuildOutside), which stand for the
+	#   caller's: its names resolve into them as a closure's would, by how many scopes up and which
+	#   slot. Its function is run with the caller's scope for its own.
+	#
+	# A var the code declares that the calling function already has is that variable. One it hasn't
+	# is a global variable, as all were when a direct eval ran as global code: a function's variables
+	# are counted when it's compiled, and there's nowhere there for a new one.
+
+	[NoteDirectEval]
+		ptr<JsFnInfo> f: (ThisFn);
+		ptr<JsVar> t: (HiddenVar: f V_THIS);
+		t.captured is true;
+		if (f.node.flags & JsN.FN_SCRIPT) is 0
+			ptr<JsVar> nt: (HiddenVar: f V_NT);
+			nt.captured is true;
+			ptr<JsVar> fv: (HiddenVar: f V_FN);
+			fv.captured is true;
+		;;
+		# (arguments, made if the function hasn't needed it yet)
+		call Resolve: JsRt.A.arguments;
+		ptr<JsBlock> b: cur;
+		while b is not 0
+			if b.kind is not B_GLOBAL and not b.outside
+				ptr<JsVar> v: b.vars;
+				while v is not 0
+					v.captured is true;
+					v.used is true;
+					u32 k: v.kind;
+					if k is V_LET or k is V_CONST or k is V_CLASS or ((k is V_PARAM or k is V_CLASS_NAME or k is V_CATCH_PAT) and v.decl_end is not 0)
+						v.needs_tdz is true;
+					;;
+					v is v.next;
+				;;
+			;;
+			b is b.parent;
+		;;
+	[end]
+
+	# For a direct eval's code: blocks and functions that stand for the ones round its call, from what
+	# JsCompile.EvalSite wrote down (site: [[each function's flags, innermost first], what the call
+	# may write, then a block for each scope, innermost first: [kind, which function, then name,
+	# kind, slot, checked for each variable]]). Leaves cur at the innermost; gives the innermost function.
+	[BuildOutside: ptr<JsObj> site: 0;]
+		ptr<JsObj> fns: (JsV.AsObj: site.elems:0);
+		# the functions, outermost first, each the parent of the next
+		ptr<JsFnInfo> inner: 0;
+		ptr<ptr<JsFnInfo>> made: (arena.Alloc: (fns.length + 1) * sizeof ptr<u8>) as ptr<ptr<JsFnInfo>>;
+		int i: fns.length as int - 1;
+		while i >= 0
+			ptr<JsFnInfo> info: (arena.Alloc: sizeof JsFnInfo) as ptr<JsFnInfo>;
+			ptr<JsNode> node: (arena.Alloc: sizeof JsNode) as ptr<JsNode>;
+			node.kind is JsN.FUNC as u16;
+			node.flags is (JsV.AsInt: fns.elems:i) as u32;
+			info.node is node;
+			info.parent is inner;
+			made:i is info;
+			inner is info;
+			i--;
+		;;
+		# the blocks, outermost first
+		cur is 0;
+		int level: site.length as int - 1;
+		while level >= 2
+			ptr<JsObj> one: (JsV.AsObj: site.elems:level);
+			ptr<JsFnInfo> of: made:(JsV.AsInt: one.elems:1);
+			fn is of;
+			ptr<JsBlock> b: (NewBlock: (JsV.AsInt: one.elems:0) as u32);
+			b.outside is true;
+			if b.kind is B_GLOBAL
+				b.kind is B_BLOCK as u8;        # (a script's own scope: its names here are hidden ones, not globals)
+			;;
+			if b.kind is B_FUNCTION
+				of.top is b;
+				if of.body is 0
+					of.body is b;
+				;;
+			;;
+			elif b.kind is B_BODY
+				of.body is b;
+			;;
+			u32 count: 0;
+			u32 at_: 2;
+			while at_ + 3 < one.length
+				ptr<JsStr> name: JsRt.blank;
+				if (JsV.IsStr: one.elems:at_)
+					name is (JsV.AsStr: one.elems:at_);
+				;;
+				u32 kind: (JsV.AsInt: one.elems:(at_ + 1)) as u32;
+				ptr<JsVar> v: (AddVar: b name kind 0);
+				v.slot is (JsV.AsInt: one.elems:(at_ + 2));
+				v.captured is true;
+				v.used is true;
+				v.slotted is true;
+				if (JsV.AsInt: one.elems:(at_ + 3)) is not 0
+					v.decl_end is 0xFFFFFFFF;       # (read from another function: always checked)
+					v.needs_tdz is true;
+				;;
+				if kind is V_THIS
+					of.this_var is v;
+				;;
+				elif kind is V_NT
+					of.nt_var is v;
+				;;
+				elif kind is V_FN
+					of.func_var is v;
+				;;
+				elif kind is V_ARGS
+					of.args_var is v;
+				;;
+				elif kind is V_FNAME
+					of.fname_var is v;
+				;;
+				count++;
+				at_++ 4;
+			;;
+			b.heap_count is count + 1;      # (some: that there's a scope is all that's asked of it here)
+			cur is b;
+			level--;
+		;;
+	[end: made:0]
+
+	# a direct eval's `var name` or function: the calling function's own variable of that name, if it
+	# has one (0 if not); a let, const or class of that name on the way is an error, as writing the var
+	# there would be
+	[OutsideVar: ptr<JsBlock> from: 0; ptr<JsStr> name: 0; u32 line: 0; bln checking: false;]
+		ptr<JsBlock> b: from;
+		ptr<JsFnInfo> first: 0;
+		while b is not 0 and b.outside
+			if first is 0
+				first is b.fn;
+			;;
+			if b.fn is not first return 0;
+			ptr<JsVar> v: (Lookup: b name);
+			if v is not 0
+				u32 k: v.kind;
+				if k is V_VAR or k is V_FUNC or k is V_PARAM or k is V_ARGS return v;
+				if checking and ((IsLexical: k) or k is V_CATCH_PAT)
+					call Fail: name line;
+				;;
+			;;
+			b is b.parent;
+		;;
+	[end: 0 as ptr<JsVar>]
+
 	[NoteThis]
 		ptr<JsFnInfo> f: (ThisFn);
 		if f is fn and (fn.node.flags & JsN.FN_DERIVED) is 0
@@ -477,12 +636,18 @@ phi.JsScopes:Library
 
 	# ---- the walk ----
 
-	[Program: ptr<JsNode> f: 0; ptr<WlArena> a: 0;]
+	[Program: ptr<JsNode> f: 0; ptr<WlArena> a: 0; u64 site: 0;]
 		arena is a;
 		cur is 0;
 		fn is 0;
 		ptr<JsFnInfo> info: (arena.Alloc: sizeof JsFnInfo) as ptr<JsFnInfo>;
 		info.node is f;
+		if (JsV.IsObj: site)
+			# a direct eval's code: inside the blocks its call was in, and an arrow function for
+			# what this, new.target and arguments are
+			info.parent is (BuildOutside: (JsV.AsObj: site));
+			f.flags is f.flags | JsN.FN_ARROW;
+		;;
 		fn is info;
 		f.info is info as ptr<u8>;
 		ptr<JsBlock> top: (NewBlock: B_GLOBAL);
@@ -789,6 +954,9 @@ phi.JsScopes:Library
 				return;
 			;;
 			is JsN.CALL
+				if (n.flags & JsN.X_EVAL) is not 0
+					call NoteDirectEval;
+				;;
 				if n.a.kind is JsN.SUPER
 					# super(...) needs the running constructor, new.target, and this
 					ptr<JsFnInfo> f: (ThisFn);
