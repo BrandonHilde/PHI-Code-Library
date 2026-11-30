@@ -3004,6 +3004,117 @@
     }
   })();
 
+  // ---- the names of interfaces, for a page that asks `x instanceof SVGPathElement` ----
+  //
+  // Many kinds of thing here are one class (every SVG element is an SVGElement, every rule a CSSRule),
+  // where the standards name one for each. A name that's missing is a ReferenceError the moment a
+  // script says it, so each is here: a class nothing can construct, which knows its instances by what
+  // they are (an SVGElement called path is an SVGPathElement). Only names a page tests against, never
+  // ones whose being there says a feature is (AudioContext, indexedDB's, EventSource).
+  (function () {
+    var named = function (name, parent, test) {
+      if (typeof global[name] !== "undefined") return;
+      var C = function () { throw new TypeError("Illegal constructor"); };
+      Object.defineProperty(C, "name", { value: name, configurable: true });
+      C.prototype = Object.create(parent ? parent.prototype : Object.prototype, { constructor: { value: C, writable: true, configurable: true } });
+      Object.defineProperty(C.prototype, Symbol.toStringTag, { value: name, configurable: true });
+      if (parent) Object.setPrototypeOf(C, parent);
+      Object.defineProperty(C, Symbol.hasInstance, {
+        value: function (o) { try { return test ? !!test(o) : false; } catch (e) { return false; } }
+      });
+      hidden(global, name, C);
+    };
+    var called = function (parent, names) {
+      var list = names.split(",");
+      return function (o) { return o instanceof parent && list.indexOf(o.localName) >= 0; };
+    };
+    var S = global.SVGElement, H = global.HTMLElement;
+    if (S) {
+      named("SVGGraphicsElement", S, called(S, "svg,g,defs,use,image,switch,path,rect,circle,ellipse,line,polyline,polygon,text,tspan,textPath,foreignObject,a,symbol"));
+      named("SVGGeometryElement", global.SVGGraphicsElement, called(S, "path,rect,circle,ellipse,line,polyline,polygon"));
+      [["SVGSVGElement", "svg"], ["SVGGElement", "g"], ["SVGDefsElement", "defs"], ["SVGUseElement", "use"], ["SVGImageElement", "image"],
+       ["SVGSymbolElement", "symbol"], ["SVGTextElement", "text"], ["SVGForeignObjectElement", "foreignObject"], ["SVGAElement", "a"]].forEach(function (p) {
+        named(p[0], global.SVGGraphicsElement, called(S, p[1]));
+      });
+      [["SVGPathElement", "path"], ["SVGRectElement", "rect"], ["SVGCircleElement", "circle"], ["SVGEllipseElement", "ellipse"], ["SVGLineElement", "line"],
+       ["SVGPolylineElement", "polyline"], ["SVGPolygonElement", "polygon"]].forEach(function (p) {
+        named(p[0], global.SVGGeometryElement, called(S, p[1]));
+      });
+      [["SVGClipPathElement", "clipPath"], ["SVGLinearGradientElement", "linearGradient"], ["SVGRadialGradientElement", "radialGradient"], ["SVGStopElement", "stop"],
+       ["SVGTitleElement", "title"], ["SVGMaskElement", "mask"], ["SVGPatternElement", "pattern"], ["SVGStyleElement", "style"], ["SVGScriptElement", "script"]].forEach(function (p) {
+        named(p[0], S, called(S, p[1]));
+      });
+      named("SVGAnimatedLength", null, null);
+    }
+    if (H) {
+      [["HTMLQuoteElement", "blockquote,q"], ["HTMLModElement", "ins,del"], ["HTMLTableCaptionElement", "caption"], ["HTMLTableColElement", "col,colgroup"],
+       ["HTMLMapElement", "map"], ["HTMLMenuElement", "menu"], ["HTMLDataListElement", "datalist"], ["HTMLAreaElement", "area"], ["HTMLBaseElement", "base"],
+       ["HTMLDListElement", "dl"], ["HTMLDataElement", "data"], ["HTMLDetailsElement", "details"], ["HTMLEmbedElement", "embed"], ["HTMLFieldSetElement", "fieldset"],
+       ["HTMLLegendElement", "legend"], ["HTMLMeterElement", "meter"], ["HTMLObjectElement", "object"], ["HTMLOptGroupElement", "optgroup"], ["HTMLOutputElement", "output"],
+       ["HTMLPictureElement", "picture"], ["HTMLProgressElement", "progress"], ["HTMLSourceElement", "source"], ["HTMLTimeElement", "time"], ["HTMLTrackElement", "track"]].forEach(function (p) {
+        named(p[0], H, called(H, p[1]));
+      });
+    }
+    var R = global.CSSRule;
+    if (R) {
+      var ruleOf = function (kinds) { return function (o) { return o instanceof R && kinds.indexOf(o.type) >= 0; }; };
+      named("CSSStyleRule", R, ruleOf([1]));
+      named("CSSImportRule", R, ruleOf([3]));
+      named("CSSGroupingRule", R, ruleOf([4, 12]));
+      named("CSSConditionRule", global.CSSGroupingRule, ruleOf([4, 12]));
+      named("CSSMediaRule", global.CSSConditionRule, ruleOf([4]));
+      named("CSSSupportsRule", global.CSSConditionRule, ruleOf([12]));
+      named("CSSFontFaceRule", R, ruleOf([5]));
+      named("CSSPageRule", R, ruleOf([6]));
+      named("CSSKeyframesRule", R, ruleOf([7]));
+      named("CSSKeyframeRule", R, ruleOf([8]));
+      named("CSSNamespaceRule", R, ruleOf([10]));
+    }
+    named("CSSRuleList", null, null);
+    named("MediaList", null, null);
+    named("MediaQueryList", global.EventTarget, function (o) { return o && typeof o.media === "string" && typeof o.matches === "boolean" && typeof o.addListener === "function"; });
+    named("FileList", null, function (o) { return o && typeof o.item === "function" && typeof o.length === "number" && global.File && (o.length === 0 ? "0" in o === false && !Array.isArray(o) && typeof o.namedItem === "undefined" && typeof o.forEach === "undefined" : o[0] instanceof global.File); });
+    named("DOMRectList", null, null);
+    named("DOMStringList", null, null);
+    named("DataTransferItem", null, null);
+    named("DataTransferItemList", null, null);
+    named("HTMLOptionsCollection", global.HTMLCollection, null);
+    named("ValidityState", null, function (o) { return o && typeof o.valueMissing === "boolean" && typeof o.valid === "boolean"; });
+    named("VisualViewport", global.EventTarget, function (o) { return o && o === global.visualViewport; });
+    named("XMLDocument", global.Document, null);
+    named("IdleDeadline", null, function (o) { return o && typeof o.timeRemaining === "function" && typeof o.didTimeout === "boolean"; });
+    var PE = global.PerformanceEntry;
+    if (PE) {
+      var entryOf = function (kind) { return function (o) { return o instanceof PE && o.entryType === kind; }; };
+      named("PerformanceMark", PE, entryOf("mark"));
+      named("PerformanceMeasure", PE, entryOf("measure"));
+      named("PerformanceResourceTiming", PE, function (o) { return o instanceof PE && (o.entryType === "resource" || o.entryType === "navigation"); });
+      named("PerformanceNavigationTiming", global.PerformanceResourceTiming, entryOf("navigation"));
+      named("PerformancePaintTiming", PE, entryOf("paint"));
+    }
+    named("PerformanceObserverEntryList", null, null);
+    if (typeof global.MediaQueryListEvent === "undefined" && global.Event) {
+      class MediaQueryListEvent extends global.Event {
+        constructor(type, init) {
+          super(type, init);
+          hidden(this, "media", init && init.media !== undefined ? String(init.media) : "");
+          hidden(this, "matches", !!(init && init.matches));
+        }
+      }
+      define("MediaQueryListEvent", MediaQueryListEvent);
+    }
+    if (typeof global.FormDataEvent === "undefined" && global.Event && global.FormData) {
+      class FormDataEvent extends global.Event {
+        constructor(type, init) {
+          if (!init || !(init.formData instanceof global.FormData)) throw new TypeError("A FormDataEvent has a FormData");
+          super(type, init);
+          hidden(this, "formData", init.formData);
+        }
+      }
+      define("FormDataEvent", FormDataEvent);
+    }
+  })();
+
   nameClass("Location", global.location);
   // navigator.credentials and PublicKeyCredential: here, and saying there's nothing to sign in with
   // (no passkeys, no stored passwords), which is what a page asks before it offers them. Pages
