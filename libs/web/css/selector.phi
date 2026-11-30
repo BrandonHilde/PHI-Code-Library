@@ -1272,39 +1272,87 @@ phi.CssSel:Library
 		bln found: false;
 		ptr<CssComplex> c: list.first;
 		while c is not 0 and found is false
-			ptr<CssCompound> first_real: c.right;
-			while first_real.left is not 0 and first_real.left.left is not 0
-				first_real is first_real.left;
-			;;
-			u32 comb: first_real.comb;
-			ptr<DomNode> root: e;
-			if comb is C_NEXT or comb is C_SIBLING
-				# what's after it, and under those if the selector goes on down
-				ptr<DomNode> sib: (Dom.NextElement: e);
-				while sib is not 0 and found is false
-					ptr<DomNode> n: sib;
-					while n is not 0 and found is false
-						if n.type is DomType.ELEMENT and c.pseudo is 0 and (MatchFrom: c.right n)
-							found is true;
-						;;
-						n is (Dom.Next: n sib);
-					;;
-					sib is (Dom.NextElement: sib);
-				;;
-			;;
-			else
-				ptr<DomNode> n: (Dom.Next: root root);
-				while n is not 0 and found is false
-					if n.type is DomType.ELEMENT and c.pseudo is 0 and (MatchFrom: c.right n)
-						found is true;
-					;;
-					n is (Dom.Next: n root);
-				;;
+			if c.pseudo is 0
+				call found is HasOne: c e;
 			;;
 			c is c.next;
 		;;
 		anchor is saved;
 	[end: found]
+
+	# whether one relative selector of a :has() matches something about e (the anchor): only where
+	# it can (one compound after > is a child, after + the next element), and with one compound, only
+	# that compound is tried (going back up to the anchor would only find it again)
+	[HasOne: ptr<CssComplex> c: 0; ptr<DomNode> e: 0; : bln]
+		ptr<CssCompound> first_real: c.right;
+		bln descends: true;
+		while first_real.left is not 0 and first_real.left.left is not 0
+			if first_real.comb is not C_DESCENDANT and first_real.comb is not C_CHILD
+				descends is false;
+			;;
+			first_real is first_real.left;
+		;;
+		bln one: first_real is c.right;
+		u32 comb: first_real.comb;
+		if comb is C_NEXT or comb is C_SIBLING
+			# what's after it, and under those if the selector goes on down
+			ptr<DomNode> sib: (Dom.NextElement: e);
+			while sib is not 0
+				if one
+					if (MatchCompound: first_real sib) return true;
+					if comb is C_NEXT return false;
+				;;
+				else
+					ptr<DomNode> n: sib;
+					while n is not 0
+						if n.type is DomType.ELEMENT and (MatchFrom: c.right n) return true;
+						n is (Dom.Next: n sib);
+					;;
+				;;
+				sib is (Dom.NextElement: sib);
+			;;
+			return false;
+		;;
+		if comb is C_CHILD and (one or descends)
+			# what it finds is a child, or under a child its first compound matches
+			ptr<DomNode> ch: (Dom.FirstElementChild: e);
+			while ch is not 0
+				if (MatchCompound: first_real ch)
+					if one return true;
+					ptr<DomNode> n: (Dom.Next: ch ch);
+					while n is not 0
+						if n.type is DomType.ELEMENT and (MatchFrom: c.right n) return true;
+						n is (Dom.Next: n ch);
+					;;
+				;;
+				ch is (Dom.NextElement: ch);
+			;;
+			return false;
+		;;
+		if comb is C_DESCENDANT and (one or descends)
+			# what it finds is under an element its first compound matches (the highest one is enough)
+			ptr<DomNode> n: (Dom.Next: e e);
+			while n is not 0
+				if n.type is DomType.ELEMENT and (MatchCompound: first_real n)
+					if one return true;
+					ptr<DomNode> m: (Dom.Next: n n);
+					while m is not 0
+						if m.type is DomType.ELEMENT and (MatchFrom: c.right m) return true;
+						m is (Dom.Next: m n);
+					;;
+					n is (Dom.NextSkipping: n e);
+					continue;
+				;;
+				n is (Dom.Next: n e);
+			;;
+			return false;
+		;;
+		ptr<DomNode> n: (Dom.Next: e e);
+		while n is not 0
+			if n.type is DomType.ELEMENT and (MatchFrom: c.right n) return true;
+			n is (Dom.Next: n e);
+		;;
+	[end: false]
 
 	# ---- structure
 
