@@ -213,6 +213,9 @@ function Invoke-SuiteProgram {
 	foreach ($a in $before + $Arguments) { $info.ArgumentList.Add($a) }
 	$info.RedirectStandardOutput = $true
 	$info.RedirectStandardError = $true
+	# a PHI program prints UTF-8; without this, Windows' .NET reads it in the console's code page (437)
+	$info.StandardOutputEncoding = [System.Text.UTF8Encoding]::new($false)
+	$info.StandardErrorEncoding = [System.Text.UTF8Encoding]::new($false)
 	$info.UseShellExecute = $false
 	$info.WorkingDirectory = (Get-Location).Path
 	$process = [System.Diagnostics.Process]::Start($info)
