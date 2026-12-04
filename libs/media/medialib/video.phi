@@ -2,7 +2,10 @@
 # out in the order they're shown, each with its time. A picture taken is good until the next Decode.
 #
 #   ptr<MdVideo> v: (MdVideo.Open: m);       # 0 if medialib can't decode m's video (MdMedia.error)
-#   int n: (v.Decode: packet);                # a packet of m.vpackets: pictures ready, or -1
+#   int n: (v.Decode: packet);                # a packet of m.vpackets: pictures ready, or -1, or
+#                                             # MdVideo.AGAIN: the packet's of another setup (a Media
+#                                             # Source that changed quality); take what's ready, the
+#                                             # last pictures of the one before, and give it again
 #   while (v.Peek)                            # one is ready: shown at v.ahead_us
 #       call v.Take;                          # it's v's: out_y, out_u, out_v, w by h, us
 #       call v.ToArgb: pixels;
@@ -41,9 +44,17 @@ struct.MdVideo
 	int tgv[256];
 	int tbu[256];
 	int table_kind;             # what they're for: 1 + matrix * 2 + full range, 0 not made
+	int setup_now;              # which of m's setups it's set up for (MdMedia.SetupOf; 0: m.v_priv, as Open left it)
+	bln setup_flushed;          # (Setup: the pictures of the setup before have been let out)
 
 	[Decode: ptr<MdPacket> pk: 0;]
 		ptr<u8> data: m.data + pk.pos;
+		# a packet of another setup than the last: the decoder's set up for it first
+		int s: (MdMedia.SetupOf: pk.flags);
+		if s is not 0 and s is not setup_now and s <= m.v_setup_n
+			if not (Setup: m.v_setups:(s - 1) m.v_setup_len:(s - 1)) return MdVideo.AGAIN;
+			setup_now is s;
+		;;
 		if codec is MdMedia.CODEC_VP8
 			int r: (vp8.Decode: data pk.size);
 			if r < 0
@@ -104,6 +115,26 @@ struct.MdVideo
 			call h264.Flush;
 		;;
 	[end]
+
+	# Another setup for the packets from now on (an MP4's avcC: a Media Source's next initialization
+	# segment). The pictures the decoder still holds are of the setup before, and are shown first:
+	# false while there are any to take (Peek, Take), to be asked again when they have been; true
+	# once it's set up. (The first packet of the new one is a key frame, which starts afresh.)
+	[Setup: ptr<u8> cfg: 0; u32 n: 0; : bln]
+		if codec is not MdMedia.CODEC_H264 return true;
+		if (Peek) return false;
+		if not setup_flushed
+			setup_flushed is true;
+			call h264.Flush;
+			if (Peek) return false;
+		;;
+		setup_flushed is false;
+		# (a picture that couldn't be decoded with the old one doesn't stop the new)
+		call h264.Reset;
+		if not (h264.Configure: cfg n)
+			MdMedia.error is MdH264.error;
+		;;
+	[end: true]
 
 	[Reset]
 		vp8_ready is false;
@@ -200,6 +231,8 @@ struct.MdVideo
 
 phi.MdVideo:Library
 {
+	const int AGAIN: -2;        # Decode's: not decoded yet (see there)
+
 	[Open: ptr<MdMedia> m: 0;]
 		if m is 0 or not m.has_video return 0 as ptr<MdVideo>;
 		if m.vcodec is not MdMedia.CODEC_VP8 and m.vcodec is not MdMedia.CODEC_H264

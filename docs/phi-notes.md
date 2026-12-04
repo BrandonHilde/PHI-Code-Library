@@ -425,3 +425,31 @@ call and never saw it; one the optimiser wrote did. Found while checking that th
 the same from both of PHI's code generators. Fixed on PHI's macos branch (e4c81a2), with a test
 of the method's code (`ARegisterAMethodKeepsAVariableInIsTheCallersFirst`); in PHI 1.1's notes.
 
+
+## A Media Source's video played with the wrong setup after a change of quality (2026-12-04)
+
+Found from PHI OS's browser: now and then a YouTube video showed green pictures with a strip of
+nonsense along the top for a second or two, early on. A player that changes quality gives its
+SourceBuffer another initialization segment (the new quality's setup: an MP4's avcC) and then the
+new quality's pictures from some seconds on, while the old quality's are still to be played.
+medialib kept one setup for an `MdMedia`'s video, the newest, and weblib's player made a new
+decoder for it the moment it came and began again from the key frame before where it was: the old
+quality's packets, decoded with the new one's setup.
+
+Every setup is kept now (`MdMedia.v_setups`), each video packet's flags say which is its
+(`MdMedia.SetupOf`), and the decoder is set up again when it reaches a packet of another
+(`MdVideo.Decode`, which answers `MdVideo.AGAIN` until the pictures of the one before have been
+taken; `PageVideo.CONFIG` for a decoder on the host's video thread). `test_media`'s "switched" has
+the pictures either side of a change against a browser's decoder's (0 of 105 right with the
+setting-up taken out; the same on macOS and both Linux builds with it), and `test_page_switch`
+plays one through a page on both of the player's paths.
+
+Found with it: a second initialization segment whose one track has another id than the first's
+became a second track of the source (it's the same track now: the source's video, or its sound);
+a packet that couldn't be decoded ended the video for good (decoding goes on from the next key
+frame); and an element told to play before its file had come said the page's whole age as its
+`currentTime` (`PageMedia.Now`).
+
+New with it, for a host that keeps what was played (PHI OS's browser does, to play a video again
+when something went wrong with it): `PageHost.media_note` (weblib's README), and
+`MdSource.OpenFile`, which opens a fragmented MP4 kept as one file.

@@ -61,7 +61,7 @@ struct.PageMediaEl
 	int mse;
 	bln stalled;                # playing, but what comes next hasn't come: the clock waits
 	bln loaded_once;            # loadeddata has fired
-	u32 vsetup;                 # the video setup its decoder was made for
+	int vcfg;                   # which of the media's video setups the worker's decoder was last given (0: as it was opened, or not known since a restart)
 	ptr<PageVJob> vjob;         # its decoder's on another thread (threads): vdec is that job's, not to be touched here
 	int error_due;              # an error endOfStream gave, for the next turn
 	bln duration_due;           # durationchange, next turn
@@ -72,6 +72,21 @@ phi.PageMedia:Library
 	const int MOST_ELEMENTS: 256;
 	const int LEAD_MS: 500;     # how far ahead of what's heard the host is given sound
 
+	# PageMediaNote.what (PageHost.media_note)
+	const int NOTE_BUFFER: 1;   # a SourceBuffer made: its type in text
+	const int NOTE_APPEND: 2;   # bytes appended to one
+	const int NOTE_OFFSET: 3;   # its timestampOffset set: a
+	const int NOTE_ABORT: 4;
+	const int NOTE_REMOVE: 5;   # a to b
+	const int NOTE_DURATION: 6; # the MediaSource's set: a
+	const int NOTE_END: 7;      # endOfStream
+	const int NOTE_DROP: 8;     # removeSourceBuffer
+	const int NOTE_FILE: 9;     # an element's file came: its address in text, its bytes
+	const int NOTE_PLAY: 10;
+	const int NOTE_PAUSE: 11;
+	const int NOTE_SEEK: 12;    # to a
+	const int NOTE_RATE: 13;    # a
+
 	ptr<PageMediaEl> els[256];
 	int count: 0;
 	bln threads: false;         # videos are decoded on the host's thread that runs PageVideo.Work (page/vthread.phi)
@@ -81,6 +96,22 @@ phi.PageMedia:Library
 	i16 mix[4096];              # (2048 frames, mixed)
 	i16 pend[4096];             # mixed frames the host hasn't taken yet: given first, next time
 	int pend_n: 0;
+
+	# the host is told (if it listens: PageHost.media_note)
+	[Note: ptr<Page> p: 0; int what: 0; int source: 0; int buffer: 0; ptr<DomNode> node: 0; ptr<u8> text: 0; ptr<u8> bytes: 0; u32 len: 0; f64 a: 0.0; f64 b: 0.0;]
+		if p is 0 or p.host.media_note is 0 return;
+		PageMediaNote note;
+		note.what is what;
+		note.source is source;
+		note.buffer is buffer;
+		note.node is node;
+		note.text is text;
+		note.bytes is bytes;
+		note.len is len;
+		note.a is a;
+		note.b is b;
+		call p.host.media_note: p addr note;
+	[end]
 
 	# the record for an element, made if it hasn't one
 	[Of: ptr<Page> p: 0; ptr<DomNode> n: 0;]
@@ -333,7 +364,9 @@ phi.PageMedia:Library
 		;;
 		call Mem.Copy: e.bytes bytes len;
 		e.len is len;
-		e.m is (MdMedia.Open: e.bytes e.len);
+		call Note: p NOTE_FILE 0 0 n e.src e.bytes len 0.0 0.0;
+		# (a fragmented MP4 kept as one file too: what a Media Source was given, or a DASH download)
+		e.m is (MdSource.OpenFile: e.bytes e.len);
 		if e.m is 0
 			call Fail: p e 4;
 			return;
@@ -358,10 +391,11 @@ phi.PageMedia:Library
 		call Page.FireNode: p n 'canplay';
 		call Page.FireNode: p n 'canplaythrough';
 		call Page.FireNode: p n 'suspend';
-		# autoplay: muted, or with no sound (a page can't start sound by itself)
+		# autoplay: muted, or with no sound (a page can't start sound by itself, unless the host says
+		# this one may: Page.autoplay_ok)
 		if not e.autoplay_done and (Dom.AttrValue: n 'autoplay') is not 0
 			e.autoplay_done is true;
-			if e.muted or not e.m.has_audio
+			if e.muted or not e.m.has_audio or p.autoplay_ok
 				call Play: p e;
 			;;
 		;;
@@ -395,6 +429,7 @@ phi.PageMedia:Library
 		if not e.paused return;
 		e.paused is false;
 		changes++;
+		call Note: p NOTE_PLAY e.mse 0 e.node 0 as ptr<u8> 0 as ptr<u8> 0 0.0 0.0;
 		call Page.FireNode: p e.node 'play';
 		if e.m is not 0 and (e.mse is 0 or e.ready >= 3)
 			call Start: p e;
@@ -414,6 +449,7 @@ phi.PageMedia:Library
 		e.paused is true;
 		e.stalled is false;
 		changes++;
+		call Note: p NOTE_PAUSE e.mse 0 e.node 0 as ptr<u8> 0 as ptr<u8> 0 0.0 0.0;
 		call Page.FireNode: p e.node 'timeupdate';
 		call Page.FireNode: p e.node 'pause';
 	[end]
@@ -446,6 +482,7 @@ phi.PageMedia:Library
 		;;
 		e.pos_us is (seconds * 1000000.0) as i64;
 		e.ended is false;
+		call Note: p NOTE_SEEK e.mse 0 e.node 0 as ptr<u8> 0 as ptr<u8> 0 seconds 0.0;
 		call Page.FireNode: p e.node 'seeking';
 		if e.mse is not 0 and (PageMse.Ahead: e.mse e.pos_us) < 0
 			# (what's there isn't: it's seeking until it comes)
@@ -468,6 +505,9 @@ phi.PageMedia:Library
 	# where it is now, in microseconds
 	[Now: ptr<Page> p: 0; ptr<PageMediaEl> e: 0; : i64]
 		if e.paused or e.ended or e.stalled or e.seeking return e.pos_us;
+		# (told to play before anything has come: its clock hasn't started, and it's where it was.
+		# It said the page's whole age, 168 s on a page that old, until its file arrived.)
+		if e.m is 0 return e.pos_us;
 		i64 t: e.pos_us;
 		if e.audible
 			int dev_rate: (p.host.audio_rate: p);
@@ -717,6 +757,12 @@ phi.PageMedia:Library
 			if e.m is not 0 and e.m.has_video
 				vw is e.m.width;
 				vh is e.m.height;
+				# (the picture showing, once there's one: a Media Source that has changed quality
+				# has several sizes, and the element's is the one it's at)
+				if e.pic is not 0 and e.pic_w > 0
+					vw is e.pic_w;
+					vh is e.pic_h;
+				;;
 			;;
 			call Js.ArrayPush: a (JsV.Int: vw);
 			call Js.ArrayPush: a (JsV.Int: vh);
@@ -774,6 +820,7 @@ phi.PageMedia:Library
 			if v > 0.0 and v is not e.rate
 				e.pos_us is (Now: p e);
 				e.rate is v;
+				call Note: p NOTE_RATE e.mse 0 e.node 0 as ptr<u8> 0 as ptr<u8> 0 v 0.0;
 				if not e.paused and e.m is not 0
 					call Start: p e;
 				;;
@@ -815,7 +862,6 @@ phi.PageMedia:Library
 			e.duration is s.duration;
 			if m.has_video
 				call VOpen: e m;
-				e.vsetup is m.vsetup;
 			;;
 			m.achanged is 0xFFFFFFFF;
 			m.vchanged is 0xFFFFFFFF;
@@ -834,11 +880,13 @@ phi.PageMedia:Library
 			e.duration_due is false;
 			call Page.FireNode: p e.node 'durationchange';
 		;;
-		if m.has_video and (e.vdec is 0 or m.vsetup is not e.vsetup)
-			# (another setup: another decoder, from the key frame before now)
-			call VClose: e;
+		# (Another initialization segment, a quality changed, needs nothing done here: its packets
+		# say they're of another setup, and the decoder is set up for it when it reaches them, after
+		# the ones before, which are of the setup they came with: MdVideo.Decode, and TPictures for a
+		# decoder on the worker's thread. Making a new decoder for the newest setup at once, as this
+		# did, decoded what was still to play of the old quality with the new one's setup: green.)
+		if m.has_video and e.vdec is 0
 			call VOpen: e m;
-			e.vsetup is m.vsetup;
 			m.vchanged is 0;
 		;;
 		i64 t: (Now: p e);
@@ -903,7 +951,7 @@ phi.PageMedia:Library
 			;;
 			if not e.autoplay_done and (Dom.AttrValue: e.node 'autoplay') is not 0
 				e.autoplay_done is true;
-				if e.muted or not m.has_audio
+				if e.muted or not m.has_audio or p.autoplay_ok
 					call Play: p e;
 				;;
 			;;
@@ -1019,13 +1067,29 @@ phi.PageMedia:Library
 				return;
 			;;
 			ptr<MdPacket> pk: m.vpackets + e.vnext * sizeof MdPacket;
+			int got: (v.Decode: pk);
+			if got is MdVideo.AGAIN
+				# (a packet of another setup: the last pictures of the one before are shown first)
+				continue;
+			;;
 			e.vnext++;
-			if (v.Decode: pk) < 0
-				# (a broken packet: the rest of the video is passed over)
-				e.vnext is m.vcount;
+			if got < 0
+				# (a packet that can't be decoded: on from the next key frame, which needs nothing
+				# before it)
+				call v.Reset;
+				e.vnext is (NextKey: m e.vnext);
 			;;
 		;;
 	[end]
+
+	# the first key frame at k or after it in m's video packets (m.vcount if there's none)
+	[NextKey: ptr<MdMedia> m: 0; u32 k: 0; : u32]
+		while k < m.vcount
+			ptr<MdPacket> pk: m.vpackets + k * sizeof MdPacket;
+			if (pk.flags & MdMedia.KEY) is not 0 return k;
+			k++;
+		;;
+	[end: m.vcount]
 
 	# the picture taken from the decoder becomes the element's
 	[Show: ptr<Page> p: 0; ptr<PageMediaEl> e: 0; ptr<MdVideo> v: 0;]
@@ -1063,6 +1127,7 @@ phi.PageMedia:Library
 		;;
 		if e.vjob is not 0
 			call PageVideo.Restart: e.vjob;
+			e.vcfg is 0;
 		;;
 		else
 			call e.vdec.Reset;
@@ -1077,6 +1142,7 @@ phi.PageMedia:Library
 	# e's decoder, for m's video: on the worker's thread if there is one
 	[VOpen: ptr<PageMediaEl> e: 0; ptr<MdMedia> m: 0;]
 		e.vjob is 0;
+		e.vcfg is 0;
 		if threads
 			e.vjob is (PageVideo.Open: m);
 			e.vdec is 0;
@@ -1122,8 +1188,13 @@ phi.PageMedia:Library
 		# (a RESET that hasn't gone yet goes before any packet)
 		if not (PageVideo.Pending: j) return;
 		if (PageVideo.Failed: j)
-			# (a broken packet: the rest of the video is passed over)
-			e.vnext is m.vcount;
+			# (a packet that couldn't be decoded: on from the next key frame that hasn't been given,
+			# which needs nothing before it)
+			call PageVideo.Restart: j;
+			e.vcfg is 0;
+			e.vnext is (NextKey: m e.vnext);
+			e.vflushed is false;
+			if not (PageVideo.Pending: j) return;
 		;;
 		if e.pic is not 0 and e.vnext < m.vcount
 			ptr<MdPacket> first: m.vpackets + e.vnext * sizeof MdPacket;
@@ -1142,6 +1213,7 @@ phi.PageMedia:Library
 				;;
 				if key is not 0xFFFFFFFF
 					call PageVideo.Restart: j;
+					e.vcfg is 0;
 					e.vnext is key;
 					e.vflushed is false;
 					if not (PageVideo.Pending: j) return;
@@ -1150,6 +1222,15 @@ phi.PageMedia:Library
 		;;
 		while e.vnext < m.vcount
 			ptr<MdPacket> pk: m.vpackets + e.vnext * sizeof MdPacket;
+			# (a packet of another setup than the last given: the setup goes first, a copy, as the
+			# worker's decoder has no way to the media's own)
+			int s: (MdMedia.SetupOf: pk.flags);
+			if s is not 0 and s is not e.vcfg and s <= m.v_setup_n
+				if not (PageVideo.Give: j PageVideo.CONFIG m.v_setups:(s - 1) m.v_setup_len:(s - 1) 0 0)
+					break;
+				;;
+				e.vcfg is s;
+			;;
 			if not (PageVideo.Give: j PageVideo.DECODE m.data + pk.pos pk.size pk.us pk.flags)
 				break;
 			;;

@@ -25,6 +25,7 @@ phi.TestMedia:Library
 		call Vp8;
 		call H264;
 		call Fragmented;
+		call Switched;
 		call H264Cavlc;
 		call Mp3;
 		call Against: 'vorbis' 'tests/media/philosophy.oga' 'tests/media/philosophy.ref.raw';
@@ -219,6 +220,16 @@ phi.TestMedia:Library
 		u32 rlen: 0;
 		ptr<u8> crcs: (Load: 'tests/media/flower.h264.crcs' addr rlen);
 		call Pictures: 'fragmented h264' m crcs rlen;
+		# and the video's file by itself, opened as a file is (a Media Source's bytes kept, or a DASH
+		# download)
+		ptr<MdMedia> alone: (MdSource.OpenFile: vbytes vlen);
+		if alone is 0
+			log 'fragmented, as a file: ' MdMedia.error '\n';
+			exit 1;
+		;;
+		log 'fragmented, opened as a file: ' alone.vcount ' video packets, ' alone.duration_us / 1000 ' ms\n';
+		call Pictures: 'the file\'s h264' alone crcs rlen;
+		call MdMedia.Close: alone;
 		# the sound, against the whole file's
 		u32 len: 0;
 		ptr<u8> data: (Load: 'tests/media/flower.mp4' addr len);
@@ -269,6 +280,150 @@ phi.TestMedia:Library
 		call MdSource.Free: sa;
 		call MdMedia.Close: m;
 	[end]
+
+	# A change of quality, as a Media Source player makes one (YouTube begins low and goes up): the
+	# first three seconds small (flower.low.video.mp4: flower.mp4 made 224x126 at 15 pictures a
+	# second by macOS's avconvert, then fragmented), then another initialization segment and the
+	# full size's second segment, from 3 s on. Each packet is decoded with the setup it came with:
+	# the small pictures as the small file's reference, then the big ones as the big file's. And
+	# once more from the start, as after a seek back: the decoder is set up for the big one by then.
+	# (With only the newest setup kept, the small ones were decoded as the big: nothing of them.)
+	[Switched]
+		u32 llen: 0;
+		ptr<u8> low: (Load: 'tests/media/flower.low.video.mp4' addr llen);
+		u32 blen: 0;
+		ptr<u8> big: (Load: 'tests/media/flower.video.mp4' addr blen);
+		u32 lrlen: 0;
+		ptr<u8> lcrcs: (Load: 'tests/media/flower.low.h264.crcs' addr lrlen);
+		u32 brlen: 0;
+		ptr<u8> bcrcs: (Load: 'tests/media/flower.h264.crcs' addr brlen);
+		ptr<MdMedia> m: (MdSource.Media);
+		ptr<MdSource> s: (MdSource.New: m);
+		# the small one's setup and its first three segments; the big one's setup, and its second
+		# segment on
+		u32 cut: (Moof: low llen 3);
+		u32 b0: (Moof: big blen 0);
+		u32 b1: (Moof: big blen 1);
+		if not (s.Append: low cut) or not (s.Append: big b0) or not (s.Append: big + b1 blen - b1)
+			log 'switched: ' MdMedia.error '\n';
+			exit 1;
+		;;
+		int small: 0;
+		while u32 qi: 0; qi < m.vcount; qi++;
+			ptr<MdPacket> q: m.vpackets + qi * sizeof MdPacket;
+			if (MdMedia.SetupOf: q.flags) is 1
+				small++;
+			;;
+		;;
+		log 'switched: ' m.vcount ' video packets, ' small ' of the first of ' m.v_setup_n ' setups; video has ';
+		call Times: s;
+		log '\n';
+		ptr<MdVideo> v: (MdVideo.Open: m);
+		if v is 0
+			log 'switched: ' MdMedia.error '\n';
+			exit 1;
+		;;
+		while int pass: 0; pass < 2; pass++;
+			int small_shown: 0;
+			int small_same: 0;
+			int big_shown: 0;
+			int big_same: 0;
+			int small_w: 0;
+			int small_h: 0;
+			u32 at_low: 0;
+			# (the big one's reference from its 90th picture: the second segment's first)
+			u32 at_big: 0;
+			u32 skip_y: 0;
+			u32 skip_uv: 0;
+			while int i: 0; i < 90; i++;
+				call at_big is Line: bcrcs brlen at_big addr skip_y addr skip_uv;
+			;;
+			u32 k: 0;
+			bln flushed: false;
+			while true
+				while (v.Peek)
+					call v.Take;
+					u32 cy: 0;
+					while int y: 0; y < v.h; y++;
+						call cy is Crc32.Add: cy v.out_y + y * v.ys v.w as u32;
+					;;
+					u32 cuv: 0;
+					int cw: (v.w + 1) >> 1;
+					int ch: (v.h + 1) >> 1;
+					while int y: 0; y < ch; y++;
+						call cuv is Crc32.Add: cuv v.out_u + y * v.uvs cw as u32;
+					;;
+					while int y: 0; y < ch; y++;
+						call cuv is Crc32.Add: cuv v.out_v + y * v.uvs cw as u32;
+					;;
+					u32 ry: 0;
+					u32 ruv: 0;
+					if v.w < 960
+						call at_low is Line: lcrcs lrlen at_low addr ry addr ruv;
+						small_shown++;
+						small_w is v.w;
+						small_h is v.h;
+						if ry is cy and ruv is cuv
+							small_same++;
+						;;
+					;;
+					else
+						call at_big is Line: bcrcs brlen at_big addr ry addr ruv;
+						big_shown++;
+						if ry is cy and ruv is cuv
+							big_same++;
+						;;
+					;;
+				;;
+				if k >= m.vcount
+					if flushed
+						break;
+					;;
+					call v.Flush;
+					flushed is true;
+					continue;
+				;;
+				ptr<MdPacket> p: m.vpackets + k * sizeof MdPacket;
+				int r: (v.Decode: p);
+				if r is MdVideo.AGAIN
+					# (the big one's first packet: the small pictures still waiting are taken first)
+					continue;
+				;;
+				k++;
+				if r < 0
+					log 'switched: packet ' k ': ' MdMedia.error '\n';
+					exit 1;
+				;;
+			;;
+			if pass is 0
+				log 'switched h264: ';
+			;;
+			else
+				log 'and again from the start: ';
+			;;
+			log small_same ' of ' small_shown ' small frames as their reference (' small_w 'x' small_h '), ' big_same ' of ' big_shown ' big ones as theirs (' v.w 'x' v.h ')\n';
+			call v.Reset;
+		;;
+		call MdVideo.Free: v;
+		call MdSource.Free: s;
+		call MdMedia.Close: m;
+	[end]
+
+	# where the moof numbered which (from 0) begins in a fragmented MP4's bytes (n if there's none)
+	[Moof: ptr<u8> d: 0; u32 n: 0; int which: 0; : u32]
+		u32 pos: 0;
+		while pos + 8 <= n
+			u32 size: (MdSource.Be32: d + pos);
+			if size < 8
+				break;
+			;;
+			if (MdSource.Is: d + pos + 4 'moof')
+				if which is 0 return pos;
+				which--;
+			;;
+			pos++ size;
+		;;
+	[end: n]
 
 	# a source's times, as "0 ms to 5000 ms, ..."
 	[Times: ptr<MdSource> s: 0;]

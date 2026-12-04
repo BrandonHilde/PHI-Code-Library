@@ -305,12 +305,19 @@ phi.PageMse:Library
 			;;
 			buffers:buffer_count is b;
 			buffer_count++;
+			# (the host is told its type, as the page gave it)
+			WlBuf bt;
+			call Js.TextOf: a2 addr bt;
+			call bt.AddZ: '';
+			call PageMedia.Note: p PageMedia.NOTE_BUFFER id b.id s.el bt.data 0 as ptr<u8> 0 0.0 0.0;
+			call bt.Free;
 			return (JsV.Int: b.id);
 		;;
 		if what is 3
 			ptr<PageMseSource> s: (Source: id);
 			if s is not 0
 				s.state is ENDED;
+				call PageMedia.Note: p PageMedia.NOTE_END id 0 s.el 0 as ptr<u8> 0 as ptr<u8> 0 0.0 0.0;
 			;;
 			return JsV.UNDEF;
 		;;
@@ -361,6 +368,7 @@ phi.PageMse:Library
 			ptr<PageMseSource> s: (Source: id);
 			if s is 0 return JsV.UNDEF;
 			s.duration is (JsOps.ToNumber: a2);
+			call PageMedia.Note: p PageMedia.NOTE_DURATION id 0 s.el 0 as ptr<u8> 0 as ptr<u8> 0 s.duration 0.0;
 			if s.el is not 0
 				call PageMedia.SourceDuration: p s.el s.duration;
 			;;
@@ -373,8 +381,14 @@ phi.PageMse:Library
 		if b is 0 return JsV.UNDEF;
 		if what is 4
 			if not (JsV.IsObj: a2) or not (JsTyped.IsBuffer: a2) return (JsV.Bool: false);
-			bln ok: (b.s.Append: (JsTyped.BytesOf: a2) (JsTyped.BytesLen: a2) as u32);
 			ptr<PageMseSource> s: (Source: b.source);
+			# (the host is told first: what it's given is what the page gave, whether or not it plays)
+			ptr<DomNode> its: 0;
+			if s is not 0
+				its is s.el;
+			;;
+			call PageMedia.Note: p PageMedia.NOTE_APPEND b.source b.id its 0 as ptr<u8> (JsTyped.BytesOf: a2) (JsTyped.BytesLen: a2) as u32 0.0 0.0;
+			bln ok: (b.s.Append: (JsTyped.BytesOf: a2) (JsTyped.BytesLen: a2) as u32);
 			if ok and s is not 0 and s.duration is not s.duration and b.s.has_init
 				# (the first initialization segment says how long it is; if it doesn't, it's not known)
 				s.duration is 1.0 / 0.0;
@@ -404,11 +418,13 @@ phi.PageMse:Library
 			f64 v: (JsOps.ToNumber: a2);
 			if v is v
 				b.s.offset_us is (v * 1000000.0) as i64;
+				call PageMedia.Note: p PageMedia.NOTE_OFFSET b.source b.id 0 as ptr<DomNode> 0 as ptr<u8> 0 as ptr<u8> 0 v 0.0;
 			;;
 			return JsV.UNDEF;
 		;;
 		if what is 7
 			call b.s.Abort;
+			call PageMedia.Note: p PageMedia.NOTE_ABORT b.source b.id 0 as ptr<DomNode> 0 as ptr<u8> 0 as ptr<u8> 0 0.0 0.0;
 			return JsV.UNDEF;
 		;;
 		if what is 8
@@ -423,6 +439,7 @@ phi.PageMse:Library
 				to_us is (to * 1000000.0) as i64;
 			;;
 			call b.s.Remove: from_us to_us;
+			call PageMedia.Note: p PageMedia.NOTE_REMOVE b.source b.id 0 as ptr<DomNode> 0 as ptr<u8> 0 as ptr<u8> 0 from to;
 			ptr<PageMseSource> s: (Source: b.source);
 			if s is not 0 and s.el is not 0
 				call PageMedia.Grown: p s.el;
@@ -436,6 +453,7 @@ phi.PageMse:Library
 					at_ is i;
 				;;
 			;;
+			call PageMedia.Note: p PageMedia.NOTE_DROP b.source b.id 0 as ptr<DomNode> 0 as ptr<u8> 0 as ptr<u8> 0 0.0 0.0;
 			call MdSource.Free: b.s;
 			free b;
 			while int i: at_; i + 1 < buffer_count; i++;

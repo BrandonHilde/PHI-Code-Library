@@ -1,0 +1,52 @@
+<!doctype html><meta charset=utf-8><title>switch</title>
+<!-- A Media Source that changes quality while it plays, as YouTube's does: the first three seconds
+     small (medialib's tests/media/flower.low.video.mp4, 224x128), given at once and played; then,
+     a second and a half in, another initialization segment and the full size's second segment
+     (flower.video.mp4, 960x540, from 3 s on). The small pictures still to play are of the setup
+     they came with. test_page_switch.phi looks at the element's picture as it goes. -->
+<video id=v muted></video>
+<script>
+function L(s) { console.log(s); }
+function R(r) { var s = []; for (var i = 0; i < r.length; i++) s.push(r.start(i).toFixed(2) + "-" + r.end(i).toFixed(2)); return "[" + s.join(" ") + "]"; }
+// where each moof of a fragmented MP4 begins
+function moofs(buf) {
+  var d = new DataView(buf), at = 0, out = [];
+  while (at + 8 <= buf.byteLength) {
+    var size = d.getUint32(at);
+    if (size < 8) break;
+    if (d.getUint32(at + 4) === 0x6d6f6f66) out.push(at);
+    at += size;
+  }
+  return out;
+}
+function append(sb, bytes) {
+  return new Promise(function (done) {
+    sb.addEventListener("updateend", function ended() { sb.removeEventListener("updateend", ended); done(); });
+    sb.appendBuffer(bytes);
+  });
+}
+var v = document.getElementById("v"), ms = new MediaSource();
+// (an element told to play before it has anything: its time stays where it was)
+var idle = document.createElement("video");
+var asked = idle.play();
+if (asked && asked.catch) asked.catch(function () {});
+ms.addEventListener("sourceopen", function () {
+  var sb = ms.addSourceBuffer('video/mp4; codecs="avc1.64001f"');
+  Promise.all([fetch("media/flower.low.video.mp4").then(function (r) { return r.arrayBuffer(); }),
+    fetch("media/flower.video.mp4").then(function (r) { return r.arrayBuffer(); })]).then(async function (b) {
+    var low = b[0], big = b[1], lm = moofs(low), bm = moofs(big);
+    await append(sb, low.slice(0, lm[3]));
+    L("the small one: buffered " + R(sb.buffered) + ", " + v.videoWidth + "x" + v.videoHeight);
+    v.play();
+    setTimeout(async function () {
+      await append(sb, big.slice(0, bm[0]));
+      await append(sb, big.slice(bm[1]));
+      ms.endOfStream();
+      L("the big one came at " + v.currentTime.toFixed(1) + " s: buffered " + R(sb.buffered) + ", showing " + v.videoWidth + "x" + v.videoHeight);
+      L("an element with nothing to play, told to play a second and a half ago, is at " + idle.currentTime.toFixed(1) + " s");
+    }, 1500);
+  });
+});
+v.addEventListener("ended", function () { L("ended at " + v.currentTime.toFixed(1) + " s, showing " + v.videoWidth + "x" + v.videoHeight); });
+v.src = URL.createObjectURL(ms);
+</script>

@@ -45,6 +45,7 @@ struct.MdSource
 	u32 def_size[2];
 	u32 def_flags[2];
 	u64 next_dts[2];            # where the last segment ended, for one with no tfdt
+	u32 vstamp;                 # which of the media's video setups its video packets are of (MdMedia.SetupOf)
 	# what it has: each track's times, and the source's (where its tracks all have them)
 	int tranges[2];
 	i64 tstarts[64];            # (track t's i-th at t * 32 + i)
@@ -303,6 +304,17 @@ struct.MdSource
 		if not audio and not MdMp4.video return true;
 		int t: (TrackOf: id);
 		if t < 0
+			# (the track of its kind an earlier initialization segment had, under another number:
+			# another quality's file may number its one track differently, and it's still the
+			# source's video, or its sound)
+			while int k: 0; k < tracks; k++;
+				if track_audio:k is audio and t < 0
+					t is k;
+					track_id:k is id;
+				;;
+			;;
+		;;
+		if t < 0
 			if tracks >= 2 return true;
 			t is tracks;
 			tracks++;
@@ -350,19 +362,58 @@ struct.MdSource
 			;;
 			return true;
 		;;
-		bln other: (m.has_video and (m.v_priv_len is not MdMp4.cfg_len or m.vcodec is not MdMp4.codec or m.width is not MdMp4.width or m.height is not MdMp4.height));
-		if m.has_video and not other and setup is not 0 and m.v_priv is not 0
-			other is not (MdSource.Same: m.v_priv setup MdMp4.cfg_len);
+		# Which of the media's setups this is: one it has had (a player going back to a quality it
+		# played before), or another. They're all kept: packets of an earlier one are still to be
+		# played with it. (Decoding them with the newest gave pictures of nothing, green, until
+		# what was appended after it came up: the first seconds of a video that began at one
+		# quality and went on at another.)
+		int which: -1;
+		while int i: 0; i < m.v_setup_n; i++;
+			if m.v_setup_len:i is MdMp4.cfg_len and m.v_setup_w:i is MdMp4.width and m.v_setup_h:i is MdMp4.height
+				if MdMp4.cfg_len is 0 or (MdSource.Same: m.v_setups:i setup MdMp4.cfg_len)
+					which is i;
+					break;
+				;;
+			;;
 		;;
-		if m.v_priv_own is not 0
-			free m.v_priv_own;
+		if m.has_video and m.vcodec is not MdMp4.codec
+			if setup is not 0
+				free setup;
+			;;
+			return (MdSource.Fail: 'a video codec other than the one before');
 		;;
-		m.v_priv_own is setup;
-		m.v_priv is setup;
+		if which >= 0
+			if setup is not 0
+				free setup;
+			;;
+		;;
+		else
+			if m.v_setup_n >= MdMedia.MOST_SETUPS
+				if setup is not 0
+					free setup;
+				;;
+				return (MdSource.Fail: 'more video setups than medialib keeps');
+			;;
+			if setup is 0
+				# (a codec with none: a byte to stand for it, so the place isn't empty)
+				setup is new u8[1];
+				if setup is 0 return (MdSource.Fail: 'out of memory for the media');
+				setup:0 is 0;
+			;;
+			which is m.v_setup_n;
+			m.v_setups:which is setup;
+			m.v_setup_len:which is MdMp4.cfg_len;
+			m.v_setup_w:which is MdMp4.width;
+			m.v_setup_h:which is MdMp4.height;
+			m.v_setup_n++;
+		;;
+		bln other: (m.has_video and m.v_priv is not m.v_setups:which);
+		m.v_priv is m.v_setups:which;
 		m.v_priv_len is MdMp4.cfg_len;
 		m.vcodec is MdMp4.codec;
 		m.width is MdMp4.width;
 		m.height is MdMp4.height;
+		vstamp is (which + 1) as u32;
 		if other
 			m.vsetup++;
 		;;
@@ -534,6 +585,9 @@ struct.MdSource
 					u32 kflags: 0;
 					if audio or (sf & 0x10000) is 0
 						kflags is MdMedia.KEY;
+					;;
+					if not audio
+						kflags is kflags | (vstamp << MdMedia.SETUP_SHIFT);
 					;;
 					if not (Put: at_ + data ss us kflags)
 						return (MdSource.FailAt: 'out of memory for the packets');
@@ -882,6 +936,57 @@ phi.MdSource:Library
 		m.achanged is 0xFFFFFFFF;
 		m.vchanged is 0xFFFFFFFF;
 	[end: m]
+
+	# A media file's bytes opened, whichever way it's laid out: MdMedia.Open, or for a fragmented MP4
+	# (moofs: what a Media Source is given, kept as one file, or what a DASH download is) a Media
+	# Source's MdMedia that the whole file has been appended to. 0 if it can't be read
+	# (MdMedia.error). Unlike MdMedia.Open's, a fragmented file's bytes are copied: only for the
+	# other kinds must they stay.
+	[OpenFile: ptr<u8> data: 0; u32 length: 0; : ptr<MdMedia>]
+		if not (Fragmented: data length) return (MdMedia.Open: data length);
+		ptr<MdMedia> m: (Media);
+		if m is 0 return 0 as ptr<MdMedia>;
+		ptr<MdSource> s: (New: m);
+		if s is 0
+			call MdMedia.Close: m;
+			return 0 as ptr<MdMedia>;
+		;;
+		bln ok: (s.Append: data length);
+		if ok and not m.has_audio and not m.has_video
+			ok is (Fail: 'a fragmented MP4 with no track medialib plays');
+		;;
+		if ok and m.duration_us <= 0 and s.ranges > 0
+			# (an initialization segment that doesn't say how long it all is: as long as what's there)
+			m.duration_us is s.ends:(s.ranges - 1);
+		;;
+		call Free: s;
+		if not ok
+			call MdMedia.Close: m;
+			return 0 as ptr<MdMedia>;
+		;;
+		m.growing is false;
+		m.achanged is 0xFFFFFFFF;
+		m.vchanged is 0xFFFFFFFF;
+	[end: m]
+
+	# whether the bytes are an MP4 with a moof among its boxes
+	[Fragmented: ptr<u8> d: 0; u32 n: 0; : bln]
+		if n < 12 return false;
+		if not (Is: d + 4 'ftyp') and not (Is: d + 4 'styp') and not (Is: d + 4 'moov') and not (Is: d + 4 'moof') return false;
+		u32 pos: 0;
+		int seen: 0;
+		while pos + 8 <= n and seen < 64
+			u64 size: (Be32: d + pos) as u64;
+			if size is 1
+				if pos + 16 > n return false;
+				size is (Be64: d + pos + 8);
+			;;
+			if (Is: d + pos + 4 'moof') return true;
+			if size < 8 or pos as u64 + size > n as u64 return false;
+			pos++ size as u32;
+			seen++;
+		;;
+	[end: false]
 
 	[New: ptr<MdMedia> m: 0; : ptr<MdSource>]
 		ptr<MdSource> s: new MdSource;

@@ -62,6 +62,7 @@ phi.PageVideo:Library
 	const int DECODE: 1;
 	const int FLUSH: 2;
 	const int RESET: 3;
+	const int CONFIG: 4;        # another setup for the packets after it (its bytes: an MP4's avcC)
 	const int MOST: 32;
 
 	lock vq;
@@ -123,12 +124,13 @@ phi.PageVideo:Library
 		;;
 	[end: room]
 
-	# a packet (its bytes copied: data, size, when it's shown, its flags) for the worker to decode;
-	# FLUSH and RESET take none. False if there's no room or no memory.
+	# a packet (its bytes copied: data, size, when it's shown, its flags) for the worker to decode, or
+	# a setup (CONFIG: its bytes copied); FLUSH and RESET take none. False if there's no room or no
+	# memory.
 	[Give: ptr<PageVJob> j: 0; int cmd: 0; ptr<u8> data: 0; u32 size: 0; i64 us: 0; u32 flags: 0; : bln]
 		if not (Room: j) return false;
 		ptr<u8> copy: 0;
-		if cmd is DECODE
+		if cmd is DECODE or cmd is CONFIG
 			copy is new u8[size + 64];
 			if copy is 0 return false;
 			call Mem.Copy: copy data size;
@@ -309,6 +311,11 @@ phi.PageVideo:Library
 			;;
 			elif cmd is FLUSH
 				call v.Flush;
+			;;
+			elif cmd is CONFIG
+				# (false while pictures of the setup before are still to go out: they go, above, the
+				# next time round, and it's asked again)
+				if not (v.Setup: j.in_data:at_ j.in_size:at_) return true;
 			;;
 		;;
 		if j.in_data:at_ is not 0

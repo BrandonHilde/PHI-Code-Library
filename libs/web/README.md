@@ -81,6 +81,21 @@ moment when it gives false), has every video decoded there (`page/vthread.phi`):
 only hands it packets and takes its pictures. Without it, videos are decoded on the page's thread
 in `Page.Frame`, the same pictures every run, as the tests need.
 
+**A Media Source that changes quality** (2026-12-04) plays each picture with the setup it came
+with: the SourceBuffer's next initialization segment is another setup in medialib's list, and the
+decoder is set up for it when playing reaches its packets, on either thread, not when it arrives
+(what was still to play of the old quality came out green). `video.videoWidth` and `videoHeight`
+are the picture showing. `test_page_switch` plays such a change.
+
+**What a page's media are given, for a host that keeps it** (`PageHost.media_note`, 2026-12-04):
+each SourceBuffer made, every append to one (its bytes, good during the call), `timestampOffset`,
+`remove`, `abort`, the duration, `endOfStream`, a media file that came for an element, and the
+element's play, pause, seeks and rate, as a `PageMediaNote` (`PageMedia.NOTE_*`). PHI OS's browser
+writes them down and plays the last videos again from them (its `brw/record.phi`). A media file
+may be a fragmented MP4 kept as one file. And `Page.autoplay_ok`, the host's, lets an `autoplay`
+video with sound start by itself (a video the user opened by its address); without it only a
+muted or a silent one does.
+
 **What changed, for a host that paints and lays out only that.** With `CssEngine.keep_changed` on,
 the style engine lists each element whose computed style came out different
 (`changed_list`, `changed_n`; `changed_over` when there were more than `CssCascade.CHANGED_MOST`);

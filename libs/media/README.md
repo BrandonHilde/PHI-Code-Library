@@ -58,6 +58,15 @@ into a video source and a sound source (`tools/media/fragment_mp4.py`) in pieces
 boxes, the two in turn: every picture is the whole file's reference's, every sound sample the whole
 file's. Not yet: the store keeps what's removed; WebM sources.
 
+A source's video may change setup as it goes (another initialization segment: a player changing
+quality). Every setup is kept (`m.v_setups`), each video packet's flags say which is its
+(`MdMedia.SetupOf`), and `MdVideo.Decode` sets the decoder up again when it reaches a packet of
+another, once the pictures of the one before have been taken (it answers `MdVideo.AGAIN` until
+then). `test_media` plays three seconds at 224x128 (`flower.low.video.mp4`, made from `flower.mp4`
+by macOS's `avconvert -p PresetLowQuality` and `tools/media/fragment_mp4.py`) and the rest at
+960x540 through one source, every picture against a browser's decoder's, and again from the start
+after a `Reset`. A fragmented MP4 kept as one file opens with `MdSource.OpenFile`.
+
 ## API
 
 | Name | What it is |
@@ -73,12 +82,15 @@ file's. Not yet: the store keeps what's removed; WebM sources.
 | `d.Decode: frame length` → | 1: a picture (`d.out_y`, `out_u`, `out_v`, rows `d.ys` and `d.uvs` apart, `d.w` by `d.h`); 0: a frame not to show; -1: `MdVp8.error` says why |
 | `d.ToArgb: pixels` | The picture as `0xAARRGGBB` (BT.601, as libwebp converts) |
 | `MdVideo.Open: m` → / `MdVideo.Free: v` | A decoder for `m`'s video, whatever its codec (VP8, H.264), or 0 (`MdMedia.error`) |
-| `v.Decode: packet` → | A packet of `m.vpackets`, in order: how many pictures are ready, or -1 |
+| `v.Decode: packet` → | A packet of `m.vpackets`, in order: how many pictures are ready, or -1, or `MdVideo.AGAIN`: the packet's of another setup than the last (a Media Source that changed quality) and pictures of the one before are still to take; take them and give it again |
+| `v.Setup: avcc n` → | Another setup for the packets from now on, for a caller that has no `m.v_setups` (a decoder fed copies of packets on another thread): false while pictures of the one before are still to take |
 | `v.Peek` → / `v.Take` → | Whether a picture is ready (shown at `v.ahead_us`); taking it: `v.out_y`, `out_u`, `out_v`, rows `v.ys` and `v.uvs` apart, `v.w` by `v.h`, shown at `v.us`, good until the next `Decode`. Pictures come in the order they're shown |
-| `v.Flush` / `v.Reset` | After the last packet (what the decoder holds back is ready) / before a seek (it goes on from a key frame) |
+| `v.Flush` / `v.Reset` | After the last packet (what the decoder holds back is ready) / before a seek (it goes on from a key frame; a stream that stopped at a packet it couldn't decode starts again too) |
 | `v.ToArgb: pixels` | The picture taken as `0xAARRGGBB`, by the stream's colours (BT.709 or BT.601, video or full range) |
 | `MdSource.Media` → | An `MdMedia` for Media Source: nothing in it until its sources have had bytes. Its packets are in a store that grows (`m.data` moves: keep places, not pointers); `m.achanged` and `m.vchanged` are the first sound and video packets put in or taken out since a player last set them to `0xFFFFFFFF`, and `m.vsetup` goes up when the video's setup changes |
 | `MdSource.New: m` → / `MdSource.Free: s` | One source of `m`'s bytes (a SourceBuffer): fragmented MP4 |
+| `MdSource.OpenFile: bytes length` → | A media file opened whichever way it's laid out: `MdMedia.Open`, or for a fragmented MP4 (what a Media Source was given, kept as one file; a DASH download) an `MdMedia` the whole file was appended to (its bytes copied) |
+| `MdMedia.SetupOf: packet.flags` → | Which of `m.v_setups` a video packet is of (1 for the first; 0 in a whole file, which has only `m.v_priv`) |
 | `s.Append: bytes n` → | Bytes that came, in any pieces: whole initialization segments (`moov`) and media segments (`moof` and its `mdat`) are taken as they're done; false if they can't be played (`MdMedia.error`). A segment for times already there takes their place |
 | `s.ranges`, `s.starts:i`, `s.ends:i` | What it has, in microseconds, in order (SourceBuffer.buffered) |
 | `s.Remove: from_us to_us` / `s.Abort` / `s.offset_us` | SourceBuffer's `remove` (video's on to its next key frame), `abort` (a part segment goes), `timestampOffset` |

@@ -1,0 +1,256 @@
+# A Media Source that changes quality while it plays (tests/page/mse/switch.html: three seconds of
+# 224x128, then, a second and a half in, another initialization segment and 960x540 from 3 s on),
+# played by page/media.phi: once decoding on the page's own thread, and once as a host with a
+# decoding thread has it (PageMedia.threads, with PageVideo.Work called here in turn, so it's the
+# same every run). At four times the element's picture is looked at: its size, and whether it's
+# the picture the same packets give when they're decoded by themselves, each with the setup it came
+# with (medialib's test has those against a browser's decoder). With only the newest setup kept,
+# the small pictures still to play when the big one's setup came were decoded as the big one's:
+# green, until the big ones began. And what the host was told as it went (PageHost.media_note),
+# which a browser keeps to play the video again.
+use weblib;
+use memory.mem;
+
+phi.TestPageSwitch:Library
+{
+	f64 now: 1700000000000.0;
+	int told_buffers: 0;
+	int told_appends: 0;
+	u32 told_bytes: 0;
+	int told_plays: 0;
+	int told_ends: 0;
+	# the two files, for decoding by themselves
+	ptr<u8> low: 0;
+	u32 low_n: 0;
+	ptr<u8> big: 0;
+	u32 big_n: 0;
+
+	# (what was the program's main code: suite.phi calls it)
+	[SuiteMain]
+		call Weblib.Start: 900000;
+		call Js.SetClockHook: addr Clock;
+		call low is File: '../media/tests/media/flower.low.video.mp4' addr low_n;
+		call big is File: '../media/tests/media/flower.video.mp4' addr big_n;
+		log 'decoding on the page\'s thread\n';
+		call Play: false;
+		log 'decoding on a thread of its own\n';
+		call Play: true;
+		PageMedia.threads is false;
+	[end]
+
+	[Play: bln threads: false;]
+		PageMedia.threads is threads;
+		told_buffers is 0;
+		told_appends is 0;
+		told_bytes is 0;
+		told_plays is 0;
+		told_ends is 0;
+		PageHost host;
+		host.logger is addr Print;
+		host.load is addr Load;
+		host.load_now is addr LoadNow;
+		host.media_note is addr Told;
+		int size: (OS.FileSize: 'tests/page/mse/switch.html');
+		ptr<u8> html: new u8[size + 1];
+		int got: (OS.ReadFile: 'tests/page/mse/switch.html' html size);
+		ptr<Page> page: (Page.New: addr host 800.0 600.0);
+		call Page.Load: page html got as u32 'http://test.example/tests/page/mse/switch.html';
+		# six seconds of the page's life, 10 ms at a time (the video plays in five)
+		while int ms: 0; ms <= 6000; ms is ms + 10;
+			now is 1700000000000.0 + ms as f64;
+			call Page.Tick: page ms as f64;
+			call Page.Frame: page ms as f64;      # (media are pumped each frame, as a host does)
+			if threads
+				# (the decoding thread's work, here: all there is to do this turn)
+				int steps: 0;
+				while steps < 200 and (PageVideo.Work)
+					steps++;
+				;;
+			;;
+			if ms is 1000 or ms is 2500 or ms is 4000 or ms is 4900
+				call Look: page ms;
+			;;
+		;;
+		log 'the host was told of ' told_buffers ' buffer, ' told_appends ' appends (' told_bytes ' bytes), ' told_plays ' play, ' told_ends ' end\n';
+		call Page.Free: page;
+		free html;
+		if threads
+			# (the thread frees what the page let go of)
+			int more: 0;
+			while more < 200 and (PageVideo.Work)
+				more++;
+			;;
+		;;
+	[end]
+
+	# the element's picture now: its size, and whether it's what its packets give by themselves
+	[Look: ptr<Page> page: 0; int ms: 0;]
+		if PageMedia.owner is not page or PageMedia.count is 0
+			log 'at ' ms ' ms: no media element\n';
+			return;
+		;;
+		# (the one playing the MediaSource: the page has another, with nothing to play)
+		ptr<PageMediaEl> e: PageMedia.els:0;
+		while int i: 0; i < PageMedia.count; i++;
+			if PageMedia.els:i.mse is not 0
+				e is PageMedia.els:i;
+			;;
+		;;
+		if e.pic is 0
+			log 'at ' ms ' ms: no picture\n';
+			return;
+		;;
+		i64 behind: (PageMedia.Now: page e) - e.pic_us;
+		log 'at ' ms ' ms: ' e.pic_w 'x' e.pic_h ', a picture of the last tenth of a second: ' (behind >= 0 and behind < 100000) as int ', as its packets give by themselves: ' (Alone: e) as int '\n';
+	[end]
+
+	# The same bytes the page appended, decoded apart from any player, to the picture of e's
+	# picture's time: whether it's e's picture
+	[Alone: ptr<PageMediaEl> e: 0; : bln]
+		ptr<MdMedia> m: (MdSource.Media);
+		ptr<MdSource> s: (MdSource.New: m);
+		u32 cut: (Moof: low low_n 3);
+		u32 b0: (Moof: big big_n 0);
+		u32 b1: (Moof: big big_n 1);
+		if not (s.Append: low cut) or not (s.Append: big b0) or not (s.Append: big + b1 big_n - b1)
+			log 'alone: ' MdMedia.error '\n';
+			exit 1;
+		;;
+		ptr<MdVideo> v: (MdVideo.Open: m);
+		if v is 0
+			log 'alone: ' MdMedia.error '\n';
+			exit 1;
+		;;
+		bln same: false;
+		bln found: false;
+		u32 k: 0;
+		bln flushed: false;
+		while not found
+			while (v.Peek) and not found
+				call v.Take;
+				if v.us is e.pic_us
+					found is true;
+					if v.w is e.pic_w and v.h is e.pic_h
+						ptr<u32> pixels: new u32[v.w * v.h];
+						call v.ToArgb: pixels;
+						same is (Mem.Equal: pixels as ptr<u8> e.pic as ptr<u8> (v.w * v.h * 4) as u32);
+						free pixels;
+					;;
+				;;
+			;;
+			if found
+				break;
+			;;
+			if k >= m.vcount
+				if flushed
+					break;
+				;;
+				call v.Flush;
+				flushed is true;
+				continue;
+			;;
+			ptr<MdPacket> pk: m.vpackets + k * sizeof MdPacket;
+			int r: (v.Decode: pk);
+			if r is MdVideo.AGAIN
+				continue;
+			;;
+			k++;
+			if r < 0
+				break;
+			;;
+		;;
+		call MdVideo.Free: v;
+		call MdSource.Free: s;
+		call MdMedia.Close: m;
+	[end: same]
+
+	# where the moof numbered which (from 0) begins in a fragmented MP4's bytes (n if there's none)
+	[Moof: ptr<u8> d: 0; u32 n: 0; int which: 0; : u32]
+		u32 pos: 0;
+		while pos + 8 <= n
+			u32 size: (MdSource.Be32: d + pos);
+			if size < 8
+				break;
+			;;
+			if (MdSource.Is: d + pos + 4 'moof')
+				if which is 0 return pos;
+				which--;
+			;;
+			pos++ size;
+		;;
+	[end: n]
+
+	[File: ptr<u8> path: 0; ptr<u32> len: 0; : ptr<u8>]
+		int size: (OS.FileSize: path);
+		if size <= 0
+			log 'no ' path '\n';
+			exit 1;
+		;;
+		ptr<u8> all: new u8[size];
+		int got: (OS.ReadFile: path all size);
+		len:0 is got as u32;
+	[end: all]
+
+	# PageHost.media_note: what the page's media were given and told
+	[Told: ptr<Page> p: 0; ptr<PageMediaNote> n: 0;]
+		if n.what is PageMedia.NOTE_BUFFER
+			told_buffers++;
+		;;
+		elif n.what is PageMedia.NOTE_APPEND
+			told_appends++;
+			told_bytes++ n.len;
+		;;
+		elif n.what is PageMedia.NOTE_PLAY and n.source is not 0
+			# (the MediaSource's element's: the page's other one is told to play too)
+			told_plays++;
+		;;
+		elif n.what is PageMedia.NOTE_END
+			told_ends++;
+		;;
+	[end]
+
+	[Clock: : f64]
+	[end: now]
+
+	[Print: ptr<Page> p: 0; ptr<u8> text: 0; u32 n: 0; int level: 0;]
+		if level is 0
+			log text '\n';
+		;;
+	[end]
+
+	# a request: the file under tests/page for its path, answered at once
+	[Load: ptr<Page> p: 0; ptr<u8> url: 0; PageLoad kind: PageLoad.FETCH; u32 id: 0;]
+		WlBuf b;
+		int status: (Read: url addr b);
+		call Page.Delivered: p id status b.data b.len;
+		call b.Free;
+	[end]
+
+	[LoadNow: ptr<Page> p: 0; ptr<u8> url: 0; ptr<WlBuf> got_: 0; : int]
+	[end: (Read: url got_)]
+
+	[Read: ptr<u8> url: 0; ptr<WlBuf> got_: 0; : int]
+		str path: 'tests/page/';
+		ptr<u8> rest: url + 30;    # after http://test.example/tests/page/
+		# (mse/media/ is medialib's test media)
+		if (Prefix: rest '/mse/media/')
+			path is '../media/tests/media/';
+			rest is rest + 11;
+		;;
+		path++ rest;
+		int n: (OS.FileSize: addr path:0);
+		if n < 0 return 404;
+		ptr<u8> bytes: new u8[n + 1];
+		int read: (OS.ReadFile: addr path:0 bytes n);
+		call got_.AddN: bytes n as u32;
+		free bytes;
+	[end: 200]
+
+	[Prefix: ptr<u8> text: 0; ptr<u8> what: 0;]
+		u32 k: 0;
+		while what:k is not 0
+			if text:k is not what:k return false;
+			k++;
+		;;
+	[end: true]
+}

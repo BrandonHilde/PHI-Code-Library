@@ -80,6 +80,15 @@ struct.MdMedia
 	ptr<u8> a_priv_own;
 	ptr<u8> v_priv_own;
 	u32 vsetup;             # goes up when the video's setup (v_priv) is another
+	# Every setup its video has had, kept until Close: a player that changes quality sends another
+	# initialization segment, and what came before it is still to be played (or played again, after a
+	# seek back) with the setup it came with. Each video packet's flags say which it's of
+	# (MdMedia.SetupOf: 1 for v_setups:0; 0 for a whole file's, which has only v_priv).
+	ptr<u8> v_setups[32];
+	u32 v_setup_len[32];
+	int v_setup_w[32];
+	int v_setup_h[32];
+	int v_setup_n;
 	# the first packet of each list put in or taken out since the player last looked (0xFFFFFFFF
 	# for none): it sets them back when it does
 	u32 achanged;
@@ -293,6 +302,8 @@ phi.MdMedia:Library
 	const int CODEC_H264: 23;
 
 	const u32 KEY: 1;
+	const int SETUP_SHIFT: 8;   # a video packet's setup, from this bit of its flags up (SetupOf)
+	const int MOST_SETUPS: 32;
 
 	str error: [80];
 
@@ -428,8 +439,16 @@ phi.MdMedia:Library
 		if m.v_priv_own is not 0
 			free m.v_priv_own;
 		;;
+		while int i: 0; i < m.v_setup_n; i++;
+			free m.v_setups:i;
+		;;
 		free m;
 	[end]
+
+	# which of its media's setups a video packet with these flags is of: 1 for v_setups:0, and 0 for
+	# the only one a whole file has
+	[SetupOf: u32 flags: 0; : int]
+	[end: ((flags >> SETUP_SHIFT) & 0xFF) as int]
 
 	[Is: ptr<u8> p: 0; ptr<u8> text: 0;]
 		while int i: 0; i < 4; i++;
