@@ -453,3 +453,38 @@ frame); and an element told to play before its file had come said the page's who
 New with it, for a host that keeps what was played (PHI OS's browser does, to play a video again
 when something went wrong with it): `PageHost.media_note` (weblib's README), and
 `MdSource.OpenFile`, which opens a fragmented MP4 kept as one file.
+
+## A page asked to be laid out again after every request and every move of the mouse (2026-12-04)
+
+Found timing page loads in PHI OS's browser: Wikipedia's "Golden ratio" was laid out 133 times
+while it loaded, 1.7 s of layout, and GitHub's front page 26 times. `Page.Delivered` (a request
+answered), and `Pointer`, `Wheel`, `Key`, `KeyUp`, `MouseEvent`, `KeyEvent` and `Click`, each
+ended with `Invalidate`, which tells the host to lay the page out, whatever the script that ran
+for them did, and when no script ran at all. A page that fetches 180 things was laid out for each
+of them.
+
+They end with `Page.Touched` now: if the document is as it was before (`doc.version`), the styles
+are brought up to date, and the host is told only if an element's style came out different (a
+`:hover` rule, say) or the engine can't say which did (`keep_changed` off, or more than it
+lists). Wikipedia is laid out 26 times (0.74 s), GitHub 10. What a host that paints only what
+changed reads (`changed_list`) is left as it was for it.
+
+## Style rules with no id, class or tag at their end were tried for every element (2026-12-04)
+
+`CssCascade` looks rules up by the id, a class or the tag of their last compound, and kept the
+rest in one list tried for every element. GitHub's sheets have 1,691 such rules (their themes,
+`[data-color-mode="dark"][data-dark-theme="dark"]` and the like, `:root`'s variables, and
+`:where(.a, .b)`): 3.4 million of the 3.8 million rules tried to style its 2,019 elements once.
+
+`CssCascade.Place` now also looks a rule up by an attribute its last compound asks for (tried for
+the elements that have the attribute), keeps those that end in `:root` for the root element
+alone, and puts one that ends in `:is()` or `:where()` under each of that's choices when every
+choice can be looked up (it's then in several lists: `CssComplex.many` has it tried once an
+element). GitHub's list for every element is 348 rules, and one styling of the page 103 ms where
+it was 151 (1.47 times faster); Wikipedia's went from 56 rules to 41, which is within what the
+timing wanders by. What's left in that list starts with `:first-child`, `:last-child`,
+`:nth-child()` or `:not()`.
+
+Tried and taken out again: the loop that tries a list (`TryList`) split in two, the plain rules
+in a short loop of their own and the rest (constructable sheets, `:host`, `::slotted`, `::part`,
+`@container`) in a method apart. No faster.

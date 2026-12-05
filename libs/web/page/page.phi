@@ -1092,6 +1092,7 @@ phi.Page:Library
 	# What the browser calls with an answer. status is HTTP's, or 0 if it couldn't be had.
 	[Delivered: ptr<Page> p: 0; u32 id: 0; int status: 0; ptr<u8> bytes: 0; u32 n: 0;]
 		call Use: p;
+		u32 seen: p.doc.version;
 		ptr<PageRequest> r: (Find: p id);
 		if r is 0 or r.done or r.waiting return;
 		if p.nest > 0
@@ -1106,7 +1107,7 @@ phi.Page:Library
 		call DeliverNow: p r status bytes n;
 		call RunJobs: p;
 		call Settle: p;
-		call Invalidate: p;
+		call Touched: p seen;
 	[end]
 
 	[DeliverNow: ptr<Page> p: 0; ptr<PageRequest> r: 0; int status: 0; ptr<u8> bytes: 0; u32 n: 0;]
@@ -1189,6 +1190,26 @@ phi.Page:Library
 	[Invalidate: ptr<Page> p: 0;]
 		if p.host.invalidate is not 0
 			call p.host.invalidate: p;
+		;;
+	[end]
+
+	# After something that may have changed how the page looks and may not have: an answer handed
+	# over (a picture that came, a fetch's), an event's handlers run (the mouse moved, a key). The
+	# host is asked to lay the page out again only if it did: the document is another than it was
+	# (seen is its version before), or some element's style came out different, worked out here
+	# (a rule's :hover, a sheet that came). A host that doesn't keep the list of those
+	# (CssEngine.keep_changed) can't be told apart from one that needs it every time, and is asked
+	# every time, as all were: a page of 6,000 boxes was laid out 110 times for nothing while its
+	# pictures came, and again for every move of the mouse over it.
+	[Touched: ptr<Page> p: 0; u32 seen: 0;]
+		if p.doc is 0 or p.css is 0 or p.doc.version is not seen or not p.css.keep_changed or p.css.changed_over
+			call Invalidate: p;
+			return;
+		;;
+		u32 before: p.css.changed_n;
+		bln styled: (UpdateStyle: p);
+		if not styled or p.css.changed_over or p.css.changed_n is not before
+			call Invalidate: p;
 		;;
 	[end]
 
@@ -1718,6 +1739,7 @@ phi.Page:Library
 	# called preventDefault on the click. A link's default action is taken here, unless that happened.
 	[Click: ptr<Page> p: 0; ptr<DomNode> node: 0; f64 x: 0.0; f64 y: 0.0; int detail: 1; int button: 0; : bln]
 		call Use: p;
+		u32 seen: p.doc.version;
 		ptr<u8> type: 'click';
 		if button is not 0
 			type is 'auxclick';
@@ -1773,7 +1795,7 @@ phi.Page:Library
 			p.nest--;
 			call RunJobs: p;
 		;;
-		call Invalidate: p;
+		call Touched: p seen;
 	[end: allowed]
 
 	# 1 for a checkbox, 2 for a radio button (an input of that type), 0 for the rest
@@ -1849,6 +1871,7 @@ phi.Page:Library
 	# contextmenu) was canceled.
 	[Pointer: ptr<Page> p: 0; ptr<DomNode> node: 0; int kind: 0; f64 x: 0.0; f64 y: 0.0; int button: 0; int buttons: 0; int clicks: 1; : bln]
 		call Use: p;
+		u32 seen: p.doc.version;
 		while node is not 0 and node.type is not DomType.ELEMENT
 			node is (Dom.FlatParent: node);
 		;;
@@ -1900,13 +1923,14 @@ phi.Page:Library
 		;;
 		p.nest--;
 		call RunJobs: p;
-		call Invalidate: p;
+		call Touched: p seen;
 	[end: allowed]
 
 	# the mouse's wheel turned over node (dx, dy in pixels, down and right being more): false if
 	# a handler canceled it (then the host doesn't scroll)
 	[Wheel: ptr<Page> p: 0; ptr<DomNode> node: 0; f64 x: 0.0; f64 y: 0.0; f64 dx: 0.0; f64 dy: 0.0; int buttons: 0; : bln]
 		call Use: p;
+		u32 seen: p.doc.version;
 		while node is not 0 and node.type is not DomType.ELEMENT
 			node is (Dom.FlatParent: node);
 		;;
@@ -1919,7 +1943,7 @@ phi.Page:Library
 		bln allowed: (PageEvents.Dispatch: (PageBind.Wrap: node) ev);
 		p.nest--;
 		call RunJobs: p;
-		call Invalidate: p;
+		call Touched: p seen;
 	[end: allowed]
 
 	# (detail: a mousedown's or mouseup's count of clicks, 1 or 2 for a double click; 0 for the rest)
@@ -2214,6 +2238,7 @@ phi.Page:Library
 	# host sends KeyUp after, as it hears nothing of keys let go.
 	[Key: ptr<Page> p: 0; ptr<u8> key: 0; ptr<u8> code: 0; int key_code: 0; int char_code: 0; bln ctrl: false; bln shift: false; bln alt: false; bln meta: false; : bln]
 		call Use: p;
+		u32 seen: p.doc.version;
 		p.space_on is 0;
 		if not (WlText.EqZ: key (WlText.LenZ: key) 'Escape')
 			p.activations++;
@@ -2226,13 +2251,14 @@ phi.Page:Library
 		;;
 		p.nest--;
 		call RunJobs: p;
-		call Invalidate: p;
+		call Touched: p seen;
 	[end: allowed]
 
 	# the key let go: keyup at what has the focus now (after a Tab, what it went to). A space let
 	# go on the button it went down on presses it (KeyDefault), as in Chrome.
 	[KeyUp: ptr<Page> p: 0; ptr<u8> key: 0; ptr<u8> code: 0; int key_code: 0; bln ctrl: false; bln shift: false; bln alt: false; bln meta: false; : bln]
 		call Use: p;
+		u32 seen: p.doc.version;
 		p.nest++;
 		bln allowed: (PageEvents.Dispatch: (PageBind.Wrap: (KeyTarget: p)) (PageEvents.NewKeyboard: 'keyup' key code key_code 0 ctrl shift alt meta));
 		p.nest--;
@@ -2242,7 +2268,7 @@ phi.Page:Library
 		if allowed and armed is not 0 and armed is (Focused: p)
 			bln c: (Click: p armed 0.0 0.0 0 0);
 		;;
-		call Invalidate: p;
+		call Touched: p seen;
 	[end: allowed]
 
 	# whether a link (an a or area with an href) has the focus
@@ -3048,19 +3074,21 @@ phi.Page:Library
 
 	[MouseEvent: ptr<Page> p: 0; ptr<DomNode> node: 0; ptr<u8> type: 0; f64 x: 0.0; f64 y: 0.0; int button: 0;]
 		call Use: p;
+		u32 seen: p.doc.version;
 		p.nest++;
 		bln allowed: (PageEvents.Dispatch: (PageBind.Wrap: node) (PageEvents.NewMouse: type x y button 1));
 		p.nest--;
 		call RunJobs: p;
-		call Invalidate: p;
+		call Touched: p seen;
 	[end: allowed]
 
 	[KeyEvent: ptr<Page> p: 0; ptr<DomNode> node: 0; ptr<u8> type: 0; ptr<u8> key: 0; bln ctrl: false; bln shift: false; bln alt: false;]
 		call Use: p;
+		u32 seen: p.doc.version;
 		p.nest++;
 		bln allowed: (PageEvents.Dispatch: (PageBind.Wrap: node) (PageEvents.NewKey: type key ctrl shift alt));
 		p.nest--;
 		call RunJobs: p;
-		call Invalidate: p;
+		call Touched: p seen;
 	[end: allowed]
 }

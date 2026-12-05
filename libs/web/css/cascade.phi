@@ -96,6 +96,8 @@ struct.CssEngine
 	u32 bucket_mask;
 	ptr<CssIdx> universal_head;
 	ptr<CssIdx> universal_tail;
+	ptr<CssIdx> root_head;      # the rules that end in :root (and no id, class, tag or attribute): tried for the root element alone
+	ptr<CssIdx> root_tail;
 	u32 rule_order;
 	bln needs_index;
 	bln has_pseudo;
@@ -265,6 +267,7 @@ phi.CssCascade:Library
 	const u32 K_ID: 1;
 	const u32 K_CLASS: 2;
 	const u32 K_TAG: 3;
+	const u32 K_ATTR: 4;        # by the name of an attribute the rule's last part asks for
 
 	# what a rule is for, as its sheet's tree sees it: the elements in the tree (in any tree, for the UA
 	# sheet's), the tree's host (:host), or the host's children shown in its slots (::slotted)
@@ -402,6 +405,8 @@ phi.CssCascade:Library
 		;;
 		e.universal_head is 0;
 		e.universal_tail is 0;
+		e.root_head is 0;
+		e.root_tail is 0;
 		e.rule_order is 0;
 		e.has_pseudo is false;
 		e.has_sibling is false;
@@ -928,28 +933,27 @@ phi.CssCascade:Library
 		a.css is a.css | Dom.REACH_ATTR;
 	[end]
 
-	# in the bucket of the rightmost compound's id, else a class, else its tag, else with the rest
+	# Where a rule is looked for: in the bucket of its rightmost compound's id, else a class, else
+	# its tag, else an attribute it asks for; else, if it ends in :root, with those tried for the
+	# root element alone; else, if it ends in :is() or :where() and every choice in that can be
+	# looked up, under each choice; and only then with the rest, which are tried for every
+	# element. (GitHub's sheets have 1,700 rules with no id, class or tag at their end: theme rules
+	# on [data-color-mode], :root's variables, :where(.x). Tried for every element, they were
+	# nine tenths of all the rules tried.)
 	[Place: ptr<CssEngine> e: 0; ptr<CssIdx> x: 0; ptr<CssComplex> c: 0;]
-		ptr<CssSimple> s: c.right.first;
 		ptr<WlAtom> key: 0;
-		u32 kind: 0;
-		while s is not 0
-			u32 sk: s.kind;
-			if sk is CssSel.S_ID
-				key is s.a;
-				kind is K_ID;
-				break;
+		u32 kind: (KeyOf: c.right addr key);
+		if kind is 0 and (Rooted: c.right)
+			if e.root_tail is 0
+				e.root_head is x;
 			;;
-			if sk is CssSel.S_CLASS and kind is not K_CLASS
-				key is s.a;
-				kind is K_CLASS;
+			else
+				e.root_tail.next is x;
 			;;
-			if sk is CssSel.S_TAG and kind is 0
-				key is s.a;
-				kind is K_TAG;
-			;;
-			s is s.next;
+			e.root_tail is x;
+			return;
 		;;
+		if kind is 0 and (PlaceEach: e x c) return;
 		if kind is 0
 			if e.universal_tail is 0
 				e.universal_head is x;
@@ -963,6 +967,10 @@ phi.CssCascade:Library
 		if e.doc.quirks and kind is not K_TAG
 			key is (WlAtoms.GetLower: key.text key.len);
 		;;
+		call Into: e x key kind;
+	[end]
+
+	[Into: ptr<CssEngine> e: 0; ptr<CssIdx> x: 0; ptr<WlAtom> key: 0; u32 kind: 0;]
 		ptr<CssBucket> b: (BucketFor: e key kind true);
 		if b.tail is 0
 			b.head is x;
@@ -972,6 +980,86 @@ phi.CssCascade:Library
 		;;
 		b.tail is x;
 	[end]
+
+	# what a compound can be looked up by (K_ID, K_CLASS, K_TAG, K_ATTR, or 0 for nothing), its
+	# name into key: an id before a class before a tag before an attribute
+	[KeyOf: ptr<CssCompound> right: 0; ptr<ptr<WlAtom>> key: 0; : u32]
+		ptr<CssSimple> s: right.first;
+		u32 kind: 0;
+		ptr<WlAtom> attr: 0;
+		key:0 is 0;
+		while s is not 0
+			u32 sk: s.kind;
+			if sk is CssSel.S_ID
+				key:0 is s.a;
+				return K_ID;
+			;;
+			if sk is CssSel.S_CLASS and kind is not K_CLASS
+				key:0 is s.a;
+				kind is K_CLASS;
+			;;
+			if sk is CssSel.S_TAG and kind is 0
+				key:0 is s.a;
+				kind is K_TAG;
+			;;
+			if sk is CssSel.S_ATTR and attr is 0 and s.a is not 0
+				attr is s.a;
+			;;
+			s is s.next;
+		;;
+		if kind is 0 and attr is not 0
+			key:0 is attr;
+			kind is K_ATTR;
+		;;
+	[end: kind]
+
+	# whether a compound has :root in it (only the document's root element can match it)
+	[Rooted: ptr<CssCompound> right: 0; : bln]
+		ptr<CssSimple> s: right.first;
+		while s is not 0
+			if s.kind is CssSel.S_PSEUDO and s.pseudo is CssK.ROOT as u16 return true;
+			s is s.next;
+		;;
+	[end: false]
+
+	# A rule whose rightmost compound has an :is() or a :where() (and nothing to look it up by
+	# itself), put under each of that's choices, if every one of them can be looked up: true if it
+	# was. It's then in several lists, and an element with two of the classes would find it twice:
+	# c.many says to try it once an element (TryList).
+	[PlaceEach: ptr<CssEngine> e: 0; ptr<CssIdx> x: 0; ptr<CssComplex> c: 0; : bln]
+		ptr<CssSimple> s: c.right.first;
+		ptr<CssSimple> choice: 0;
+		while s is not 0 and choice is 0
+			if s.kind is CssSel.S_PSEUDO and (s.pseudo is CssK.IS as u16 or s.pseudo is CssK.WHERE as u16) and s.sub is not 0 and s.sub.first is not 0
+				choice is s;
+			;;
+			s is s.next;
+		;;
+		if choice is 0 return false;
+		ptr<WlAtom> key: 0;
+		ptr<CssComplex> alt: choice.sub.first;
+		while alt is not 0
+			if alt.right is 0 or (KeyOf: alt.right addr key) is 0 return false;
+			alt is alt.next;
+		;;
+		alt is choice.sub.first;
+		ptr<CssIdx> entry: x;
+		while alt is not 0
+			u32 kind: (KeyOf: alt.right addr key);
+			if e.doc.quirks and kind is not K_TAG
+				key is (WlAtoms.GetLower: key.text key.len);
+			;;
+			if entry is 0
+				entry is (e.index.Alloc: sizeof CssIdx) as ptr<CssIdx>;
+				call Mem.Copy: entry as ptr<u8> x as ptr<u8> sizeof CssIdx;
+				entry.next is 0;
+			;;
+			call Into: e entry key kind;
+			entry is 0;
+			alt is alt.next;
+		;;
+		c.many is 1;
+	[end: true]
 
 	[BucketFor: ptr<CssEngine> e: 0; ptr<WlAtom> key: 0; u32 kind: 0; bln make: false;]
 		u32 h: (key.hash ^ (kind * 0x9E3779B1)) & e.bucket_mask;
@@ -1020,9 +1108,19 @@ phi.CssCascade:Library
 		hit_n++;
 	[end]
 
+	u32 trying: 0;              # the number of the element rules are being tried for (CssComplex.tried)
+
 	[TryList: ptr<CssIdx> x: 0; ptr<DomNode> node: 0;]
 		while x is not 0
 			ptr<CssComplex> c: x.sel;
+			if c.many is not 0
+				# (in several lists: once is enough)
+				if c.tried is trying
+					x is x.next;
+					continue;
+				;;
+				c.tried is trying;
+			;;
 			u32 aim: x.aim;
 			bln for_it: true;
 			u32 rank: x.rank;
@@ -1206,6 +1304,7 @@ phi.CssCascade:Library
 
 	[Collect: ptr<CssEngine> e: 0; ptr<DomNode> node: 0;]
 		hit_n is 0;
+		trying++;
 		cur_tree is (TreeOf: node);
 		cur_engine is e;
 		if node.id_atom is not 0
@@ -1220,6 +1319,21 @@ phi.CssCascade:Library
 			tag is (WlAtoms.GetLower: tag.text tag.len);
 		;;
 		call TryKey: e tag K_TAG node;
+		# the rules that end in an attribute it has, and for the root element, those that end in :root
+		ptr<DomAttr> its: node.attrs;
+		while its is not 0
+			ptr<WlAtom> named: its.name;
+			if named is not 0
+				if node.ns is not DomNs.HTML
+					named is (WlAtoms.GetLower: named.text named.len);
+				;;
+				call TryKey: e named K_ATTR node;
+			;;
+			its is its.next;
+		;;
+		if e.root_head is not 0 and node.parent is not 0 and node.parent.type is DomType.DOCUMENT
+			call TryList: e.root_head node;
+		;;
 		call TryList: e.universal_head node;
 
 		# what the element's attributes say without being rules
