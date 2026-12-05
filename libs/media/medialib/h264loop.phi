@@ -27,6 +27,16 @@ phi.MdH264Loop:Library
 		bln left: (mx > 0 and d.mb_slice:(m - 1) >= 0 and (idc is not 2 or d.mb_slice:(m - 1) is sl));
 		bln top: (my > 0 and d.mb_slice:(m - d.mb_w) >= 0 and (idc is not 2 or d.mb_slice:(m - d.mb_w) is sl));
 		int bs[4];
+		# What's known of the whole macroblock settles most of its inside edges without looking at
+		# each: an intra one's are all 3; one that moves as one piece (the same pictures and the
+		# same motion in every block: a skipped one, a 16x16) has an edge only where a block on
+		# either side has coefficients, and none at all when it has none (most of a quiet picture).
+		bln intra: ((d.mb_kind:m & MdH264.K_INTRA) is not 0);
+		u32 coded: d.nzf:m & 0xFFFF;
+		bln one: false;
+		if not intra
+			one is (OneMotion: d m);
+		;;
 		while int dir: 0; dir < 2; dir++;
 			int pm: m - 1;
 			if dir is 1
@@ -45,7 +55,27 @@ phi.MdH264Loop:Library
 					continue;
 				;;
 				bln any: false;
+				if e > 0 and one and coded is 0
+					continue;
+				;;
 				while int k: 0; k < 4; k++;
+					if e > 0 and intra
+						bs:k is 3;
+						any is true;
+						continue;
+					;;
+					if e > 0 and one
+						# (q is block (e, k) across, or (k, e) down; p the one before it)
+						u32 either: (coded >> (k * 4 + e)) | (coded >> (k * 4 + e - 1));
+						if dir is 1
+							either is (coded >> (e * 4 + k)) | (coded >> (e * 4 - 4 + k));
+						;;
+						bs:k is ((either & 1) * 2) as int;
+						if bs:k is not 0
+							any is true;
+						;;
+						continue;
+					;;
 					# the blocks on each side of the edge: q here, p before it
 					int qx: e;
 					int qy: k;
@@ -92,8 +122,22 @@ phi.MdH264Loop:Library
 				if (e & 1) is 0
 					while int ch: 0; ch < 2; ch++;
 						int off: d.sl_info:(sl * 5 + 3 + ch);
-						int qcp: MdH264Tables.chroma_qp:(Math.Clamp: d.mb_qp:pq + off 0 51);
-						int qcq: MdH264Tables.chroma_qp:(Math.Clamp: d.mb_qp:m + off 0 51);
+						int ip: d.mb_qp:pq + off;
+						if ip < 0
+							ip is 0;
+						;;
+						if ip > 51
+							ip is 51;
+						;;
+						int iq: d.mb_qp:m + off;
+						if iq < 0
+							iq is 0;
+						;;
+						if iq > 51
+							iq is 51;
+						;;
+						int qcp: MdH264Tables.chroma_qp:ip;
+						int qcq: MdH264Tables.chroma_qp:iq;
 						int qc: (qcp + qcq + 1) >> 1;
 						ptr<u8> plane: d.cur.u;
 						if ch is 1
@@ -111,6 +155,31 @@ phi.MdH264Loop:Library
 			;;
 		;;
 	[end]
+
+	# whether every block of macroblock m is predicted from the same pictures by the same motion
+	[OneMotion: ptr<MdH264> d: 0; int m: 0; : bln]
+		ptr<MdH264Pic> p: d.cur;
+		int b8: m * 4;
+		int r0: p.ref0:b8;
+		int r1: p.ref1:b8;
+		if p.ref0:(b8 + 1) is not r0 or p.ref0:(b8 + 2) is not r0 or p.ref0:(b8 + 3) is not r0 return false;
+		if p.ref1:(b8 + 1) is not r1 or p.ref1:(b8 + 2) is not r1 or p.ref1:(b8 + 3) is not r1 return false;
+		int at_: m * 32;
+		if r0 >= 0
+			int ax: p.mv0:at_;
+			int ay: p.mv0:(at_ + 1);
+			while int b: 1; b < 16; b++;
+				if p.mv0:(at_ + b * 2) is not ax or p.mv0:(at_ + b * 2 + 1) is not ay return false;
+			;;
+		;;
+		if r1 >= 0
+			int bx: p.mv1:at_;
+			int by: p.mv1:(at_ + 1);
+			while int b: 1; b < 16; b++;
+				if p.mv1:(at_ + b * 2) is not bx or p.mv1:(at_ + b * 2 + 1) is not by return false;
+			;;
+		;;
+	[end: true]
 
 	# bS (8.7.2.1) between block (px, py) of macroblock pm and (qx, qy) of qm
 	[Strength: ptr<MdH264> d: 0; int pm: 0; int px: 0; int py: 0; int qm: 0; int qx: 0; int qy: 0; bln mb_edge: false;]
@@ -188,111 +257,329 @@ phi.MdH264Loop:Library
 		int dy: a:(ia + 1) - b2:(ib + 1);
 	[end: (dx >= 4 or dx <= -4 or dy >= 4 or dy <= -4)]
 
-	# filters one edge (8.7.2.3, 8.7.2.4): p is its first sample on the q side, step crosses the
-	# edge, along goes down it; 16 samples (8 for chroma), bs by each 4 (2 for chroma)
+	# Filters one edge (8.7.2.3, 8.7.2.4): p is its first sample on the q side, step crosses the
+	# edge, along goes down it; 16 samples (8 for chroma), bs by each 4 (2 for chroma). A stretch
+	# whose bs is 0 is passed over whole, and stretches of the same bs go together to one of four
+	# small loops (luma or chroma, bs under 4 or 4): each has few enough things in hand that the
+	# compiler keeps them all in registers, which one loop for every case didn't.
 	[Edge: ptr<u8> p: 0; int step: 1; int along: 0; ptr<int> bs: 0; int qpav: 0; int aoff: 0; int boff: 0; bln chroma: false;]
-		int ia: (Math.Clamp: qpav + aoff 0 51);
-		int ib: (Math.Clamp: qpav + boff 0 51);
+		int ia: qpav + aoff;
+		if ia < 0
+			ia is 0;
+		;;
+		if ia > 51
+			ia is 51;
+		;;
+		int ib: qpav + boff;
+		if ib < 0
+			ib is 0;
+		;;
+		if ib > 51
+			ib is 51;
+		;;
 		int alpha: MdH264Tables.alpha:ia;
 		int beta: MdH264Tables.beta:ib;
 		if alpha is 0 or beta is 0 return;
-		int n: 16;
+		int per: 4;
 		if chroma
-			n is 8;
+			per is 2;
 		;;
-		while int i: 0; i < n; i++;
-			int s: bs:(i >> 2);
-			if chroma
-				s is bs:(i >> 1);
+		int part: 0;
+		while part < 4
+			int s: bs:part;
+			int run: 1;
+			while part + run < 4 and bs:(part + run) is s
+				run++;
 			;;
-			if s is 0
-				continue;
-			;;
-			ptr<u8> q: p + i * along;
-			int p0: q:(0 - step);
-			int q0: q:0;
-			int p1: q:(-2 * step);
-			int q1: q:step;
-			int d0: p0 - q0;
-			if d0 < 0
-				d0 is 0 - d0;
-			;;
-			if d0 >= alpha
-				continue;
-			;;
-			int d1: p1 - p0;
-			if d1 < 0
-				d1 is 0 - d1;
-			;;
-			int d2: q1 - q0;
-			if d2 < 0
-				d2 is 0 - d2;
-			;;
-			if d1 >= beta or d2 >= beta
-				continue;
-			;;
-			if chroma
+			if s is not 0
+				ptr<u8> q: p + part * per * along;
+				int lines: run * per;
 				if s < 4
-					int tc: MdH264Tables.tc0:(ia * 3 + s - 1) + 1;
-					int delta: (Math.Clamp: (((q0 - p0) << 2) + (p1 - q1) + 4) >> 3 0 - tc tc);
-					q:(0 - step) is (MdH264Rec.Px: p0 + delta) as u8;
-					q:0 is (MdH264Rec.Px: q0 - delta) as u8;
+					int tc0: MdH264Tables.tc0:(ia * 3 + s - 1);
+					if chroma
+						call WeakChroma: q step along lines alpha beta tc0 + 1;
+					;;
+					else
+						call WeakLuma: q step along lines alpha beta tc0;
+					;;
+				;;
+				elif chroma
+					call StrongChroma: q step along lines alpha beta;
 				;;
 				else
-					q:(0 - step) is ((2 * p1 + p0 + q1 + 2) >> 2) as u8;
-					q:0 is ((2 * q1 + q0 + p1 + 2) >> 2) as u8;
+					call StrongLuma: q step along lines alpha beta;
 				;;
-				continue;
 			;;
-			int p2: q:(-3 * step);
-			int q2: q:(2 * step);
-			int ap: p2 - p0;
-			if ap < 0
-				ap is 0 - ap;
-			;;
-			int aq: q2 - q0;
-			if aq < 0
-				aq is 0 - aq;
-			;;
-			if s < 4
-				int tc0: MdH264Tables.tc0:(ia * 3 + s - 1);
+			part++ run;
+		;;
+	[end]
+
+	# luma, bS 1 to 3 (8-460 to 8-470): lines samples from q on, each `along` from the last
+	[WeakLuma: ptr<u8> q: 0; int step: 0; int along: 0; int lines: 0; int alpha: 0; int beta: 0; int tc0: 0;]
+		int m1: 0 - step;
+		int m2: m1 * 2;
+		int m3: m1 * 3;
+		int s2: step * 2;
+		unsafe
+			while lines > 0
+				lines--;
+				ptr<u8> r: q;
+				q is q + along;
+				int p0: r:m1;
+				int q0: r:0;
+				int d: p0 - q0;
+				if d < 0
+					d is 0 - d;
+				;;
+				if d >= alpha
+					continue;
+				;;
+				int p1: r:m2;
+				d is p1 - p0;
+				if d < 0
+					d is 0 - d;
+				;;
+				if d >= beta
+					continue;
+				;;
+				int q1: r:step;
+				d is q1 - q0;
+				if d < 0
+					d is 0 - d;
+				;;
+				if d >= beta
+					continue;
+				;;
+				int p2: r:m3;
+				int q2: r:s2;
 				int tc: tc0;
-				if ap < beta
-					tc++;
-				;;
-				if aq < beta
-					tc++;
-				;;
-				int delta: (Math.Clamp: (((q0 - p0) << 2) + (p1 - q1) + 4) >> 3 0 - tc tc);
-				q:(0 - step) is (MdH264Rec.Px: p0 + delta) as u8;
-				q:0 is (MdH264Rec.Px: q0 - delta) as u8;
 				int avg: (p0 + q0 + 1) >> 1;
-				if ap < beta
-					q:(-2 * step) is (p1 + (Math.Clamp: (p2 + avg - (p1 << 1)) >> 1 0 - tc0 tc0)) as u8;
+				d is p2 - p0;
+				if d < 0
+					d is 0 - d;
 				;;
-				if aq < beta
-					q:step is (q1 + (Math.Clamp: (q2 + avg - (q1 << 1)) >> 1 0 - tc0 tc0)) as u8;
+				if d < beta
+					tc++;
+					int dp: (p2 + avg - (p1 << 1)) >> 1;
+					if dp < 0 - tc0
+						dp is 0 - tc0;
+					;;
+					if dp > tc0
+						dp is tc0;
+					;;
+					r:m2 is (p1 + dp) as u8;
 				;;
-				continue;
+				d is q2 - q0;
+				if d < 0
+					d is 0 - d;
+				;;
+				if d < beta
+					tc++;
+					int dq: (q2 + avg - (q1 << 1)) >> 1;
+					if dq < 0 - tc0
+						dq is 0 - tc0;
+					;;
+					if dq > tc0
+						dq is tc0;
+					;;
+					r:step is (q1 + dq) as u8;
+				;;
+				int delta: (((q0 - p0) << 2) + (p1 - q1) + 4) >> 3;
+				if delta < 0 - tc
+					delta is 0 - tc;
+				;;
+				if delta > tc
+					delta is tc;
+				;;
+				p0 is p0 + delta;
+				if p0 < 0
+					p0 is 0;
+				;;
+				if p0 > 255
+					p0 is 255;
+				;;
+				q0 is q0 - delta;
+				if q0 < 0
+					q0 is 0;
+				;;
+				if q0 > 255
+					q0 is 255;
+				;;
+				r:m1 is p0 as u8;
+				r:0 is q0 as u8;
 			;;
-			int p3: q:(-4 * step);
-			int q3: q:(3 * step);
-			bln strong: (d0 < ((alpha >> 2) + 2));
-			if ap < beta and strong
-				q:(0 - step) is ((p2 + 2 * p1 + 2 * p0 + 2 * q0 + q1 + 4) >> 3) as u8;
-				q:(-2 * step) is ((p2 + p1 + p0 + q0 + 2) >> 2) as u8;
-				q:(-3 * step) is ((2 * p3 + 3 * p2 + p1 + p0 + q0 + 4) >> 3) as u8;
+		;;
+	[end]
+
+	# luma, bS 4 (8-471 to 8-479)
+	[StrongLuma: ptr<u8> q: 0; int step: 0; int along: 0; int lines: 0; int alpha: 0; int beta: 0;]
+		int m1: 0 - step;
+		int m2: m1 * 2;
+		int m3: m1 * 3;
+		int m4: m1 * 4;
+		int s2: step * 2;
+		int s3: step * 3;
+		int strong_under: (alpha >> 2) + 2;
+		unsafe
+			while lines > 0
+				lines--;
+				ptr<u8> r: q;
+				q is q + along;
+				int p0: r:m1;
+				int q0: r:0;
+				int d0: p0 - q0;
+				if d0 < 0
+					d0 is 0 - d0;
+				;;
+				if d0 >= alpha
+					continue;
+				;;
+				int p1: r:m2;
+				int d: p1 - p0;
+				if d < 0
+					d is 0 - d;
+				;;
+				if d >= beta
+					continue;
+				;;
+				int q1: r:step;
+				d is q1 - q0;
+				if d < 0
+					d is 0 - d;
+				;;
+				if d >= beta
+					continue;
+				;;
+				int p2: r:m3;
+				int q2: r:s2;
+				int ap: p2 - p0;
+				if ap < 0
+					ap is 0 - ap;
+				;;
+				int aq: q2 - q0;
+				if aq < 0
+					aq is 0 - aq;
+				;;
+				bln strong: (d0 < strong_under);
+				if ap < beta and strong
+					int p3: r:m4;
+					r:m1 is ((p2 + 2 * p1 + 2 * p0 + 2 * q0 + q1 + 4) >> 3) as u8;
+					r:m2 is ((p2 + p1 + p0 + q0 + 2) >> 2) as u8;
+					r:m3 is ((2 * p3 + 3 * p2 + p1 + p0 + q0 + 4) >> 3) as u8;
+				;;
+				else
+					r:m1 is ((2 * p1 + p0 + q1 + 2) >> 2) as u8;
+				;;
+				if aq < beta and strong
+					int q3: r:s3;
+					r:0 is ((p1 + 2 * p0 + 2 * q0 + 2 * q1 + q2 + 4) >> 3) as u8;
+					r:step is ((p0 + q0 + q1 + q2 + 2) >> 2) as u8;
+					r:s2 is ((2 * q3 + 3 * q2 + q1 + q0 + p0 + 4) >> 3) as u8;
+				;;
+				else
+					r:0 is ((2 * q1 + q0 + p1 + 2) >> 2) as u8;
+				;;
 			;;
-			else
-				q:(0 - step) is ((2 * p1 + p0 + q1 + 2) >> 2) as u8;
+		;;
+	[end]
+
+	# chroma, bS 1 to 3: tc is the table's and one more
+	[WeakChroma: ptr<u8> q: 0; int step: 0; int along: 0; int lines: 0; int alpha: 0; int beta: 0; int tc: 0;]
+		int m1: 0 - step;
+		int m2: m1 * 2;
+		unsafe
+			while lines > 0
+				lines--;
+				ptr<u8> r: q;
+				q is q + along;
+				int p0: r:m1;
+				int q0: r:0;
+				int d: p0 - q0;
+				if d < 0
+					d is 0 - d;
+				;;
+				if d >= alpha
+					continue;
+				;;
+				int p1: r:m2;
+				d is p1 - p0;
+				if d < 0
+					d is 0 - d;
+				;;
+				if d >= beta
+					continue;
+				;;
+				int q1: r:step;
+				d is q1 - q0;
+				if d < 0
+					d is 0 - d;
+				;;
+				if d >= beta
+					continue;
+				;;
+				int delta: (((q0 - p0) << 2) + (p1 - q1) + 4) >> 3;
+				if delta < 0 - tc
+					delta is 0 - tc;
+				;;
+				if delta > tc
+					delta is tc;
+				;;
+				p0 is p0 + delta;
+				if p0 < 0
+					p0 is 0;
+				;;
+				if p0 > 255
+					p0 is 255;
+				;;
+				q0 is q0 - delta;
+				if q0 < 0
+					q0 is 0;
+				;;
+				if q0 > 255
+					q0 is 255;
+				;;
+				r:m1 is p0 as u8;
+				r:0 is q0 as u8;
 			;;
-			if aq < beta and strong
-				q:0 is ((p1 + 2 * p0 + 2 * q0 + 2 * q1 + q2 + 4) >> 3) as u8;
-				q:step is ((p0 + q0 + q1 + q2 + 2) >> 2) as u8;
-				q:(2 * step) is ((2 * q3 + 3 * q2 + q1 + q0 + p0 + 4) >> 3) as u8;
-			;;
-			else
-				q:0 is ((2 * q1 + q0 + p1 + 2) >> 2) as u8;
+		;;
+	[end]
+
+	# chroma, bS 4
+	[StrongChroma: ptr<u8> q: 0; int step: 0; int along: 0; int lines: 0; int alpha: 0; int beta: 0;]
+		int m1: 0 - step;
+		int m2: m1 * 2;
+		unsafe
+			while lines > 0
+				lines--;
+				ptr<u8> r: q;
+				q is q + along;
+				int p0: r:m1;
+				int q0: r:0;
+				int d: p0 - q0;
+				if d < 0
+					d is 0 - d;
+				;;
+				if d >= alpha
+					continue;
+				;;
+				int p1: r:m2;
+				d is p1 - p0;
+				if d < 0
+					d is 0 - d;
+				;;
+				if d >= beta
+					continue;
+				;;
+				int q1: r:step;
+				d is q1 - q0;
+				if d < 0
+					d is 0 - d;
+				;;
+				if d >= beta
+					continue;
+				;;
+				r:m1 is ((2 * p1 + p0 + q1 + 2) >> 2) as u8;
+				r:0 is ((2 * q1 + q0 + p1 + 2) >> 2) as u8;
 			;;
 		;;
 	[end]

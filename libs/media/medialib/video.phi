@@ -44,6 +44,7 @@ struct.MdVideo
 	int tgv[256];
 	int tbu[256];
 	int table_kind;             # what they're for: 1 + matrix * 2 + full range, 0 not made
+	u8 clip[1024];              # a sum of those, less 384 and kept to 0..255 (from -384 to 639: more than any sum reaches)
 	int setup_now;              # which of m's setups it's set up for (MdMedia.SetupOf; 0: m.v_priv, as Open left it)
 	bln setup_flushed;          # (Setup: the pictures of the setup before have been let out)
 
@@ -164,37 +165,50 @@ struct.MdVideo
 			call MakeTables: hd full;
 			table_kind is kind;
 		;;
-		while int y: 0; y < h; y++;
-			ptr<u8> yr: out_y + y * ys;
-			ptr<u8> ur: out_u + (y >> 1) * uvs;
-			ptr<u8> vr: out_v + (y >> 1) * uvs;
-			ptr<u32> o: pixels + y * w * 4;
-			while int x: 0; x < w; x++;
-				int u: ur:(x >> 1);
-				int v: vr:(x >> 1);
-				int yy: ty:(yr:x);
-				int r: (yy + trv:v) >> 16;
-				int g: (yy + tgu:u + tgv:v) >> 16;
-				int b: (yy + tbu:u) >> 16;
-				if r < 0
-					r is 0;
+		# Each pair of pixels across shares a U and a V, so what those add to red, green and blue
+		# is worked out once for the two; and a sum is kept to 0..255 by a table, not by tests.
+		ptr<int> py: addr ty;
+		ptr<int> prv: addr trv;
+		ptr<int> pgu: addr tgu;
+		ptr<int> pgv: addr tgv;
+		ptr<int> pbu: addr tbu;
+		ptr<u8> cl: (addr clip) + 384;
+		int pairs: w >> 1;
+		unsafe
+			while int y: 0; y < h; y++;
+				ptr<u8> yr: out_y + y * ys;
+				ptr<u8> ur: out_u + (y >> 1) * uvs;
+				ptr<u8> vr: out_v + (y >> 1) * uvs;
+				ptr<u32> o: pixels + y * w * 4;
+				int x: 0;
+				while int k: 0; k < pairs; k++;
+					int u: ur:k;
+					int v: vr:k;
+					int cr: prv:v;
+					int cg: pgu:u + pgv:v;
+					int cb: pbu:u;
+					int y0: py:(yr:x);
+					int y1: py:(yr:(x + 1));
+					u32 r0: cl:((y0 + cr) >> 16);
+					u32 g0: cl:((y0 + cg) >> 16);
+					u32 b0: cl:((y0 + cb) >> 16);
+					u32 r1: cl:((y1 + cr) >> 16);
+					u32 g1: cl:((y1 + cg) >> 16);
+					u32 b1: cl:((y1 + cb) >> 16);
+					o:x is 0xFF000000 | (r0 << 16) | (g0 << 8) | b0;
+					o:(x + 1) is 0xFF000000 | (r1 << 16) | (g1 << 8) | b1;
+					x++ 2;
 				;;
-				if r > 255
-					r is 255;
+				if x < w
+					# (an odd width's last pixel)
+					int u: ur:(x >> 1);
+					int v: vr:(x >> 1);
+					int yy: py:(yr:x);
+					u32 r: cl:((yy + prv:v) >> 16);
+					u32 g: cl:((yy + pgu:u + pgv:v) >> 16);
+					u32 b: cl:((yy + pbu:u) >> 16);
+					o:x is 0xFF000000 | (r << 16) | (g << 8) | b;
 				;;
-				if g < 0
-					g is 0;
-				;;
-				if g > 255
-					g is 255;
-				;;
-				if b < 0
-					b is 0;
-				;;
-				if b > 255
-					b is 255;
-				;;
-				o:x is 0xFF000000 | (r as u32 << 16) | (g as u32 << 8) | b as u32;
 			;;
 		;;
 	[end]
@@ -225,6 +239,16 @@ struct.MdVideo
 			tbu:i is (Float.Round: cv * 2.0 * (1.0 - kb) * one) as int;
 			tgu:i is (Float.Round: 0.0 - cv * 2.0 * (1.0 - kb) * kb / kg * one) as int;
 			tgv:i is (Float.Round: 0.0 - cv * 2.0 * (1.0 - kr) * kr / kg * one) as int;
+		;;
+		while int i: 0; i < 1024; i++;
+			int c: i - 384;
+			if c < 0
+				c is 0;
+			;;
+			if c > 255
+				c is 255;
+			;;
+			clip:i is c as u8;
 		;;
 	[end]
 }

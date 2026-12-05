@@ -766,6 +766,29 @@ phi.MdH264Rec:Library
 		ptr<u8> ry: 0;
 		ptr<u8> ru: 0;
 		ptr<u8> rv: 0;
+		if (r0 < 0 or r1 < 0) and d.wmode is not 1
+			# Predicted from one picture, as it is (most blocks of most videos): made straight into
+			# the picture, not into a block of its own to be copied there after.
+			int slot: 0;
+			int kk: k;
+			if r0 >= 0
+				slot is d.list0:r0;
+			;;
+			elif r1 >= 0
+				slot is d.list1:r1;
+				kk is 40 + k;
+			;;
+			else
+				return;
+			;;
+			call Planes: d slot addr ry addr ru addr rv;
+			int ovx: d.mvc:(kk * 2);
+			int ovy: d.mvc:(kk * 2 + 1);
+			call Luma: ry d.ys d.ys ph px py ovx ovy w h d.cur.y + py * d.ys + px d.ys;
+			call Chroma: ru d.uvs d.uvs ph >> 1 px >> 1 py >> 1 ovx ovy w >> 1 h >> 1 d.cur.u + (py >> 1) * d.uvs + (px >> 1) d.uvs;
+			call Chroma: rv d.uvs d.uvs ph >> 1 px >> 1 py >> 1 ovx ovy w >> 1 h >> 1 d.cur.v + (py >> 1) * d.uvs + (px >> 1) d.uvs;
+			return;
+		;;
 		if r0 >= 0
 			call Planes: d d.list0:r0 addr ry addr ru addr rv;
 			int vx: d.mvc:(k * 2);
@@ -798,6 +821,13 @@ phi.MdH264Rec:Library
 					call Bi: (addr d.cpred0) + ch * 64 (addr d.cpred1) + ch * 64 8 dc d.uvs w >> 1 h >> 1 d.lwd_c d.wc:(r0 * 2 + ch) d.wc:((32 + r1) * 2 + ch) oc;
 				;;
 			;;
+			elif d.wmode is 2 and d.iw:(r0 * 32 + r1) is 32
+				# (implicit weights that come out even, as they do for a picture midway between its
+				# two references: the plain average, exactly)
+				call Avg: addr d.pred0 addr d.pred1 16 dy d.ys w h;
+				call Avg: addr d.cpred0 addr d.cpred1 8 du d.uvs w >> 1 h >> 1;
+				call Avg: (addr d.cpred0) + 64 (addr d.cpred1) + 64 8 dv d.uvs w >> 1 h >> 1;
+			;;
 			elif d.wmode is 2
 				int w0: d.iw:(r0 * 32 + r1);
 				call Bi: addr d.pred0 addr d.pred1 16 dy d.ys w h 5 w0 64 - w0 0;
@@ -829,20 +859,57 @@ phi.MdH264Rec:Library
 			call One: sc + 64 8 dv d.uvs w >> 1 h >> 1 d.lwd_c d.wc:(ki * 2 + 1) d.oc:(ki * 2 + 1);
 			return;
 		;;
-		while int j: 0; j < h; j++;
-			call Mem.Copy: dy + j * d.ys sy + j * 16 w as u32;
-		;;
-		while int j: 0; j < (h >> 1); j++;
-			call Mem.Copy: du + j * d.uvs sc + j * 8 (w >> 1) as u32;
-			call Mem.Copy: dv + j * d.uvs sc + 64 + j * 8 (w >> 1) as u32;
+		call Rows: sy 16 dy d.ys w h;
+		call Rows: sc 8 du d.uvs w >> 1 h >> 1;
+		call Rows: sc + 64 8 dv d.uvs w >> 1 h >> 1;
+	[end]
+
+	# a block copied, w by h: four pixels at a time (a block is 2 to 16 wide: a call to copy each
+	# short row cost more than the copying)
+	[Rows: ptr<u8> src: 0; int ss: 0; ptr<u8> dst: 0; int ds: 0; int w: 0; int h: 0;]
+		int fours: w >> 2;
+		int done: fours * 4;
+		unsafe
+			while h > 0
+				h--;
+				ptr<u32> xs: src as ptr<u32>;
+				ptr<u32> xd: dst as ptr<u32>;
+				while int i: 0; i < fours; i++;
+					xd:i is xs:i;
+				;;
+				while int k: done; k < w; k++;
+					dst:k is src:k;
+				;;
+				src is src + ss;
+				dst is dst + ds;
+			;;
 		;;
 	[end]
 
-	# default prediction from both lists (8-273)
+	# Default prediction from both lists (8-273): each pixel the average of the two, rounded up.
+	# Four pixels at a time: with x and y four bytes each, (x | y) - (((x ^ y) >> 1) & 0x7F7F7F7F)
+	# is the four averages (a byte's half-difference taken off the larger, with the bit the shift
+	# brings in from the next byte masked away).
 	[Avg: ptr<u8> a: 0; ptr<u8> b2: 0; int ss: 16; ptr<u8> dst: 0; int ds: 0; int w: 0; int h: 0;]
-		while int y: 0; y < h; y++;
-			while int x: 0; x < w; x++;
-				dst:(y * ds + x) is ((a:(y * ss + x) + b2:(y * ss + x) + 1) >> 1) as u8;
+		int fours: w >> 2;
+		int done: fours * 4;
+		unsafe
+			while h > 0
+				h--;
+				ptr<u32> xa: a as ptr<u32>;
+				ptr<u32> xb: b2 as ptr<u32>;
+				ptr<u32> xo: dst as ptr<u32>;
+				while int i: 0; i < fours; i++;
+					u32 x: xa:i;
+					u32 y: xb:i;
+					xo:i is (x | y) - (((x ^ y) >> 1) & 0x7F7F7F7F);
+				;;
+				while int k: done; k < w; k++;
+					dst:k is ((a:k + b2:k + 1) >> 1) as u8;
+				;;
+				a is a + ss;
+				b2 is b2 + ss;
+				dst is dst + ds;
 			;;
 		;;
 	[end]
@@ -850,132 +917,338 @@ phi.MdH264Rec:Library
 	# weighted prediction from both lists (8-301)
 	[Bi: ptr<u8> a: 0; ptr<u8> b2: 0; int ss: 16; ptr<u8> dst: 0; int ds: 0; int w: 0; int h: 0; int lwd: 0; int w0: 0; int w1: 0; int o: 0;]
 		int round: 1 << lwd;
-		while int y: 0; y < h; y++;
-			while int x: 0; x < w; x++;
-				int v: ((a:(y * ss + x) * w0 + b2:(y * ss + x) * w1 + round) >> (lwd + 1)) + o;
-				dst:(y * ds + x) is (Px: v) as u8;
+		int shift: lwd + 1;
+		unsafe
+			while int y: 0; y < h; y++;
+				ptr<u8> ra: a + y * ss;
+				ptr<u8> rb: b2 + y * ss;
+				ptr<u8> to: dst + y * ds;
+				while int x: 0; x < w; x++;
+					int v: ((ra:x * w0 + rb:x * w1 + round) >> shift) + o;
+					if v < 0
+						v is 0;
+					;;
+					if v > 255
+						v is 255;
+					;;
+					to:x is v as u8;
+				;;
 			;;
 		;;
 	[end]
 
 	# weighted prediction from one list (8-299, 8-300)
 	[One: ptr<u8> a: 0; int ss: 16; ptr<u8> dst: 0; int ds: 0; int w: 0; int h: 0; int lwd: 0; int wt: 0; int o: 0;]
-		while int y: 0; y < h; y++;
-			while int x: 0; x < w; x++;
-				int v: a:(y * ss + x) * wt;
-				if lwd >= 1
-					v is ((v + (1 << (lwd - 1))) >> lwd) + o;
+		int half: 0;
+		if lwd >= 1
+			half is 1 << (lwd - 1);
+		;;
+		unsafe
+			while int y: 0; y < h; y++;
+				ptr<u8> ra: a + y * ss;
+				ptr<u8> to: dst + y * ds;
+				while int x: 0; x < w; x++;
+					int v: ra:x * wt;
+					if lwd >= 1
+						v is ((v + half) >> lwd) + o;
+					;;
+					else
+						v is v + o;
+					;;
+					if v < 0
+						v is 0;
+					;;
+					if v > 255
+						v is 255;
+					;;
+					to:x is v as u8;
 				;;
-				else
-					v is v + o;
-				;;
-				dst:(y * ds + x) is (Px: v) as u8;
 			;;
 		;;
 	[end]
 
-	# a luma block at (x, y), w by h, moved by (mvx, mvy) in quarter pixels (8.4.2.2.1): into dst
+	# A luma block at (x, y), w by h, moved by (mvx, mvy) in quarter pixels (8.4.2.2.1): into dst.
+	#
+	# What it reads is the reference itself when the block and the pixels round it that its
+	# filters reach (2 left and above, 3 right and below) are all inside the picture, which nearly
+	# every block is; otherwise a copy of them with the edges repeated past the picture. Which of
+	# the sixteen places between pixels it's at is settled once, outside the loops over its pixels:
+	# a whole pixel is a copy; half a pixel across or down is the six-tap filter that way (b, h),
+	# and a quarter the average of that and the pixel beside it; the middle (j) is the filter down
+	# through the unrounded sums across of six rows, worked out once for the block (not six sums
+	# for every pixel); and the quarters round the middle average two of those.
 	[Luma: ptr<u8> src: 0; int stride: 0; int pw: 0; int ph: 0; int x: 0; int y: 0; int mvx: 0; int mvy: 0; int w: 0; int h: 0; ptr<u8> dst: 0; int ds: 16;]
 		int ix: x + (mvx >> 2);
 		int iy: y + (mvy >> 2);
 		int fx: mvx & 3;
 		int fy: mvy & 3;
-		# the pixels it needs, from 2 left and above to 3 right and below, the edges repeated past the picture
+		ptr<u8> g: 0;
+		int s: stride;
 		u8 win[441];
-		int ww: w + 5;
-		while int r: 0; r < h + 5; r++;
-			int sy: (Math.Clamp: iy - 2 + r 0 ph - 1);
-			ptr<u8> row: src + sy * stride;
-			if ix - 2 >= 0 and ix + w + 3 <= pw
-				call Mem.Copy: (addr win) + r * ww row + ix - 2 ww as u32;
-			;;
-			else
-				while int cx: 0; cx < ww; cx++;
-					win:(r * ww + cx) is row:(Math.Clamp: ix - 2 + cx 0 pw - 1);
-				;;
-			;;
+		if ix >= 2 and iy >= 2 and ix + w + 3 <= pw and iy + h + 3 <= ph
+			g is src + iy * stride + ix;
 		;;
-		ptr<u8> g: (addr win) + 2 * ww + 2;
-		while int j: 0; j < h; j++;
-			while int i: 0; i < w; i++;
-				ptr<u8> q: g + j * ww + i;
-				int v: 0;
-				when fx + fy * 4
-					is 0
-						v is q:0;
-					;;
-					is 1
-						v is (q:0 + (HalfH: q) + 1) >> 1;
-					;;
-					is 2
-						v is (HalfH: q);
-					;;
-					is 3
-						v is (q:1 + (HalfH: q) + 1) >> 1;
-					;;
-					is 4
-						v is (q:0 + (HalfV: q ww) + 1) >> 1;
-					;;
-					is 8
-						v is (HalfV: q ww);
-					;;
-					is 12
-						v is (q:ww + (HalfV: q ww) + 1) >> 1;
-					;;
-					is 10
-						v is (Center: q ww);
-					;;
-					is 5
-						v is ((HalfH: q) + (HalfV: q ww) + 1) >> 1;
-					;;
-					is 7
-						v is ((HalfH: q) + (HalfV: q + 1 ww) + 1) >> 1;
-					;;
-					is 13
-						v is ((HalfV: q ww) + (HalfH: q + ww) + 1) >> 1;
-					;;
-					is 15
-						v is ((HalfV: q + 1 ww) + (HalfH: q + ww) + 1) >> 1;
-					;;
-					is 6
-						v is ((HalfH: q) + (Center: q ww) + 1) >> 1;
-					;;
-					is 14
-						v is ((Center: q ww) + (HalfH: q + ww) + 1) >> 1;
-					;;
-					is 9
-						v is ((HalfV: q ww) + (Center: q ww) + 1) >> 1;
-					;;
-					is 11
-						v is ((Center: q ww) + (HalfV: q + 1 ww) + 1) >> 1;
+		else
+			# the pixels it needs, from 2 left and above to 3 right and below, the edges repeated past the picture
+			int ww: w + 5;
+			while int r: 0; r < h + 5; r++;
+				int sy: (Math.Clamp: iy - 2 + r 0 ph - 1);
+				ptr<u8> row: src + sy * stride;
+				if ix - 2 >= 0 and ix + w + 3 <= pw
+					call Mem.Copy: (addr win) + r * ww row + ix - 2 ww as u32;
+				;;
+				else
+					while int cx: 0; cx < ww; cx++;
+						win:(r * ww + cx) is row:(Math.Clamp: ix - 2 + cx 0 pw - 1);
 					;;
 				;;
-				dst:(j * ds + i) is v as u8;
+			;;
+			s is ww;
+			g is (addr win) + 2 * ww + 2;
+		;;
+		if fx is 0 and fy is 0
+			call Rows: g s dst ds w h;
+			return;
+		;;
+		# (each kind of place has a small loop of its own below: few enough things in hand for the
+		# compiler to keep them in registers)
+		if fy is 0
+			# across only: b, or its average with the pixel on one side
+			int beside: -1;
+			if fx is 1
+				beside is 0;
+			;;
+			if fx is 3
+				beside is 1;
+			;;
+			call Half: g s 1 dst ds w h beside;
+			return;
+		;;
+		if fx is 0
+			# down only: h, or its average with the pixel above or below
+			int under: -1;
+			if fy is 1
+				under is 0;
+			;;
+			if fy is 3
+				under is s;
+			;;
+			call Half: g s s dst ds w h under;
+			return;
+		;;
+		if fx is not 2 and fy is not 2
+			# a quarter both ways: the average of a b (this row's, or the next's) and an h (this
+			# column's, or the next's)
+			ptr<u8> gb: g;
+			if fy is 3
+				gb is g + s;
+			;;
+			ptr<u8> gh: g;
+			if fx is 3
+				gh is g + 1;
+			;;
+			call Corner: gb gh s dst ds w h;
+			return;
+		;;
+		# The middle, and the quarters beside it. The sums across, unrounded, of the block's rows
+		# and the two above and three below: sums:(r * 16 + i) is row r - 2's at column i.
+		int sums[336];
+		call Sums: g - 2 * s s addr sums w h + 5;
+		if fx is 2 and fy is 2
+			call Middle: addr sums dst ds w h (-1);
+		;;
+		elif fx is 2
+			# (with the b of this row, or the next)
+			int brow: 2;
+			if fy is 3
+				brow is 3;
+			;;
+			call Middle: addr sums dst ds w h brow;
+		;;
+		else
+			# (with the h of this column, or the next)
+			ptr<u8> gh2: g;
+			if fx is 3
+				gh2 is g + 1;
+			;;
+			call MiddleDown: addr sums gh2 s dst ds w h;
+		;;
+	[end]
+
+	# b or h for each pixel of a block (the six-tap filter along `way`: 1 across, the row's length
+	# down), or, with beside 0 or more, its average with the pixel that far along
+	[Half: ptr<u8> g: 0; int s: 0; int way: 1; ptr<u8> dst: 0; int ds: 0; int w: 0; int h: 0; int beside: -1;]
+		int w2: way * 2;
+		int w3: way * 3;
+		unsafe
+			while h > 0
+				h--;
+				ptr<u8> q: g;
+				ptr<u8> o: dst;
+				g is g + s;
+				dst is dst + ds;
+				while int i: 0; i < w; i++;
+					int v: (q:(i - w2) - 5 * q:(i - way) + 20 * q:i + 20 * q:(i + way) - 5 * q:(i + w2) + q:(i + w3) + 16) >> 5;
+					if v < 0
+						v is 0;
+					;;
+					if v > 255
+						v is 255;
+					;;
+					if beside >= 0
+						v is (q:(i + beside) + v + 1) >> 1;
+					;;
+					o:i is v as u8;
+				;;
 			;;
 		;;
 	[end]
 
-	# the six-tap filter's sum across (b1, unrounded) and down (h1) from the pixel at q
-	[TapH: ptr<u8> q: 0;]
-	[end: q:(-2) - 5 * q:(-1) + 20 * q:0 + 20 * q:1 - 5 * q:2 + q:3]
+	# the average of the b at gb and the h at gh, for each pixel of a block
+	[Corner: ptr<u8> gb: 0; ptr<u8> gh: 0; int s: 0; ptr<u8> dst: 0; int ds: 0; int w: 0; int h: 0;]
+		int s2: s * 2;
+		int s3: s * 3;
+		unsafe
+			while h > 0
+				h--;
+				ptr<u8> qb: gb;
+				ptr<u8> qh: gh;
+				ptr<u8> o: dst;
+				gb is gb + s;
+				gh is gh + s;
+				dst is dst + ds;
+				while int i: 0; i < w; i++;
+					int b: (qb:(i - 2) - 5 * qb:(i - 1) + 20 * qb:i + 20 * qb:(i + 1) - 5 * qb:(i + 2) + qb:(i + 3) + 16) >> 5;
+					if b < 0
+						b is 0;
+					;;
+					if b > 255
+						b is 255;
+					;;
+					int v: (qh:(i - s2) - 5 * qh:(i - s) + 20 * qh:i + 20 * qh:(i + s) - 5 * qh:(i + s2) + qh:(i + s3) + 16) >> 5;
+					if v < 0
+						v is 0;
+					;;
+					if v > 255
+						v is 255;
+					;;
+					o:i is ((b + v + 1) >> 1) as u8;
+				;;
+			;;
+		;;
+	[end]
 
-	[TapV: ptr<u8> q: 0; int s: 0;]
-	[end: q:(-2 * s) - 5 * q:(0 - s) + 20 * q:0 + 20 * q:s - 5 * q:(2 * s) + q:(3 * s)]
+	# the unrounded sums across of `rows` rows from g on, w of each, into t, 16 to a row
+	[Sums: ptr<u8> g: 0; int s: 0; ptr<int> t: 0; int w: 0; int rows: 0;]
+		int at_: 0;
+		unsafe
+			while rows > 0
+				rows--;
+				ptr<u8> q: g;
+				g is g + s;
+				while int i: 0; i < w; i++;
+					t:(at_ + i) is q:(i - 2) - 5 * q:(i - 1) + 20 * q:i + 20 * q:(i + 1) - 5 * q:(i + 2) + q:(i + 3);
+				;;
+				at_++ 16;
+			;;
+		;;
+	[end]
 
-	# b: half a pixel right of q
-	[HalfH: ptr<u8> q: 0;]
-	[end: (Px: ((TapH: q) + 16) >> 5)]
+	# j for each pixel of a block, from the sums across (t: row r - 2's at r * 16); with brow 2 or
+	# 3, its average with the b of this row or the next (the rounded sum at that row)
+	[Middle: ptr<int> t: 0; ptr<u8> dst: 0; int ds: 0; int w: 0; int h: 0; int brow: -1;]
+		int at_: 0;
+		unsafe
+			while h > 0
+				h--;
+				ptr<u8> o: dst;
+				dst is dst + ds;
+				while int i: 0; i < w; i++;
+					int k: at_ + i;
+					int v: (t:k - 5 * t:(k + 16) + 20 * t:(k + 32) + 20 * t:(k + 48) - 5 * t:(k + 64) + t:(k + 80) + 512) >> 10;
+					if v < 0
+						v is 0;
+					;;
+					if v > 255
+						v is 255;
+					;;
+					if brow >= 0
+						int b: (t:(k + brow * 16) + 16) >> 5;
+						if b < 0
+							b is 0;
+						;;
+						if b > 255
+							b is 255;
+						;;
+						v is (b + v + 1) >> 1;
+					;;
+					o:i is v as u8;
+				;;
+				at_++ 16;
+			;;
+		;;
+	[end]
 
-	# h: half a pixel below
-	[HalfV: ptr<u8> q: 0; int s: 0;]
-	[end: (Px: ((TapV: q s) + 16) >> 5)]
+	# the average of j (from the sums across) and the h at gh, for each pixel of a block
+	[MiddleDown: ptr<int> t: 0; ptr<u8> gh: 0; int s: 0; ptr<u8> dst: 0; int ds: 0; int w: 0; int h: 0;]
+		int s2: s * 2;
+		int s3: s * 3;
+		int at_: 0;
+		unsafe
+			while h > 0
+				h--;
+				ptr<u8> q: gh;
+				ptr<u8> o: dst;
+				gh is gh + s;
+				dst is dst + ds;
+				while int i: 0; i < w; i++;
+					int k: at_ + i;
+					int v: (t:k - 5 * t:(k + 16) + 20 * t:(k + 32) + 20 * t:(k + 48) - 5 * t:(k + 64) + t:(k + 80) + 512) >> 10;
+					if v < 0
+						v is 0;
+					;;
+					if v > 255
+						v is 255;
+					;;
+					int hv: (q:(i - s2) - 5 * q:(i - s) + 20 * q:i + 20 * q:(i + s) - 5 * q:(i + s2) + q:(i + s3) + 16) >> 5;
+					if hv < 0
+						hv is 0;
+					;;
+					if hv > 255
+						hv is 255;
+					;;
+					o:i is ((hv + v + 1) >> 1) as u8;
+				;;
+				at_++ 16;
+			;;
+		;;
+	[end]
 
-	# j: half right and half below, from the unrounded sums across of six rows
-	[Center: ptr<u8> q: 0; int s: 0;]
-		int j1: (TapH: q - 2 * s) - 5 * (TapH: q - s) + 20 * (TapH: q) + 20 * (TapH: q + s) - 5 * (TapH: q + 2 * s) + (TapH: q + 3 * s);
-	[end: (Px: (j1 + 512) >> 10)]
+	# a chroma block from g, each pixel its four neighbors there weighted by dx and dy eighths
+	[Between: ptr<u8> g: 0; int stride: 0; ptr<u8> dst: 0; int ds: 0; int w: 0; int h: 0; int dx: 0; int dy: 0;]
+		int ca: (8 - dx) * (8 - dy);
+		int cb: dx * (8 - dy);
+		int cc: (8 - dx) * dy;
+		int cd: dx * dy;
+		unsafe
+			while h > 0
+				h--;
+				ptr<u8> r0: g;
+				ptr<u8> r1: g + stride;
+				ptr<u8> o: dst;
+				g is g + stride;
+				dst is dst + ds;
+				while int i: 0; i < w; i++;
+					o:i is ((ca * r0:i + cb * r0:(i + 1) + cc * r1:i + cd * r1:(i + 1) + 32) >> 6) as u8;
+				;;
+			;;
+		;;
+	[end]
 
-	# a chroma block at (x, y), w by h, moved by (mvx, mvy) in eighths of its pixels (8.4.2.2.2)
+	# A chroma block at (x, y), w by h, moved by (mvx, mvy) in eighths of its pixels (8.4.2.2.2):
+	# each pixel is its four neighbors in the reference, weighted by how near each is. Read straight
+	# from the reference when the block and the pixel past its right and bottom are inside the
+	# picture (nearly always); with each place kept inside it, the edges repeated, when not.
 	[Chroma: ptr<u8> src: 0; int stride: 0; int pw: 0; int ph: 0; int x: 0; int y: 0; int mvx: 0; int mvy: 0; int w: 0; int h: 0; ptr<u8> dst: 0; int ds: 8;]
 		int ix: x + (mvx >> 3);
 		int iy: y + (mvy >> 3);
@@ -985,6 +1258,15 @@ phi.MdH264Rec:Library
 		int cb: dx * (8 - dy);
 		int cc: (8 - dx) * dy;
 		int cd: dx * dy;
+		if ix >= 0 and iy >= 0 and ix + w + 1 <= pw and iy + h + 1 <= ph
+			ptr<u8> g: src + iy * stride + ix;
+			if dx is 0 and dy is 0
+				call Rows: g stride dst ds w h;
+				return;
+			;;
+			call Between: g stride dst ds w h dx dy;
+			return;
+		;;
 		while int j: 0; j < h; j++;
 			ptr<u8> r0: src + (Math.Clamp: iy + j 0 ph - 1) * stride;
 			ptr<u8> r1: src + (Math.Clamp: iy + j + 1 0 ph - 1) * stride;
