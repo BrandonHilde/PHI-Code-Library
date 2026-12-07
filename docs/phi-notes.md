@@ -505,7 +505,9 @@ a `u32`, or a `u32` of 2 billion or more going to an `int`)", and those two are 
 The cause: `Binder.ConvertChecked` (PHI `Compiler/Phi.Compiler/Semantics/Binder.cs`) checks only
 `u32` to `int` and `int`/`i16`/`i8` to `u32`; every other pair goes to `Convert` unchecked.
 Narrowing (`i64` to `int`) is refused at build time, so only these sign changes get through.
-Not fixed: a check here would change code that builds and runs today, so it waits for the user.
+Not fixed in 1.1. **Fixed in PHI 1.2** (the `phi-1.2` branch, 2026-12-07): a change of sign is
+checked as it runs at every width, as part of the rule that a number never changes on its way
+into another type (PHI's Plan.md, "Whole numbers"); `tests/number_conversions` has each case.
 
 ## A sum with a number between 2^31 and 2^32 is a u32's, and wraps (2026-12-07)
 
