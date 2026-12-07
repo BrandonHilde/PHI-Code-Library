@@ -488,3 +488,21 @@ timing wanders by. What's left in that list starts with `:first-child`, `:last-c
 Tried and taken out again: the loop that tries a list (`TryList`) split in two, the plain rules
 in a short loop of their own and the rest (constructable sheets, `:host`, `::slotted`, `::part`,
 `@container`) in a method apart. No faster.
+
+## A number changing sign on its way to or from a 64-bit type isn't caught (2026-12-06)
+
+Found while planning 1.2's file sizes, with the downloaded phi 1.1 (macOS). The reference says an
+error is raised for "a number that would come out as a different number (a negative one going to
+a `u32`, or a `u32` of 2 billion or more going to an `int`)", and those two are caught
+(`a u32 of 2 billion or more can't be an int ('x') on line 22`). The 64-bit ones aren't:
+
+| Stored | Into | Gives |
+|---|---|---|
+| an `i64` of -1 | a `u64` | 18446744073709551615, no error |
+| an `int` of -1 | a `u64` | 18446744073709551615, no error |
+| a `u64` of 10^19 | an `i64` | -8446744073709551616, no error |
+
+The cause: `Binder.ConvertChecked` (PHI `Compiler/Phi.Compiler/Semantics/Binder.cs`) checks only
+`u32` to `int` and `int`/`i16`/`i8` to `u32`; every other pair goes to `Convert` unchecked.
+Narrowing (`i64` to `int`) is refused at build time, so only these sign changes get through.
+Not fixed: a check here would change code that builds and runs today, so it waits for the user.
