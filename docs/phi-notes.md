@@ -506,3 +506,21 @@ The cause: `Binder.ConvertChecked` (PHI `Compiler/Phi.Compiler/Semantics/Binder.
 `u32` to `int` and `int`/`i16`/`i8` to `u32`; every other pair goes to `Convert` unchecked.
 Narrowing (`i64` to `int`) is refused at build time, so only these sign changes get through.
 Not fixed: a check here would change code that builds and runs today, so it waits for the user.
+
+## A sum with a number between 2^31 and 2^32 is a u32's, and wraps (2026-12-07)
+
+Found while writing PHI 1.2's conversion tests, and the same with the downloaded phi 1.1 (macOS):
+
+```phi
+int a: (0 - 2147483649);
+i64 b: (0 - 2147483649);
+i64 c: 0 - 2147483649;
+log a ' ' b ' ' c '\n';        # 2147483647 2147483647 2147483647
+```
+
+A number written in place that fits a `u32` but not an `int` (2147483648 to 4294967295) is a
+`u32`, and `int - u32` is worked out as a `u32`, so 0 - 2147483649 wraps round to 2147483647,
+even going into an `i64`. The reference says "literals past 32 bits are `i64`", which is true
+of these: they aren't past 32 bits, only past an `int`. C# works `int - uint` out as a `long`
+(-2147483649); C as an `unsigned` (wrapping, as PHI). Not changed: it's arithmetic, not the 1.2
+conversion rule, and is for the user to decide. `(0 as i64) - 2147483649` gives -2147483649.
