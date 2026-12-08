@@ -526,3 +526,24 @@ even going into an `i64`. The reference says "literals past 32 bits are `i64`", 
 of these: they aren't past 32 bits, only past an `int`. C# works `int - uint` out as a `long`
 (-2147483649); C as an `unsigned` (wrapping, as PHI). Not changed: it's arithmetic, not the 1.2
 conversion rule, and is for the user to decide. `(0 as i64) - 2147483649` gives -2147483649.
+
+**Fixed in PHI 1.2** (2026-12-07, the user: "Get working on the fixes"): an `int` and a `u32` are
+worked out as C# does, with what the compiler can see (an `i64` where the `int` may be negative
+and the `u32` may be past an `int`), and `0 - 2147483649`, numbers written in place whose answer
+doesn't fit, is an error, as in C# (it's worked out in a `u32`). (C# makes `0 - 2147483649u` an
+error too; the line above was about a variable minus it.) Of this library's 11 lines it changed,
+7 read digits as `n * 10 + (c - '0')` into a `u32` (now `n * 10 + c - '0'`), netlib's `Get16`
+gives a `u16` (a sum with it is a `u32`'s again), and 3 say `as` where the `int` is never negative.
+
+## Windows Defender removes a 32-bit PHI program as a trojan (2026-12-07)
+
+Found running PHI 1.2's suite in the Windows 11 ARM VM: `tests/web_program` built for 32-bit
+Windows (`--target windows`) doesn't run ("The system cannot execute the specified program").
+Defender's history (`Get-MpThreatDetection`) has each copy as `Trojan:Win32/Wacatac.B!ml`, severity
+5, removed as it's put in `C:\phi\run`. `!ml` is Defender's machine-learning guess, not a
+signature. The same test built by the committed compiler, before 1.2's number changes, is removed
+the same way, so it isn't those; 64-bit Windows's build of it runs, and it ran in this VM before
+(it's not in the VM's known failures of 2026-11-18). What in the program it's guessing from isn't
+known (it's the one that does TLS and HTTP, with its own sockets). Not changed: a user's Windows
+may do the same to a 32-bit PHI program; worth trying on the user's real Windows machine, and
+signing the programs (or reporting the false positive to Microsoft) would be the ways out.
