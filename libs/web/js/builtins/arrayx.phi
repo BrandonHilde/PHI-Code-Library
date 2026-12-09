@@ -650,8 +650,26 @@ phi.JsArrayMore:Library
 		if at_ >= len or at_ < 0.0
 			call JsErr.Range: 'Invalid index for with()';
 		;;
-		ptr<JsObj> made: (CopyAll: o);
-		made.elems:(at_ as u32) is (Js.Arg: args argc 1);
+		if len > 4294967295.0
+			call JsErr.Range: 'Invalid array length';
+		;;
+		# the copy is len long, as first read, with the value put at at_ on the way: a getter of
+		# the elements or of length can't change where it goes (as the spec has it)
+		ptr<JsObj> made: (JsObjs.NewArray: 0);
+		call Js.Push: (JsV.Obj: made);
+		u64 ov: (JsV.Obj: o);
+		u64 value: (Js.Arg: args argc 1);
+		f64 i: 0.0;
+		while i < len
+			call Js.Checkpoint;
+			if i is at_
+				call JsObjs.ArrayPush: made value;
+			;;
+			else
+				call JsObjs.ArrayPush: made (JsObjs.Get: o (Key: i) ov);
+			;;
+			i is i + 1.0;
+		;;
 	[end: (JsV.Obj: made)]
 
 	[ToSpliced: ptr<u64> args: 0; int argc: 0;]
@@ -818,8 +836,10 @@ phi.JsArrayMore:Library
 			i is i + 1.0;
 		;;
 		call JsArrayBuiltins.SetLength: removed del;
-		# the plain case, moving the tail in one go
-		if (Plain: o)
+		# the plain case, moving the tail in one go: only when the array is still as long as
+		# when start and del were worked out (a valueOf, the species getter or an element's
+		# getter may have changed it since, and then st + dc may be past its elements)
+		if (Plain: o) and (o.elem_len as f64) is len
 			u32 st: start as u32;
 			u32 dc: del as u32;
 			u32 ic: items as u32;

@@ -1,0 +1,73 @@
+# Inputs the 2026-12-08 audit found writing or reading outside memory, or stopping the program,
+# sent by a page (tests/page/crafted.html): Array splice and with after a valueOf shrinks the
+# array, subarray's and split's species constructors across script (with the collector run at
+# every chance), ImageData sizes that wrapped an int, putImageData of a fake or detached one,
+# drawImage and createPattern of a canvas resized while their arguments are read, and an @layer
+# name of 20000 parts. Each line is what the spec's steps give, or the error's name.
+use vectorlib;
+use weblib;
+use user.wholefile;
+
+phi.TestCrafted:Library
+{
+	u32 picture[4];
+	PageHost host;
+	int size: 0;
+	ptr<u8> html: 0;
+	int got: 0;
+	ptr<Page> page: 0;
+
+	# (what was the program's main code: suite.phi calls it)
+	[SuiteMain]
+		call Weblib.Start: 900000;
+		host.load is addr Load;
+		host.logger is addr Print;
+		host.canvas_text is addr CanvasText;
+		host.image_pixels is addr ImagePixels;
+		host.encode_png is addr EncodePng;
+		size is (WholeFile.Size: 'tests/page/crafted.html');
+		if size < 0
+			log 'no test page\n';
+			exit 1;
+		;;
+		html is new u8[size + 1];
+		got is (OS.ReadFile: 'tests/page/crafted.html' html size);
+		page is (Page.New: addr host 800.0 600.0);
+		call Js.SetStress: true;
+		call Page.Load: page html got as u32 'http://test.example/crafted.html';
+		call Page.Tick: page 5.0;
+		call Js.SetStress: false;
+		call Page.Free: page;
+	[end]
+
+	[Print: ptr<Page> p: 0; ptr<u8> text: 0; u32 n: 0; int level: 0;]
+		log text '\n';
+	[end]
+
+	[Load: ptr<Page> p: 0; ptr<u8> url: 0; PageLoad kind: PageLoad.DOCUMENT; u32 id: 0;]
+		call Page.Delivered: p id 404 0 0;
+	[end]
+
+	[CanvasText: ptr<Page> p: 0; ptr<u8> font: 0; ptr<u8> text: 0; u32 n: 0; ptr<VgPath> outline: 0; ptr<f64> size: 0; : bln]
+		f64 em: 10.0;
+		size:0 is n * em * 0.6;
+		size:1 is em * 0.8;
+		size:2 is em * 0.2;
+		if outline is not 0
+			while u32 i: 0; i < n; i++;
+				call outline.Rect: i * em * 0.6 + em * 0.05 0.0 - em * 0.7 em * 0.5 em * 0.7;
+			;;
+		;;
+	[end: true]
+
+	[ImagePixels: ptr<Page> p: 0; ptr<DomNode> n: 0; ptr<PageBitmap> into_: 0; : bln]
+		into_.pixels is addr picture:0;
+		into_.w is 2;
+		into_.h is 2;
+	[end: true]
+
+	[EncodePng: ptr<Page> p: 0; ptr<u32> pixels: 0; int w: 0; int h: 0; ptr<WlBuf> b: 0; : bln]
+		call b.Add: 0x89;
+		call b.AddZ: 'PNG';
+	[end: true]
+}

@@ -47,7 +47,7 @@ struct.MdH264Bits
 		while k > 0
 			int i: pos >> 3;
 			int b: 0;
-			if i < n
+			if i >= 0 and i < n
 				b is d:i;
 			;;
 			else
@@ -548,20 +548,28 @@ struct.MdH264
 		call Mem.Fill: p as ptr<u8> 0 sizeof MdH264Pic;
 	[end]
 
+	# (each by itself: after an allocation that failed partway, some are 0 and some aren't)
 	[FreeMbs]
-		if mb_slice is not 0
-			free mb_slice;
-			free mb_kind;
-			free mb_cbp;
-			free mb_qp;
-			free mb_cmode;
-			free mb_direct;
-			free ipm;
-			free nzf;
-			free mvd;
-			free tcnt;
-			mb_slice is 0;
-		;;
+		free mb_slice;
+		free mb_kind;
+		free mb_cbp;
+		free mb_qp;
+		free mb_cmode;
+		free mb_direct;
+		free ipm;
+		free nzf;
+		free mvd;
+		free tcnt;
+		mb_slice is 0;
+		mb_kind is 0;
+		mb_cbp is 0;
+		mb_qp is 0;
+		mb_cmode is 0;
+		mb_direct is 0;
+		ipm is 0;
+		nzf is 0;
+		mvd is 0;
+		tcnt is 0;
 		if sl_info is not 0
 			free sl_info;
 			sl_info is 0;
@@ -894,10 +902,16 @@ struct.MdH264
 			call Mem.Fill: addr s.ws4 16 96;
 			call Mem.Fill: addr s.ws8 16 128;
 		;;
-		s.log2_frame_num is (b.Ue) + 4;
+		# (each 0 to 12, plus 4, says the standard: one of 0x7FFFFFF0 made a slice header's
+		# frame_num a read of 2^31 bits, its position wrapping to before the data)
+		int log2_fn: (b.Ue);
+		if log2_fn < 0 or log2_fn > 12 return;
+		s.log2_frame_num is log2_fn + 4;
 		s.poc_type is (b.Ue);
 		if s.poc_type is 0
-			s.log2_poc_lsb is (b.Ue) + 4;
+			int log2_lsb: (b.Ue);
+			if log2_lsb < 0 or log2_lsb > 12 return;
+			s.log2_poc_lsb is log2_lsb + 4;
 		;;
 		elif s.poc_type is 1
 			s.poc_zero is (b.Flag);
@@ -1411,10 +1425,21 @@ struct.MdH264
 		if s.reorder >= 0 and s.reorder < reorder
 			reorder is s.reorder;
 		;;
-		w is mb_w * 16 - 2 * (s.crop_l + s.crop_r);
-		h is mb_h * 16 - 2 * (s.crop_t + s.crop_b);
-		crop_x is s.crop_l * 2;
-		crop_y is s.crop_t * 2;
+		# (in i64, each part checked: crops near 2^31 wrapped the int sum to a w and h bigger
+		# than the planes, which ToArgb and the page's pixels then went past)
+		i64 cw: (mb_w * 16) as i64 - 2 * ((s.crop_l as i64) + (s.crop_r as i64));
+		i64 ch: (mb_h * 16) as i64 - 2 * ((s.crop_t as i64) + (s.crop_b as i64));
+		bln cropped: s.crop_l >= 0 and s.crop_r >= 0 and s.crop_t >= 0 and s.crop_b >= 0 and cw > 0 and ch > 0;
+		w is 0;
+		h is 0;
+		crop_x is 0;
+		crop_y is 0;
+		if cropped
+			w is cw as int;
+			h is ch as int;
+			crop_x is s.crop_l * 2;
+			crop_y is s.crop_t * 2;
+		;;
 		if w <= 0 or h <= 0
 			w is mb_w * 16;
 			h is mb_h * 16;
@@ -1497,7 +1522,12 @@ struct.MdH264
 		tcnt is new u8[mbs * 24];
 		sl_cap is 64;
 		sl_info is new int[sl_cap * 5];
+		# (and with no memory, no size: a seek's Reset clears the failure, and with mb_w and mb_h
+		# as the picture's, the next StartPic saw no change and wrote through these, 0)
 		if mb_slice is 0 or mb_kind is 0 or mb_cbp is 0 or mb_qp is 0 or mb_cmode is 0 or mb_direct is 0 or ipm is 0 or nzf is 0 or mvd is 0 or tcnt is 0 or sl_info is 0
+			call FreeMbs;
+			mb_w is 0;
+			mb_h is 0;
 			call Fail: 'out of memory';
 			return false;
 		;;
@@ -1506,6 +1536,9 @@ struct.MdH264
 		;;
 		gray is new u8[ys * ph];
 		if gray is 0
+			call FreeMbs;
+			mb_w is 0;
+			mb_h is 0;
 			call Fail: 'out of memory';
 			return false;
 		;;
@@ -2939,6 +2972,12 @@ struct.MdH264
 			ctx is 59;
 			if v > 32 return 0;
 		;;
+		# (no more than the list has, as CAVLC's: 32 went past the weights' tables)
+		int most: nref0;
+		if l is 1
+			most is nref1;
+		;;
+		if v >= most return 0;
 	[end: v]
 
 	# mvd_lX's component (0 x, 1 y) for the partition at (x, y) (9.3.3.1.1.7)

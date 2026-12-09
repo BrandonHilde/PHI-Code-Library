@@ -1,0 +1,50 @@
+# MP4 files made to send medialib what the 2026-12-08 audit found (tools/media/make_crafted_mp4.py
+# makes them): MP3 in an MP4, both ways (its decoder was 0, as only .mp3 files made one); counts of
+# 0xFFFFFFFF in the sample tables of a small file (read past its end, then before it); an AAC
+# sample rate of 0 (divided by); and a track inside 5000 boxes (one call into the next for each).
+# Each is opened and its sound read: what it is, and how much there was, or why it's refused.
+use medialib;
+use memory.mem;
+use user.wholefile;
+
+phi.TestMediaCrafted:Library
+{
+	[SuiteMain]
+		call MediaLib.Start;
+		str names: 'mp3' 'mp3esds' 'stsc' 'aacrate0' 'deep';
+		while u32 k: 0; k < names.len; k++;
+			call One: names:k;
+		;;
+		log 'done\n';
+	[end]
+
+	[One: str name;]
+		str path: ('tests/media/crafted/' name '.mp4');
+		int size: (WholeFile.Size: path);
+		if size < 0
+			log name ': not there\n';
+			return;
+		;;
+		ptr<u8> data: new u8[size as u32 + 1];
+		int got: (OS.ReadFile: path data size);
+		ptr<MdMedia> m: (MdMedia.Open: data got as u32);
+		if m is 0
+			log name ': refused: ' MdMedia.error '\n';
+			free data;
+			return;
+		;;
+		u32 frames: 0;
+		u32 reads: 0;
+		while reads < 200
+			int n: (m.ReadAudio);
+			if n <= 0 and m.next >= m.packet_count
+				break;
+			;;
+			frames++ n as u32;
+			reads++;
+		;;
+		log name ': codec ' m.codec ', ' m.rate ' Hz, ' m.packet_count ' packets, ' frames ' samples read\n';
+		call MdMedia.Close: m;
+		free data;
+	[end]
+}

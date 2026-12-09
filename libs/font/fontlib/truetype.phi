@@ -85,6 +85,11 @@ struct.FntTrueType
 	ptr<FntFrame> frames;
 	u32 frame_room;
 	u32 depth;
+	# what one glyph may cost, as HarfBuzz limits it: components entered (a composite can name
+	# another K times, that one another K times...: K^depth), and tuples times points of
+	# variation deltas worked out (a composite's are worked out again for each component)
+	u32 parts_left;         # 4096 at a glyph's start
+	u64 delta_work_left;    # 0x10000000 at a glyph's start
 	ptr<u8> on_path;        # a bit for each glyph: a composite being loaded
 	int ret_pp1;            # what the glyph just loaded gave: its phantom point 1's x and advance
 	int ret_adv;
@@ -510,7 +515,15 @@ struct.FntTrueType
 		overlap is false;
 		o.points is 0;
 		o.contours is 0;
-		depth is 0;
+		# (a glyph that threw partway left its composites marked as being loaded: each was then
+		# refused as one that contains itself, for as long as the face was kept)
+		while depth > 0
+			depth--;
+			u32 left_g: frames:depth.glyph;
+			on_path:(left_g / 8) is (on_path:(left_g / 8) & ~(1 << (left_g % 8))) as u8;
+		;;
+		parts_left is 4096;
+		delta_work_left is 0x10000000;
 		if cff is not 0
 			# CFF: no shift, and the advance hmtx's
 			call cff.Glyph: g o;
@@ -553,6 +566,10 @@ struct.FntTrueType
 			call Record: src f;
 			f.base is o.points;
 			f.pending is true;
+			if parts_left is 0
+				throw 'a composite glyph of more than 4096 parts, all told';
+			;;
+			parts_left--;
 			call Enter: src f.index o;
 		;;
 		pp1 is ret_pp1;
@@ -633,8 +650,10 @@ struct.FntTrueType
 		if ((on_path:(g / 8) >> (g % 8)) & 1) is not 0
 			throw 'a composite glyph that contains itself';
 		;;
-		on_path:(g / 8) is (on_path:(g / 8) | (1 << (g % 8))) as u8;
+		# (the frame first, which may throw, then the mark: each mark has its frame, which Glyph
+		# clears after a throw)
 		call FrameRoom: (depth + 1);
+		on_path:(g / 8) is (on_path:(g / 8) | (1 << (g % 8))) as u8;
 		ptr<FntFrame> f: addr frames:depth;
 		depth++;
 		f.glyph is g;
@@ -1298,6 +1317,11 @@ struct.FntTrueType
 		;;
 		u32 field: (U16: src p);
 		u32 count: field & 0x0FFF;
+		u64 work: (count as u64) * ((n + 1) as u64);
+		if work > delta_work_left
+			throw 'a glyph whose variations take too long to work out';
+		;;
+		delta_work_left-- work;
 		u32 dp: p + (U16: src (p + 2));
 		u32 hp: p + 4;
 		if dp > stop return false;
@@ -1522,6 +1546,7 @@ struct.FntTrueType
 	[end: got]
 
 	[VariedAdvance: u8 src[]; u32 g: 0; int adv: 0; : int]
+		delta_work_left is 0x10000000;
 		u32 size: 0;
 		u32 pos: (Location: src g addr size);
 		u32 n: 0;

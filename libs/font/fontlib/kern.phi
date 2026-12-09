@@ -40,9 +40,15 @@ phi.FntKern:Library
 	u32 lookup_count;
 	u32 lookup_room;
 	# the kern features' lookup indexes, before they're sorted
-	ptr<u32> wanted;
-	u32 wanted_count;
-	u32 wanted_room;
+	# the lookups the kern features name, a bit for each of the 65536 indexes there can be; and
+	# what may be read and looked at while finding them, as HarfBuzz limits it (a font can name
+	# one feature 65535 times, and the same lookup by every index: 4 billion steps otherwise)
+	u32 wanted[2048];
+	u32 wants_left;
+	u32 subs_left;
+	const u32 MOST_WANTS: 262144;           # lookup indexes read from the features
+	const u32 MOST_SUBTABLES: 65536;        # subtables looked at, all told
+	const u32 MOST_PAIR_SUBTABLES: 4096;    # pair subtables kept, which Apply goes through for each pair
 	# the font and script set up last
 	ptr<FntTrueType> last_tt;
 	u32 last_script;
@@ -187,30 +193,38 @@ phi.FntKern:Library
 		u64 ls: chosen + dl;
 		u32 nfeat: (U16: fl);
 		u32 nl: (U16: ll);
-		wanted_count is 0;
+		while u32 z: 0; z < 2048; z++;
+			wanted:z is 0;
+		;;
+		wants_left is MOST_WANTS;
+		subs_left is MOST_SUBTABLES;
+		u32 pair_subs: 0;
 		u32 req: (U16: ls + 2);
 		u32 count: (U16: ls + 4);
 		if req is not 0xFFFF
 			call Feature: fl nfeat req;
 		;;
-		while u32 k: 0; k < count; k++;
+		while u32 k: 0; k < count and wants_left > 0; k++;
 			call Feature: fl nfeat (U16: ls + 6 + 2 * (k as u64));
 		;;
 		# the lookups, in the order of their indexes, each once, with subtables of pair adjustment
-		call Sort;
-		while u32 w: 0; w < wanted_count; w++;
-			u32 i: wanted:w;
-			if (w > 0 and wanted:(w - 1) is i) or i >= nl
+		while u32 i: 0; i < nl and subs_left > 0; i++;
+			if (wanted:(i >> 5) & (1 << (i & 31))) is 0
 				continue;
 			;;
 			u64 lp: ll + (U16: ll + 2 + 2 * (i as u64));
 			u32 nsub: (U16: lp + 4);
 			bln any: false;
-			while u32 k: 0; k < nsub and not any; k++;
+			while u32 k: 0; k < nsub and not any and subs_left > 0; k++;
 				any is ((Sub: lp k) is not 0);
+				subs_left--;
 			;;
 			if not any
 				continue;
+			;;
+			pair_subs++ nsub;
+			if pair_subs > MOST_PAIR_SUBTABLES
+				break;
 			;;
 			call Room;
 			lookups:lookup_count is lp;
@@ -232,45 +246,14 @@ phi.FntKern:Library
 		;;
 		u64 fp: fl + (U16: fl + 6 + 6 * (f as u64));
 		u32 n: (U16: fp + 2);
-		while u32 k: 0; k < n; k++;
+		while u32 k: 0; k < n and wants_left > 0; k++;
 			call Want: (U16: fp + 4 + 2 * (k as u64));
 		;;
 	[end]
 
 	[Want: u32 i: 0;]
-		if wanted_count >= wanted_room
-			u32 room: wanted_room * 2;
-			if room < 16
-				room is 16;
-			;;
-			ptr<u32> grown: new u32[room];
-			if grown is 0
-				return;
-			;;
-			while u32 k: 0; k < wanted_count; k++;
-				grown:k is wanted:k;
-			;;
-			if wanted is not 0
-				free wanted;
-			;;
-			wanted is grown;
-			wanted_room is room;
-		;;
-		wanted:wanted_count is i;
-		wanted_count++;
-	[end]
-
-	# the wanted lookups in order (insertion: there are few)
-	[Sort]
-		while u32 i: 1; i < wanted_count; i++;
-			u32 v: wanted:i;
-			u32 j: i;
-			while j > 0 and wanted:(j - 1) > v
-				wanted:j is wanted:(j - 1);
-				j--;
-			;;
-			wanted:j is v;
-		;;
+		wanted:(i >> 5) is wanted:(i >> 5) | (1 << (i & 31));
+		wants_left--;
 	[end]
 
 	[Room]
@@ -284,6 +267,12 @@ phi.FntKern:Library
 		ptr<u64> l: new u64[room];
 		ptr<u32> f: new u32[room];
 		ptr<u32> m: new u32[room];
+		if l is 0 or f is 0 or m is 0
+			free l;
+			free f;
+			free m;
+			throw 'out of memory';
+		;;
 		while u32 k: 0; k < lookup_count; k++;
 			l:k is lookups:k;
 			f:k is flags:k;

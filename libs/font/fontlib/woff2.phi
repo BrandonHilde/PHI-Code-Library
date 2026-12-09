@@ -280,7 +280,11 @@ phi.FntWoff2:Library
 		if packed > n - pos
 			throw 'WOFF2 data past the end of the file';
 		;;
-		# the tables, unpacked
+		# the tables, unpacked (none: a limit of 0 is Brotli's default of 64 MB, and the stream was
+		# unpacked to that before it was refused)
+		if total is 0
+			throw 'a WOFF2 font whose tables are all empty';
+		;;
 		u32 got: 0;
 		ptr<u8> stream: (CoreBrotli.Decode: d + pos packed total addr got);
 		if stream is 0
@@ -422,6 +426,7 @@ phi.FntWoff2:Library
 			call out_font.U8: 0;
 		;;
 		u32 head_at: 0;
+		u32 head_len: 0;
 		while u32 i: 0; i < count; i++;
 			int k: order:i;
 			ptr<u8> data: stream + starts:k;
@@ -443,6 +448,7 @@ phi.FntWoff2:Library
 			call out_font.Pad: 4;
 			if tags:k is TAG_HEAD
 				head_at is place;
+				head_len is len;
 				if len >= 12
 					# checkSumAdjustment is 0 while the checksums are worked out
 					call Mem.Fill: out_font.bytes + place + 8 0 4;
@@ -459,7 +465,9 @@ phi.FntWoff2:Library
 			call Put32: out_font.bytes rec + 8 place;
 			call Put32: out_font.bytes rec + 12 len;
 		;;
-		if head_at > 0
+		# (only into a head table that has checkSumAdjustment: one shorter is in the font as it
+		# came, and the face refuses it, but the 4 bytes would have gone past the font's end)
+		if head_at > 0 and head_len >= 12
 			u32 all: (Sum: out_font.bytes out_font.used);
 			call Put32: out_font.bytes head_at + 8 0xB1B0AFBA - all;
 		;;

@@ -105,6 +105,7 @@ phi.PageCanvas:Library
 	u32 changes: 0;
 
 	# magics for the path methods, shared by the context and Path2D
+	const i64 MOST_IMAGE_BYTES: 1000000000;     # an ImageData's data at most (as createImageData had it)
 	const u32 P_MOVE: 0;
 	const u32 P_LINE: 1;
 	const u32 P_QUAD: 2;
@@ -952,9 +953,12 @@ phi.PageCanvas:Library
 
 	[NewPattern: ptr<u64> args: 0; int argc: 0;]
 		call ThisCtx: args;
+		# the repetition first: its toString runs the page's script, which may resize a canvas
+		# that's the picture, freeing its pixels; the picture's pixels are taken after
+		ptr<JsStr> rep: (Str: (Js.Arg: args argc 1));
+		call Js.Push: (JsV.Str: rep);
 		PageBitmap pic;
 		if not (PictureOf: (Js.Arg: args argc 0) addr pic) return JsV.NULL;
-		ptr<JsStr> rep: (Str: (Js.Arg: args argc 1));
 		int how: (Which: rep 'repeat repeat-x repeat-y no-repeat');
 		if (Js.Arg: args argc 1) is JsV.NULL or rep.bytes is 0
 			how is 0;
@@ -1626,19 +1630,28 @@ phi.PageCanvas:Library
 	# drawImage(image, dx, dy), (image, dx, dy, dw, dh) or (image, sx, sy, sw, sh, dx, dy, dw, dh)
 	[DrawImage: ptr<u64> args: 0; int argc: 0;]
 		ptr<PageCanvasCtx> c: (ThisCtx: args);
+		# the numbers first: their valueOf runs the page's script, which may resize a canvas
+		# that's the picture, freeing its pixels; the picture's pixels are taken after
+		f64 v[8];
+		int wanted: 2;
+		if argc >= 9
+			wanted is 8;
+		;;
+		elif argc >= 5
+			wanted is 4;
+		;;
+		if not (Nums: args + 8 argc - 1 wanted addr v:0) return JsV.UNDEF;
 		PageBitmap pic;
 		if not (PictureOf: (Js.Arg: args argc 0) addr pic) return JsV.UNDEF;
-		f64 v[8];
 		f64 sx: 0.0;
 		f64 sy: 0.0;
 		f64 sw: pic.w as f64;
 		f64 sh: pic.h as f64;
-		f64 dx: 0.0;
-		f64 dy: 0.0;
+		f64 dx: v:0;
+		f64 dy: v:1;
 		f64 dw: sw;
 		f64 dh: sh;
-		if argc >= 9
-			if not (Nums: args + 8 argc - 1 8 addr v:0) return JsV.UNDEF;
+		if wanted is 8
 			sx is v:0;
 			sy is v:1;
 			sw is v:2;
@@ -1648,17 +1661,9 @@ phi.PageCanvas:Library
 			dw is v:6;
 			dh is v:7;
 		;;
-		elif argc >= 5
-			if not (Nums: args + 8 argc - 1 4 addr v:0) return JsV.UNDEF;
-			dx is v:0;
-			dy is v:1;
+		elif wanted is 4
 			dw is v:2;
 			dh is v:3;
-		;;
-		else
-			if not (Nums: args + 8 argc - 1 2 addr v:0) return JsV.UNDEF;
-			dx is v:0;
-			dy is v:1;
 		;;
 		if sw < 0.0
 			sx is sx + sw;
@@ -1703,6 +1708,10 @@ phi.PageCanvas:Library
 	[MakeImageData: int w: 0; int h: 0; u64 data: 0;]
 		if w <= 0 or h <= 0
 			call PageBind.DomError: 'IndexSizeError' 'The width and height must be more than 0';
+		;;
+		# (in i64: 16385 by 65536 is 2^32 + 2^18 bytes, which as an int was a 256 KB buffer)
+		if (w as i64) * (h as i64) * 4 > MOST_IMAGE_BYTES
+			call PageBind.DomError: 'IndexSizeError' 'That ImageData is too big';
 		;;
 		if data is JsV.UNDEF
 			ptr<JsNativeFn> u8c: (JsV.AsObj: (JsTyped.IntrinsicCtor: JsTyped.UINT8C)) as ptr<JsNativeFn>;
@@ -1753,7 +1762,7 @@ phi.PageCanvas:Library
 		;;
 		f64 w: (Float.Abs: (JsOps.ToNumber: first));
 		f64 h: (Float.Abs: (JsOps.ToNumber: (Js.Arg: args argc 1)));
-		if not (Finite: w) or not (Finite: h) or w * h * 4.0 > 1000000000.0
+		if not (Finite: w) or not (Finite: h) or w * h * 4.0 > MOST_IMAGE_BYTES as f64
 			call PageBind.DomError: 'IndexSizeError' 'That ImageData is too big';
 		;;
 	[end: (MakeImageData: w as int h as int JsV.UNDEF)]
@@ -1770,7 +1779,12 @@ phi.PageCanvas:Library
 		w:0 is (JsOps.ToNumber: (JsObjs.GetV: image (JsObjs.KeyZ: 'width'))) as int;
 		h:0 is (JsOps.ToNumber: (JsObjs.GetV: image (JsObjs.KeyZ: 'height'))) as int;
 		ptr<JsViewData> view: (JsTyped.ViewOf: (JsV.AsObj: data));
-		if w:0 <= 0 or h:0 <= 0 or (JsTyped.LenNow: view) < (w:0 * h:0 * 4) as u32
+		# (any object with these three will do, so its sizes are the page's: worked out in i64,
+		# and no more than an ImageData can be, so y * w + x fits an int)
+		if w:0 <= 0 or h:0 <= 0 or (w:0 as i64) * (h:0 as i64) * 4 > MOST_IMAGE_BYTES
+			call JsErr.Type: 'That ImageData is detached or too short';
+		;;
+		if ((JsTyped.LenNow: view) as i64) < (w:0 as i64) * (h:0 as i64) * 4
 			call JsErr.Type: 'That ImageData is detached or too short';
 		;;
 	[end: (JsTyped.At: view 0)]
@@ -1821,7 +1835,9 @@ phi.PageCanvas:Library
 		ptr<PageCanvasCtx> c: (ThisCtx: args);
 		int iw: 0;
 		int ih: 0;
-		ptr<u8> b: (BytesOf: (Js.Arg: args argc 0) addr iw addr ih);
+		# (the sizes first, which may run the page's getters; the bytes again below, after the
+		# numbers, whose valueOf may detach or shrink the buffer)
+		call BytesOf: (Js.Arg: args argc 0) addr iw addr ih;
 		f64 v[6];
 		if not (Nums: args + 8 argc - 1 2 addr v:0) return JsV.UNDEF;
 		int dx: (Float.Floor: v:0) as int;
@@ -1848,6 +1864,12 @@ phi.PageCanvas:Library
 			y0 is (Math.Max: ddy 0);
 			x1 is (Math.Min: ddx + ddw iw);
 			y1 is (Math.Min: ddy + ddh ih);
+		;;
+		int iw2: 0;
+		int ih2: 0;
+		ptr<u8> b: (BytesOf: (Js.Arg: args argc 0) addr iw2 addr ih2);
+		if iw2 is not iw or ih2 is not ih
+			call JsErr.Type: 'The ImageData changed while it was being put';
 		;;
 		while int y: y0; y < y1; y++;
 			int py: dy + y;

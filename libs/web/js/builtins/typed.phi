@@ -590,6 +590,20 @@ phi.JsTyped:Library
 		ptr<JsBufferData> d: o.data as ptr<JsBufferData>;
 	[end: d.bytes]
 
+	# the bytes of a buffer a native is given by script, with how many of them to use: refused
+	# unless v is an ArrayBuffer (or a shared one) holding that many. (The count is worked out
+	# first: its valueOf is the page's script, which may detach or shrink the buffer.)
+	[CheckedBytes: u64 v: 0; u64 count: 0; ptr<u32> n: 0; : ptr<u8>]
+		f64 want: (JsOps.ToInteger: count);
+		if not (IsBuffer: v)
+			call JsErr.Type: 'That isn\'t an ArrayBuffer';
+		;;
+		if want < 0.0 or want > (BytesLen: v) as f64
+			call JsErr.Range: 'That\'s more bytes than the buffer holds';
+		;;
+		n:0 is want as u32;
+	[end: (BytesOf: v)]
+
 	[BytesLen: u64 v: 0;]
 		ptr<JsObj> o: (JsV.AsObj: v);
 		ptr<JsBufferData> d: o.data as ptr<JsBufferData>;
@@ -1368,19 +1382,25 @@ phi.JsTyped:Library
 		f64 len: (LenNow: v) as f64;
 		f64 first: (JsOps.RelativeIndex: (Js.Arg: args argc 0) len 0.0);
 		u64 end_arg: (Js.Arg: args argc 1);
+		bln to_the_end: v.tracking and end_arg is JsV.UNDEF;
+		# end before the species constructor, as the spec has it: end's valueOf runs the page's
+		# script, which may collect, and the constructor is only in this local until it's pushed
+		f64 count: 0.0;
+		if not to_the_end
+			f64 last: (JsOps.RelativeIndex: end_arg len len);
+			count is last - first;
+			if count < 0.0
+				count is 0.0;
+			;;
+		;;
 		u64 c: (JsOps.Species: t (IntrinsicCtor: v.kind));
 		f64 begin_at: (v.offset as f64) + first * ((SizeOf: v.kind) as f64);
 		call Js.Push: v.buffer;
 		call Js.Push: (JsV.Num: begin_at);
-		if v.tracking and end_arg is JsV.UNDEF
+		if to_the_end
 			ptr<JsObj> m2: (Created: (Js.Construct: c 2) -1.0);
 			call SameContent: (ViewOf: m2).kind v.kind;
 			return (JsV.Obj: m2);
-		;;
-		f64 last: (JsOps.RelativeIndex: end_arg len len);
-		f64 count: last - first;
-		if count < 0.0
-			count is 0.0;
 		;;
 		call Js.Push: (JsV.Num: count);
 		ptr<JsObj> m3: (Created: (Js.Construct: c 3) -1.0);

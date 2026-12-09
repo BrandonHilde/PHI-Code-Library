@@ -92,6 +92,13 @@ phi.WireHttp:Library
 
 	# t = where url goes; false if it isn't http:// or https:// with a host, or doesn't fit
 	[Split: ptr<u8> url: 0; ptr<WireTarget> t: 0;]
+		# no spaces or control characters, as curl's URLs have none: the host and path go into the
+		# request as they are, and a CR LF in either began a header of the page's own
+		while u32 k: 0; url:k is not 0; k++;
+			if url:k <= 32 or url:k is 127
+				return false;
+			;;
+		;;
 		u32 i: 0;
 		if (StartsNoCase: url 'https://')
 			t.secure is true;
@@ -829,7 +836,9 @@ phi.WireHttp:Library
 		u8 codings[256];
 		int n: (Header: a 'Content-Encoding' addr codings 256);
 		if n <= 0 or a.body_length is 0 return true;
-		# the codings from the last back
+		# the codings from the last back: 5 at most, as curl has it (a body of 1 MB unpacked to 64 MB
+		# at each of 85 layers of 'br,br,...' was minutes of work for one answer)
+		int undone: 0;
 		int stop: n;
 		while stop > 0
 			int start: stop;
@@ -846,7 +855,13 @@ phi.WireHttp:Library
 			;;
 			u32 size: (to - from) as u32;
 			ptr<u8> c: addr codings:from;
-			if size > 0 and not (Undo: a c size) return false;
+			if size > 0
+				undone++;
+				if undone > 5
+					return (Unfailed: a 'the body has more than 5 Content-Encodings' '');
+				;;
+				if not (Undo: a c size) return false;
+			;;
 			stop is start - 1;
 		;;
 	[end: true]

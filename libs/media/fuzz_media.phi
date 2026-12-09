@@ -1,0 +1,225 @@
+# The crash fuzzer for medialib, shared by test_media_fuzz (a short run, every day) and
+# release_media_fuzz (the full run, for release). Good files of each kind (MP3, MP4 with AAC, Ogg
+# Vorbis, MP4 with H.264, WebM with VP8, and H.264 alone) changed at random with a fixed seed: bits
+# flipped, a byte set, a 16- or 32-bit field set to a number that causes trouble, cut short, a byte
+# put in or taken out; half of the changes in the first 4 KB, where the containers keep their
+# sizes and the codecs their setup, and half anywhere, which is mostly the codecs' own bits. Each
+# is opened, its sound decoded (40 packets at most) and its pictures (12 packets at most). Every
+# one must come back, opened or refused with a reason: a crash or a hang fails the test. (Whether
+# medialib decodes right is test_media's job.)
+# Each input is copied to the very end of a block of its own (Try), so that on the checking heap
+# (PHI's samples/own_heap) a read past it stops the program at the line that read it.
+# This is test code, which medialib.phi doesn't use, so it's no part of the library.
+use medialib;
+use memory.mem;
+use user.wholefile;
+
+phi.MdFuzz:Library
+{
+	u32 seed: 0x2545F491;
+	u32 opened: 0;
+	u32 refused: 0;
+	u32 sounds: 0;
+	u32 pictures: 0;
+	u32 bases_count: 0;
+	ptr<u8> base_data[8];
+	u32 base_len[8];
+	ptr<u8> work: 0;
+	u32 work_size: 0;
+
+	# rounds random changes of the files below; troubles: rounds of a troublesome number put at
+	# each 4-byte place of the first 512 bytes of each file
+	[Run: u32 rounds: 0; u32 troubles: 0;]
+		str names: 'tests/media/t-rex-roar.mp3' 'tests/media/plucks.m4a' 'tests/media/philosophy.oga'
+			'tests/media/flower.audio.mp4' 'tests/media/flower.low.video.mp4' 'tests/media/flower.webm'
+			'tests/media/shapes.h264';
+		while u32 s: 0; s < names.len; s++;
+			u32 size: 0;
+			base_data:bases_count is (Load: names:s addr size);
+			base_len:bases_count is size;
+			if size + 16 > work_size
+				work_size is size + 16;
+			;;
+			bases_count++;
+		;;
+		work is new u8[work_size];
+		log 'files to change: ' bases_count '\n';
+
+		while u32 n: 0; n < rounds; n++;
+			u32 which: (Next) % bases_count;
+			u32 len: base_len:which;
+			call Mem.Copy: work base_data:which len;
+			# where: half in the first 4 KB, half anywhere
+			u32 span: len;
+			if (n & 1) is 0 and span > 4096
+				span is 4096;
+			;;
+			u32 how: (Next) % 6;
+			if how is 0
+				u32 flips: 1 + (Next) % 3;
+				while u32 f: 0; f < flips; f++;
+					u32 at_byte: (Next) % span;
+					work:at_byte is (work:at_byte ^ (1 << ((Next) % 8))) as u8;
+				;;
+			;;
+			elif how is 1
+				work:((Next) % span) is ((Next) & 255) as u8;
+			;;
+			elif how is 2
+				call Field: work len ((Next) % span);
+			;;
+			elif how is 3
+				len is (Next) % len;
+			;;
+			elif how is 4
+				u32 at_byte: (Next) % span;
+				call Mem.Move: (work + at_byte + 1) (work + at_byte) (len - at_byte);
+				work:at_byte is ((Next) & 255) as u8;
+				len++;
+			;;
+			else
+				u32 at_byte: (Next) % span;
+				call Mem.Move: (work + at_byte) (work + at_byte + 1) (len - at_byte - 1);
+				len--;
+			;;
+			call Try: work len;
+		;;
+		log 'changed at random: ' opened ' opened, ' refused ' refused; ' sounds ' sound packets, ' pictures ' pictures\n';
+
+		opened is 0;
+		refused is 0;
+		sounds is 0;
+		pictures is 0;
+		while u32 t: 0; t < troubles; t++;
+			while u32 which: 0; which < bases_count; which++;
+				u32 len: base_len:which;
+				u32 top: 512;
+				if top > len - 4
+					top is len - 4;
+				;;
+				while u32 at_byte: 0; at_byte < top; at_byte++ 4;
+					call Mem.Copy: work base_data:which len;
+					call Put32: work at_byte (Trouble);
+					call Try: work len;
+				;;
+			;;
+		;;
+		log 'troublesome numbers: ' opened ' opened, ' refused ' refused; ' sounds ' sound packets, ' pictures ' pictures\n';
+		free work;
+		log 'done\n';
+	[end]
+
+	# Each input is copied to the very end of a block of its own, so that a decoder reading past
+	# it reads past the block: on the checking heap, whose next page can't be touched, that stops
+	# the program at the line that read it. (On the ordinary heap the bytes after it are the next
+	# block's, and nothing shows.)
+	[Try: ptr<u8> data: 0; u32 len: 0;]
+		u32 size: (len + 7) & 0xFFFFFFF8;
+		if size is 0
+			size is 8;
+		;;
+		ptr<u8> block: new u8[size];
+		ptr<u8> start: block + size - len;
+		call Mem.Copy: start data len;
+		call TryCopy: start len;
+		free block;
+	[end]
+
+	[TryCopy: ptr<u8> data: 0; u32 len: 0;]
+		ptr<MdMedia> m: (MdMedia.Open: data len);
+		if m is 0
+			if MdMedia.error.len is 0
+				log 'WRONG: refused with no reason\n';
+				exit 1;
+			;;
+			refused++;
+			return;
+		;;
+		opened++;
+		if m.has_audio
+			while u32 k: 0; k < 40; k++;
+				if (m.ReadAudio) <= 0 and m.next >= m.packet_count
+					break;
+				;;
+				sounds++;
+			;;
+		;;
+		if m.has_video
+			ptr<MdVideo> v: (MdVideo.Open: m);
+			if v is not 0
+				u32 top: m.vcount;
+				if top > 12
+					top is 12;
+				;;
+				while u32 k: 0; k < top; k++;
+					ptr<MdPacket> p: m.vpackets + k * sizeof MdPacket;
+					if (v.Decode: p) < 0
+						continue;
+					;;
+					while (v.Peek)
+						call v.Take;
+						if v.w <= 0 or v.h <= 0 or v.out_y is 0
+							log 'WRONG: a picture of ' v.w ' by ' v.h '\n';
+							exit 1;
+						;;
+						pictures++;
+					;;
+				;;
+				call v.Flush;
+				while (v.Peek)
+					call v.Take;
+					pictures++;
+				;;
+				call MdVideo.Free: v;
+			;;
+		;;
+		call MdMedia.Close: m;
+	[end]
+
+	[Field: ptr<u8> data: 0; u32 len: 0; u32 at_byte: 0;]
+		if at_byte + 4 > len return;
+		if ((Next) & 1) is 0
+			u32 v: (Trouble);
+			data:at_byte is (v >> 8) as u8;
+			data:(at_byte + 1) is (v & 255) as u8;
+			return;
+		;;
+		call Put32: data at_byte (Trouble);
+	[end]
+
+	[Trouble: : u32]
+		u32 values: 0 1 2 7 8 0xFF 0xFFFF 0x10000 0x7FFFFFFF 0x80000000 0xFFFFFFF8 0xFFFFFFFF;
+	[end: values:((Next) % 12)]
+
+	[Put32: ptr<u8> data: 0; u32 at_byte: 0; u32 v: 0;]
+		data:at_byte is (v >> 24) as u8;
+		data:(at_byte + 1) is ((v >> 16) & 255) as u8;
+		data:(at_byte + 2) is ((v >> 8) & 255) as u8;
+		data:(at_byte + 3) is (v & 255) as u8;
+	[end]
+
+	# xorshift32
+	[Next: : u32]
+		seed is seed ^ (seed << 13);
+		seed is seed ^ (seed >> 17);
+		seed is seed ^ (seed << 5);
+	[end: seed]
+
+	[Load: str path; ptr<u32> size_out: 0; : ptr<u8>]
+		int size: (WholeFile.Size: path);
+		if size < 0
+			log 'cannot read ' path '\n';
+			exit 1;
+		;;
+		ptr<u8> buffer: new u8[size as u32 + 1];
+		if buffer is 0
+			log 'out of memory reading ' path '\n';
+			exit 1;
+		;;
+		if (OS.ReadFile: path buffer size) is not size
+			log 'short read of ' path '\n';
+			exit 1;
+		;;
+		size_out:0 is size as u32;
+	[end: buffer]
+}

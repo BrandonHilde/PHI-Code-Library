@@ -97,6 +97,8 @@ struct.MdMedia
 	# The next packet of sound decoded: frames (to 8192), or 0 at the end.
 	[ReadAudio]
 		frames is 0;
+		# (a container's rate is the file's: one of 0 is no sound to read, not a division by 0)
+		if rate < 1 return 0;
 		while frames is 0
 			if next >= packet_count return 0;
 			ptr<MdPacket> p: packets + next * sizeof MdPacket;
@@ -144,6 +146,11 @@ struct.MdMedia
 	[end: frames]
 
 	[DecodeMp3: ptr<MdPacket> p: 0;]
+		# (an MP4 or a Media Source can say MP3 too, and only OpenMp3 made the decoder: it was 0)
+		if mp3 is 0
+			mp3 is (MdMp3.New);
+			if mp3 is 0 return 0;
+		;;
 		int n: (mp3.Frame: data + p.pos p.size as int);
 		if n <= 0 return 0;
 		if mp3.channels is 1
@@ -161,6 +168,7 @@ struct.MdMedia
 	[end: n]
 
 	[DecodeVorbis: ptr<MdPacket> p: 0;]
+		if vorbis is 0 return 0;
 		int n: (vorbis.Decode: data + p.pos p.size as int);
 		if n <= 0 return 0;
 		if n > 8192
@@ -170,6 +178,7 @@ struct.MdMedia
 	[end: n]
 
 	[DecodeAac: ptr<MdPacket> p: 0;]
+		if aac is 0 return 0;
 		int n: (aac.Decode: data + p.pos p.size as int);
 		if n <= 0 return 0;
 		call Mem.Copy: addr pcm as ptr<u8> (addr aac.pcm) as ptr<u8> (n * 4) as u32;
@@ -197,7 +206,7 @@ struct.MdMedia
 	# To (about) the given time: the next ReadAudio starts at the packet that holds it. (MP3 decodes two
 	# frames before it and drops them, so its reservoir and filters are as they'd have been.)
 	[SeekAudio: i64 us: 0;]
-		if packet_count is 0 return;
+		if packet_count is 0 or rate < 1 return;
 		u32 k: 0;
 		while k + 1 < packet_count
 			ptr<MdPacket> p: packets + (k + 1) * sizeof MdPacket;
@@ -207,7 +216,7 @@ struct.MdMedia
 			k++;
 		;;
 		u32 from: k;
-		if codec is MdMedia.CODEC_MP3
+		if codec is MdMedia.CODEC_MP3 and mp3 is not 0
 			call mp3.Reset;
 			if from >= 2
 				from is from - 2;
@@ -532,6 +541,10 @@ phi.MdMedia:Library
 					tag is (U16LE: m.data + body + 24) as int;      # (WAVE_FORMAT_EXTENSIBLE: its subformat)
 				;;
 				m.wav_float is (tag is 3);
+				if m.rate < 1
+					error is 'a WAV file of no sample rate';
+					return false;
+				;;
 				if tag is not 1 and tag is not 3
 					error is 'a WAV file whose samples aren\'t PCM';
 					return false;

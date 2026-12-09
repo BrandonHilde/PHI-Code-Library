@@ -296,6 +296,7 @@ struct.MdSource
 		MdMp4.height is 0;
 		MdMp4.rate is 0;
 		MdMp4.channels is 0;
+		MdMp4.walk_depth is 0;
 		call MdMp4.Walk: pos stop;
 		if MdMp4.failed or MdMp4.timescale is 0 or not (MdMedia.Decodes: MdMp4.codec)
 			return true;
@@ -606,13 +607,18 @@ struct.MdSource
 		;;
 		next_dts:t is dts;
 		if run_n > 0
-			call Splice: audio lo hi;
+			if not (Splice: audio lo hi)
+				return (MdSource.FailAt: 'out of memory for the packets');
+			;;
 			call AddRange: t lo hi;
 			call Mine;
 		;;
 	[end: data]
 
 	[Put: u32 pos: 0; u32 size: 0; i64 us: 0; u32 flags: 0;]
+		# (a segment's samples: each trun is held to a million, but a segment can have any number
+		# of them, and a sample of 0 bytes costs none of the file)
+		if run_n >= MdSource.MOST_PACKETS return false;
 		if run_n >= run_cap
 			u32 cap: run_cap * 2;
 			if cap < 256
@@ -638,7 +644,7 @@ struct.MdSource
 	# The segment's packets (run) into the MdMedia's list, in decode order: after what's there, or
 	# where what's there for the same time (from lo to hi) was, which goes (for video, on to the next
 	# key frame, which what follows can be decoded from).
-	[Splice: bln audio: false; i64 lo: 0; i64 hi: 0;]
+	[Splice: bln audio: false; i64 lo: 0; i64 hi: 0; : bln]
 		ptr<MdPacket> list: m.vpackets;
 		u32 count: m.vcount;
 		if audio
@@ -684,8 +690,10 @@ struct.MdSource
 				room is 256;
 			;;
 			ptr<MdPacket> grown: new MdPacket[room];
-			if grown is 0
-				throw 'out of memory for the packets';
+			# (refused, not thrown: Append is called by the page's script with nothing to catch it)
+			if grown is 0 or room > MdSource.MOST_PACKETS
+				free grown;
+				return false;
 			;;
 			if list is not 0
 				call Mem.Copy: grown as ptr<u8> list as ptr<u8> count * sizeof MdPacket;
@@ -714,7 +722,7 @@ struct.MdSource
 				m.vchanged is from;
 			;;
 		;;
-	[end]
+	[end: true]
 
 	# ---- what it has (buffered)
 
@@ -923,6 +931,7 @@ struct.MdSource
 
 phi.MdSource:Library
 {
+	const u32 MOST_PACKETS: 4000000;    # a track's packets at most (an hour of 60 fps is 216000)
 	# an MdMedia for sources to fill: nothing in it yet, its length not known
 	[Media: : ptr<MdMedia>]
 		call MdMp3Math.Start;
