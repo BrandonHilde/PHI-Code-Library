@@ -547,3 +547,11 @@ the same way, so it isn't those; 64-bit Windows's build of it runs, and it ran i
 known (it's the one that does TLS and HTTP, with its own sockets). Not changed: a user's Windows
 may do the same to a 32-bit PHI program; worth trying on the user's real Windows machine, and
 signing the programs (or reporting the false positive to Microsoft) would be the ways out.
+
+Again on 2026-12-10, the other way round: that day the committed compiler's build of it (PHI
+`e2f2a21`) ran in the VM, and the build with Windows' variables moved to a part of the file of
+their own (the next commit) was removed, now as `Trojan:Win32/Wacatac.H!ml`. The file's headers
+are right (one section over the whole file, sizes and offsets on pages), the same program built
+with `--debug` (two sections, the same code and variables) runs and passes, and 257 other 32-bit
+programs of the same layout run. So the guess follows the file's bytes, whichever way they fall,
+and not something PHI does wrong in one build; still the user's real Windows machine's to try.
