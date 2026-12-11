@@ -315,7 +315,9 @@ function Invoke-Suite {
 			$actualFile = "$name.$system.actual"
 			if (Test-Path $actualFile) { Remove-Item $actualFile }
 			if (Test-Path "$name.$system.first.actual") { Remove-Item "$name.$system.first.actual" }
-			$expected = Get-SuiteNormal (Get-Content -Raw "$name.expected" -ErrorAction SilentlyContinue)
+			# (as UTF-8, said outright: Windows PowerShell 5.1 would read a file with no mark at its
+			# start in the system's own code page, and five of weblib's hold text past ASCII)
+			$expected = Get-SuiteNormal (Get-Content -Raw -Encoding UTF8 "$name.expected" -ErrorAction SilentlyContinue)
 			$got = if ($stopped.ContainsKey($name)) { $null } else { Get-SuiteNormal $parts[$name] }
 			if ($got -ne $expected -and -not $stopped.ContainsKey($name)) {
 				$first = $got
