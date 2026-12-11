@@ -45,7 +45,14 @@ phi.MdAac:Library
 
 	[Free: ptr<MdAac> d: 0;]
 		if d is not 0
+			call d.Release;
 			free d;
+		;;
+	[end]
+
+	[FreeIf: ptr<u8> p: 0;]
+		if p is not 0
+			free p;
 		;;
 	[end]
 
@@ -166,6 +173,25 @@ struct.MdAac
 	i16 pcm[2048];              # what Decode gave: 1024 frames of left and right
 	int frames;
 
+	# The six arrays Config makes, given back: MdAac.Free calls it, and Config before it makes them
+	# again for another setup. (Free was only `free d;`, so every decoder that had been set up lost
+	# 49152 bytes when its file was closed: a 32-bit program that opened 2,600 AAC files ran out.)
+	[Release]
+		call MdAac.FreeIf: spec as ptr<u8>;
+		call MdAac.FreeIf: q as ptr<u8>;
+		call MdAac.FreeIf: overlap as ptr<u8>;
+		call MdAac.FreeIf: work as ptr<u8>;
+		call MdAac.FreeIf: frame as ptr<u8>;
+		call MdAac.FreeIf: tns_y as ptr<u8>;
+		spec is 0;
+		q is 0;
+		overlap is 0;
+		work is 0;
+		frame is 0;
+		tns_y is 0;
+		ready is false;
+	[end]
+
 	# The AudioSpecificConfig: false if it isn't AAC LC (or HE-AAC, played as its core).
 	[Config: ptr<u8> cfg: 0; int length: 0;]
 		if length < 2 return false;
@@ -207,6 +233,7 @@ struct.MdAac
 			MdAac.error is 'an AAC stream that isn\'t Low Complexity mono or stereo';
 			return false;
 		;;
+		call Release;
 		spec is new int[2 * 1024];
 		q is new int[2 * 1024];
 		overlap is new int[2 * 1024];
