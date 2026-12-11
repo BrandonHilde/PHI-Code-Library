@@ -579,3 +579,32 @@ Two causes, one ours and one PHI's:
 the others (`NAME.SYSTEM.first.actual`), fails where it finds no system to run a suite on (Windows
 PowerShell 5.1 has no `$IsWindows`: the suites ran nowhere and were listed as passed), and runs
 under Windows PowerShell 5.1.
+
+## Two release tests stopped as 32-bit Linux programs, at the heap's 128 MB (2026-12-11)
+
+Found on the Linux PC, the first time the libraries' release tests ran as 32-bit programs on a real
+machine (PHI 1.2's zip): medialib's `release_media_fuzz` stopped with "an empty object or a null
+pointer was used", and weblib's `release_js_limits` printed `RangeError` where it should have said
+"plenty again", and "nothing works after the heap ran out". PHI's heap was right both times (its
+counts were printed as each test went): what the tests found was ours. The second had been wrong
+as a 32-bit Linux program since PHI 1.1.
+
+- **medialib lost 49152 bytes for every AAC file closed.** `MdAac.Free` was `free d;`, and the six
+  arrays `Config` makes are plain pointers. After some 2,600 files the 32-bit heap was full; the
+  test's own `new` then gave 0, which it used. Fixed: `Release` gives them back, in `Free` and
+  before `Config` makes them again; the test says so when it's the one out of memory.
+- **A WebM float with its low word's top bit set wasn't opened.** `MdWebm.Float` ended with
+  `Float.FromWords: hi as int lo as int`, and `FromWords` takes a `u32` there: `lo as int` was a
+  negative number on its way into one, which PHI checks as the program runs. Worth remembering:
+  `as` says "these bits", but what it gives is then a number like any other, and a negative one
+  going into a `u32` parameter is still an error. Fixed: `lo` goes as it is. Five more of the
+  fuzz test's inputs open now, so its expected counts changed.
+- **An error thrown while a container was read lost the `MdMedia`** (33 KB): `OpenInner` only
+  closed it where the reader gave false. Fixed: it closes it either way.
+- **weblib's JS engine couldn't recover once the heap had filled.** Allocating never collects, and
+  a collection only marks what's dead, to be freed a little at each safepoint. So after the heap
+  said no, the next `Js.Eval` found the heap as full as before and couldn't compile its script,
+  not even `keep = null;`, which would have let go of what filled it. And an array that couldn't
+  grow raised its own RangeError without the collector hearing of it. Fixed: after the heap has
+  said no (or an array or a BigInt couldn't grow), the next `Js.Eval` begins with a whole
+  collection, swept at once. `Js.Call` doesn't yet: its function and `this` aren't rooted there.
