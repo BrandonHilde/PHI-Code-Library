@@ -555,3 +555,27 @@ are right (one section over the whole file, sizes and offsets on pages), the sam
 with `--debug` (two sections, the same code and variables) runs and passes, and 257 other 32-bit
 programs of the same layout run. So the guess follows the file's bytes, whichever way they fall,
 and not something PHI does wrong in one build; still the user's real Windows machine's to try.
+
+## A 32-bit program ran out of memory with most of its heap free (2026-12-10)
+
+Found on the user's Windows PC, in imagelib's suite as a 32-bit program: `test_jpeg`, `test_png` and
+`test_png_fuzz` said "out of memory for a 4096 by 4096 image" (64 MB) after `test_bmp` had run, and
+passed alone. It was the same on 32-bit Linux; `build.ps1` ran a test that differed once more by
+itself and said nothing, which had hidden it since the tests became one program.
+
+Two causes, one ours and one PHI's:
+
+- `testcases.phi` never gave back its 16 MB of cases (it was each test program's main code, which
+  ended in `exit`). Fixed: it frees what it took.
+- PHI's heap (`memory.program_heap`, `More`) asked the system for the whole of a block that didn't
+  fit, though the free block at the heap's end only lacked a little, and checked that whole size
+  against the heap's limit (128 MB in a 32-bit program). With 80 MB of heap, nearly 64 MB of it
+  free at the end, a 64 MB block was refused: 80 + 64 is over 128, where 57 KB more would have
+  done. Ten lines show it (two blocks, 16 MB and 64 MB, freed; then 16 MB and 64 KB, then 64 MB:
+  0). Fixed in PHI 1.2: only what the last block lacks is asked for (`tests/heap_limit_program`
+  has the case). A 64-bit program has no limit, so it only took more of the system than it needed.
+
+`build.ps1` now names the tests that passed only by themselves and keeps what they printed with
+the others (`NAME.SYSTEM.first.actual`), fails where it finds no system to run a suite on (Windows
+PowerShell 5.1 has no `$IsWindows`: the suites ran nowhere and were listed as passed), and runs
+under Windows PowerShell 5.1.

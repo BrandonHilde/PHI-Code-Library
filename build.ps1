@@ -181,15 +181,25 @@ $results = New-Object System.Collections.Generic.List[object]
 # the blank lines at the ends don't count; what differs is saved to NAME.SYSTEM.actual). A test that
 # fails runs once more by itself; one that stops the program is reported, and the tests after it run
 # in another start.
+# (Windows PowerShell 5.1, the one Windows comes with, has no $IsWindows, $IsMacOS or $IsLinux, and
+# its .NET no ArgumentList or Kill($true): it only runs on Windows, and $desktop says it's the one)
+$desktop = $PSVersionTable.PSEdition -ne 'Core'
+
 function Get-SuiteSystems {
 	$systems = @()
-	if ($IsMacOS) {
+	if ($desktop -or $IsWindows) { $systems += 'windows64', 'windows' }
+	elseif ($IsMacOS) {
 		$systems += 'macos'
 		if ($env:PHI_LINUX_RUN) { $systems += 'linux64', 'linux' }
 	}
 	elseif ($IsLinux) { $systems += 'linux64', 'linux' }
-	elseif ($IsWindows) { $systems += 'windows64', 'windows' }
 	return $systems
+}
+
+# one line of arguments for a program, as Windows' programs take them apart
+function Join-SuiteArguments {
+	param([string[]]$Arguments)
+	return (@($Arguments | ForEach-Object { if ($_ -match '[\s"]' -or $_ -eq '') { '"' + ($_ -replace '(\\*)"', '$1$1\"' -replace '(\\+)$', '$1$1') + '"' } else { $_ } }) -join ' ')
 }
 
 function Get-SuiteNormal {
@@ -210,7 +220,8 @@ function Invoke-SuiteProgram {
 	}
 	$info = New-Object System.Diagnostics.ProcessStartInfo
 	$info.FileName = $command
-	foreach ($a in $before + $Arguments) { $info.ArgumentList.Add($a) }
+	if ($desktop) { $info.Arguments = Join-SuiteArguments @($before + $Arguments) }
+	else { foreach ($a in $before + $Arguments) { $info.ArgumentList.Add($a) } }
 	$info.RedirectStandardOutput = $true
 	$info.RedirectStandardError = $true
 	# a PHI program prints UTF-8; without this, Windows' .NET reads it in the console's code page (437)
@@ -223,7 +234,9 @@ function Invoke-SuiteProgram {
 	$err = $process.StandardError.ReadToEndAsync()
 	$timedOut = -not $process.WaitForExit($Seconds * 1000)
 	if ($timedOut) {
-		$process.Kill($true)
+		# (and what it started)
+		if ($desktop) { & taskkill /t /f /pid $process.Id 2>&1 | Out-Null }
+		else { $process.Kill($true) }
 		$process.WaitForExit()
 	}
 	return [pscustomobject]@{ Output = $out.Result + $err.Result; Code = $(if ($timedOut) { -1 } else { $process.ExitCode }); TimedOut = $timedOut }
@@ -240,7 +253,14 @@ function Invoke-Suite {
 	$code = 0
 	$total = 0
 	$passed = 0
-	foreach ($system in Get-SuiteSystems) {
+	$alone = @()
+	$systems = @(Get-SuiteSystems)
+	if ($systems.Count -eq 0) {
+		# (never "0/0 passed": tests that didn't run haven't passed)
+		Write-Host "FAIL the suite: no system to run its $($names.Count) tests on was found" -ForegroundColor Red
+		return [pscustomobject]@{ Code = 1; Ran = $names.Count }
+	}
+	foreach ($system in $systems) {
 		$started = Get-Date
 		$outDir = Join-Path 'build' "$suiteName.$system"
 		$build = Invoke-Phi @('build', "$suiteName.phi", '-o', $outDir, '--target', $system)
@@ -294,13 +314,20 @@ function Invoke-Suite {
 			$total++
 			$actualFile = "$name.$system.actual"
 			if (Test-Path $actualFile) { Remove-Item $actualFile }
+			if (Test-Path "$name.$system.first.actual") { Remove-Item "$name.$system.first.actual" }
 			$expected = Get-SuiteNormal (Get-Content -Raw "$name.expected" -ErrorAction SilentlyContinue)
 			$got = if ($stopped.ContainsKey($name)) { $null } else { Get-SuiteNormal $parts[$name] }
 			if ($got -ne $expected -and -not $stopped.ContainsKey($name)) {
+				$first = $got
 				$again = Invoke-SuiteProgram $system $program @($name) $Timeout
 				$text = $again.Output -replace "`r", ''
 				$m = [regex]::Match($text, "(?s)=== suite begin $name`n(.*?)`n=== suite end $name")
 				if ($m.Success) { $got = Get-SuiteNormal $m.Groups[1].Value }
+				if ($got -eq $expected) {
+					# (it's said, and what it printed with the others is kept: see the end)
+					$alone += "$name ($system)"
+					[IO.File]::WriteAllText((Join-Path (Get-Location).Path "$name.$system.first.actual"), "$first")
+				}
 			}
 			if ($stopped.ContainsKey($name)) {
 				Write-Host "FAIL $name ($system)" -ForegroundColor Red
@@ -322,6 +349,10 @@ function Invoke-Suite {
 		Write-Host ("suite ({0}): {1} tests; built in {2:0} s, ran in {3:0} s" -f $system, $names.Count, ($built - $started).TotalSeconds, ($done - $built).TotalSeconds)
 	}
 	Write-Host "$passed/$total passed"
+	if ($alone.Count -gt 0) {
+		Write-Host "$($alone.Count) passed only by themselves: $($alone -join ', ')" -ForegroundColor Yellow
+		Write-Host "(with the tests before them they printed something else, kept in NAME.SYSTEM.first.actual: the tests share a program, so something an earlier one left is worth a look)"
+	}
 	return [pscustomobject]@{ Code = $code; Ran = $names.Count }
 }
 

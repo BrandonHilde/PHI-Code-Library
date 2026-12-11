@@ -79,6 +79,10 @@ came after `--` (test_js262 takes a test262 list that way).
 
 **When a test fails.** Its output didn't match: it's run once more by itself (no new build), and
 if it still doesn't match, what it printed is saved as `test_NAME.SYSTEM.actual` and the run fails.
+If it matches by itself, it passes, and the run says so at its end ("passed only by themselves"),
+with what it printed among the others kept as `test_NAME.SYSTEM.first.actual`: the tests share a
+program, so something an earlier one left behind is worth a look (it was memory, once: see
+phi-notes.md, 2026-12-10).
 It stopped the program (a crash, a hang past the time limit, an `exit 1`): its begin line has no
 end. It's reported with what it had printed, and the suite is started again with the tests after
 it, so one crash doesn't hide the rest. The crash still has to be fixed, and after the fix the run
