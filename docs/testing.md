@@ -112,6 +112,17 @@ that have them (core 3, font 3, image 9, web 4: `release_suite.phi`, which `buil
 nine in 44 s, web's four in 20 s after 56 s of building. A compiled test (`tests/use/`) is one
 program a library already.
 
+**weblib's `release_js_limits` passes only by itself as a 32-bit program** (found 2026-12-11 on
+the Linux PC; so before then, hidden by its failing alone too): after `release_html_perf` in the
+same program, "a deep rope" is a `RangeError`. It isn't a leak. The test is sized to sit near a
+32-bit heap's 128 MB when it has the heap to itself (118 MB after the rope), and
+`release_html_perf` leaves 6 MB of names weblib keeps for good (`WlAtoms`: an atom is never freed,
+and one of its shapes makes 100,000 attribute names), with some 12 MB of the heap's free memory in
+pieces smaller than the 1.1 MB regions `WlAlloc` asks for. (It left 6 MB of its own buffers too,
+which it now frees; that alone wasn't enough.) Even with nothing left behind, the four together
+pass by under 1 MB. To settle after PHI 1.2: the suite's order, or a collection in the engine when
+a region is refused.
+
 **fontlib's three release tests fail, and did as programs of their own** (found 2026-11-30, by
 running the suite and then the same tests alone at the commit before): `tests/ttf/release.bin`
 was made before fontlib read OpenType CFF, so its rules say `tag-otto` is refused for "CFF

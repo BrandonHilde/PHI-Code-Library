@@ -608,3 +608,8 @@ as a 32-bit Linux program since PHI 1.1.
   grow raised its own RangeError without the collector hearing of it. Fixed: after the heap has
   said no (or an array or a BigInt couldn't grow), the next `Js.Eval` begins with a whole
   collection, swept at once. `Js.Call` doesn't yet: its function and `this` aren't rooted there.
+- **Not fixed, and not a leak: `release_js_limits` after `release_html_perf`** in the one 32-bit
+  program still gets a `RangeError` at its deep rope, and passes by itself (docs/testing.md has
+  the figures). What it showed that's worth keeping: weblib's atoms (every distinct tag, attribute
+  and class name, 62 bytes and two blocks each) are never freed, so a page can make that table
+  grow without limit in PHI OS's browser.
