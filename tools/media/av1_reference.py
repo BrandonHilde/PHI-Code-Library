@@ -8,18 +8,30 @@
 ffmpeg decodes the first video track with libdav1d (VideoLAN's decoder) and hands over each picture
 as it is shown, at its own size (never scaled to the first picture's); each gets "frame N crc Y/UV"
 as medialib's test prints them: a CRC-32 of the visible Y plane, then of the U and V planes one after
-the other. AV1's decoding process is exact, film grain included, so every conforming decoder gives
+the other. A stream of 10 bits comes as yuv420p10le, and its CRCs are of its samples' two bytes each,
+low byte first (rows without padding, as for 8 bits). AV1's decoding process is exact, film grain included, so every conforming decoder gives
 these pictures; --check decodes again with libaom (AOM's own) and says whether the two agree.
-Dumped frames are raw I420 (Y, then U, then V, visible size). Needs ffmpeg built with libdav1d (and
+Dumped frames are raw I420 (Y, then U, then V, visible size; 16-bit little-endian samples for 10 bits). Needs ffmpeg built with libdav1d (and
 libaom for --check)."""
 import re, subprocess, sys, zlib
 
 
+def sample_bytes(path):
+    """2 for a stream of more than 8 bits (its samples are 16-bit, little-endian), else 1."""
+    run = subprocess.run(['ffprobe', '-v', 'error', '-select_streams', 'v:0', '-show_entries',
+                          'stream=pix_fmt', '-of', 'csv=p=0', path], capture_output=True)
+    fmt = run.stdout.decode(errors='replace').strip()
+    if run.returncode != 0 or not fmt:
+        sys.exit('ffprobe failed:\n' + run.stderr.decode(errors='replace')[-600:])
+    return 2 if re.search(r'(9|10|12|14|16)(le|be)$', fmt) else 1
+
+
 def pictures(path, decoder):
-    """Each picture shown, as (width, height, bytes of I420)."""
+    """Each picture shown, as (width, height, bytes of I420, bytes a sample)."""
+    bps = sample_bytes(path)
     cmd = ['ffmpeg', '-v', 'info', '-nostdin', '-c:v', decoder, '-i', path, '-map', '0:v:0',
            '-noautoscale', '-fps_mode', 'passthrough', '-vf', 'showinfo',
-           '-pix_fmt', 'yuv420p', '-f', 'rawvideo', 'pipe:1']
+           '-pix_fmt', 'yuv420p10le' if bps == 2 else 'yuv420p', '-f', 'rawvideo', 'pipe:1']
     run = subprocess.run(cmd, capture_output=True)
     if run.returncode != 0:
         sys.exit('ffmpeg failed:\n' + run.stderr.decode(errors='replace')[-600:])
@@ -30,10 +42,10 @@ def pictures(path, decoder):
     at = 0
     for w, h in sizes:
         cw, ch = (w + 1) // 2, (h + 1) // 2
-        n = w * h + 2 * cw * ch
+        n = (w * h + 2 * cw * ch) * bps
         if at + n > len(data):
             sys.exit('ffmpeg gave fewer bytes than its pictures need')
-        out.append((w, h, data[at:at + n]))
+        out.append((w, h, data[at:at + n], bps))
         at += n
     if at != len(data):
         sys.exit('ffmpeg gave more bytes than its pictures need')
@@ -42,8 +54,8 @@ def pictures(path, decoder):
 
 def crcs(pics):
     lines = []
-    for k, (w, h, b) in enumerate(pics):
-        y = w * h
+    for k, (w, h, b, bps) in enumerate(pics):
+        y = w * h * bps
         lines.append('frame %d crc %d/%d' % (k, zlib.crc32(b[:y]), zlib.crc32(b[y:])))
     return lines
 
