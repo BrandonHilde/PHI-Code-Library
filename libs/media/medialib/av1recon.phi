@@ -1,26 +1,828 @@
 # MdAv1: reconstruction (7.12.3): dequantization, inverse transforms (7.13), and the transform helpers.
+#
+# The 1D transforms work in place on d.T (the specification's array T); the 2D process writes d.Residual
+# (Residual[ i ][ j ] is d.Residual:(i * 64 + j)), and reconstruct adds it to CurrFrame.
 
 use medialib.av1tables;
 use medialib.av1state;
 
 phi.MdAv1Recon:Library
 {
-	[find_tx_size: ptr<MdAv1> d: 0; int a0: 0; int a1: 0; : int]
-		throw 'AV1: find_tx_size isn\'t done yet';
+	# find_tx_size( w, h ) (5.11.36): the transform size w by h
+	[find_tx_size: ptr<MdAv1> d: 0; int w: 0; int h: 0; : int]
+		int txSz: 0;
+		while txSz < TX_SIZES_ALL
+			if (MdAv1Tables.Tx_Width:txSz is w) and (MdAv1Tables.Tx_Height:txSz is h)
+				return txSz;
+			;;
+			txSz++;
+		;;
+		throw 'AV1: no transform size for the block';
 	[end: 0]
 
-	# get_scan( txSz ): the scan order for the transform block being read (a table of positions)
+	# get_scan( txSz ) (5.11.41): the scan order for the transform block being read (a table of positions)
 	[get_scan: ptr<MdAv1> d: 0; int txSz: 0; : ptr<u16>]
-		throw 'AV1: get_scan isn\'t done yet';
+		if txSz is TX_16X64
+			return addr MdAv1Tables.Default_Scan_16x32;
+		;;
+		if txSz is TX_64X16
+			return addr MdAv1Tables.Default_Scan_32x16;
+		;;
+		if MdAv1Tables.Tx_Size_Sqr_Up:txSz is TX_64X64
+			return addr MdAv1Tables.Default_Scan_32x32;
+		;;
+		int t: d.PlaneTxType;
+		if t is IDTX
+			return (MdAv1Recon.get_default_scan: txSz);
+		;;
+		bln preferRow: (t is V_DCT) or (t is V_ADST) or (t is V_FLIPADST);
+		bln preferCol: (t is H_DCT) or (t is H_ADST) or (t is H_FLIPADST);
+		if preferRow or preferCol
+			# (the one-dimensional types are only in the sets of sizes up to 16x16, which have these scans)
+			if MdAv1Tables.Tx_Size_Sqr_Up:txSz > TX_16X16
+				throw 'AV1: a one-dimensional transform type for a large transform';
+			;;
+			if preferRow
+				return (MdAv1Recon.get_mrow_scan: txSz);
+			;;
+			return (MdAv1Recon.get_mcol_scan: txSz);
+		;;
+	[end: (MdAv1Recon.get_default_scan: txSz)]
+
+	[get_mrow_scan: int txSz: 0; : ptr<u16>]
+		if txSz is TX_4X4 return addr MdAv1Tables.Mrow_Scan_4x4;
+		if txSz is TX_4X8 return addr MdAv1Tables.Mrow_Scan_4x8;
+		if txSz is TX_8X4 return addr MdAv1Tables.Mrow_Scan_8x4;
+		if txSz is TX_8X8 return addr MdAv1Tables.Mrow_Scan_8x8;
+		if txSz is TX_8X16 return addr MdAv1Tables.Mrow_Scan_8x16;
+		if txSz is TX_16X8 return addr MdAv1Tables.Mrow_Scan_16x8;
+		if txSz is TX_16X16 return addr MdAv1Tables.Mrow_Scan_16x16;
+		if txSz is TX_4X16 return addr MdAv1Tables.Mrow_Scan_4x16;
+	[end: addr MdAv1Tables.Mrow_Scan_16x4]
+
+	[get_mcol_scan: int txSz: 0; : ptr<u16>]
+		if txSz is TX_4X4 return addr MdAv1Tables.Mcol_Scan_4x4;
+		if txSz is TX_4X8 return addr MdAv1Tables.Mcol_Scan_4x8;
+		if txSz is TX_8X4 return addr MdAv1Tables.Mcol_Scan_8x4;
+		if txSz is TX_8X8 return addr MdAv1Tables.Mcol_Scan_8x8;
+		if txSz is TX_8X16 return addr MdAv1Tables.Mcol_Scan_8x16;
+		if txSz is TX_16X8 return addr MdAv1Tables.Mcol_Scan_16x8;
+		if txSz is TX_16X16 return addr MdAv1Tables.Mcol_Scan_16x16;
+		if txSz is TX_4X16 return addr MdAv1Tables.Mcol_Scan_4x16;
+	[end: addr MdAv1Tables.Mcol_Scan_16x4]
+
+	[get_default_scan: int txSz: 0; : ptr<u16>]
+		if txSz is TX_4X4 return addr MdAv1Tables.Default_Scan_4x4;
+		if txSz is TX_4X8 return addr MdAv1Tables.Default_Scan_4x8;
+		if txSz is TX_8X4 return addr MdAv1Tables.Default_Scan_8x4;
+		if txSz is TX_8X8 return addr MdAv1Tables.Default_Scan_8x8;
+		if txSz is TX_8X16 return addr MdAv1Tables.Default_Scan_8x16;
+		if txSz is TX_16X8 return addr MdAv1Tables.Default_Scan_16x8;
+		if txSz is TX_16X16 return addr MdAv1Tables.Default_Scan_16x16;
+		if txSz is TX_16X32 return addr MdAv1Tables.Default_Scan_16x32;
+		if txSz is TX_32X16 return addr MdAv1Tables.Default_Scan_32x16;
+		if txSz is TX_4X16 return addr MdAv1Tables.Default_Scan_4x16;
+		if txSz is TX_16X4 return addr MdAv1Tables.Default_Scan_16x4;
+		if txSz is TX_8X32 return addr MdAv1Tables.Default_Scan_8x32;
+		if txSz is TX_32X8 return addr MdAv1Tables.Default_Scan_32x8;
+	[end: addr MdAv1Tables.Default_Scan_32x32]
+
+	# is_tx_type_in_set( txSet, txType ) (5.11.40)
+	[is_tx_type_in_set: ptr<MdAv1> d: 0; int txSet: 0; int txType: 0; : int]
+		if (txType < 0) or (txType >= TX_TYPES) or (txSet < 0)
+			return 0;
+		;;
+		if d.is_inter is not 0
+			if txSet >= TX_SET_TYPES_INTER return 0;
+			return MdAv1Tables.Tx_Type_In_Set_Inter:(txSet * MdAv1Tables.Tx_Type_In_Set_Inter_D2 + txType);
+		;;
+		if txSet >= TX_SET_TYPES_INTRA return 0;
+	[end: MdAv1Tables.Tx_Type_In_Set_Intra:(txSet * MdAv1Tables.Tx_Type_In_Set_Intra_D2 + txType)]
+
+	# ---------------------------------------------------------------- dequantization functions (7.12.2)
+
+	[dc_q: ptr<MdAv1> d: 0; int b: 0; : int]
+	[end: MdAv1Tables.Dc_Qlookup:(((d.BitDepth - 8) >> 1) * MdAv1Tables.Dc_Qlookup_D2 + (MdAv1M.Clip3: 0 255 b))]
+
+	[ac_q: ptr<MdAv1> d: 0; int b: 0; : int]
+	[end: MdAv1Tables.Ac_Qlookup:(((d.BitDepth - 8) >> 1) * MdAv1Tables.Ac_Qlookup_D2 + (MdAv1M.Clip3: 0 255 b))]
+
+	[get_dc_quant: ptr<MdAv1> d: 0; int plane: 0; : int]
+		int qindex: (MdAv1Proc.get_qindex: d 0 (d.segment_id));
+		if plane is 0
+			return (MdAv1Recon.dc_q: d (qindex + d.DeltaQYDc));
+		;;
+		if plane is 1
+			return (MdAv1Recon.dc_q: d (qindex + d.DeltaQUDc));
+		;;
+	[end: (MdAv1Recon.dc_q: d (qindex + d.DeltaQVDc))]
+
+	[get_ac_quant: ptr<MdAv1> d: 0; int plane: 0; : int]
+		int qindex: (MdAv1Proc.get_qindex: d 0 (d.segment_id));
+		if plane is 0
+			return (MdAv1Recon.ac_q: d qindex);
+		;;
+		if plane is 1
+			return (MdAv1Recon.ac_q: d (qindex + d.DeltaQUAc));
+		;;
+	[end: (MdAv1Recon.ac_q: d (qindex + d.DeltaQVAc))]
+
+	# ---------------------------------------------------------------- the reconstruct process (7.12.3)
+
+	# reconstruct( plane, x, y, txSz ): dequantizes d.Quant into d.Dequant, inverse transforms it, and adds
+	# the residual to CurrFrame[ plane ] at x, y
+	[reconstruct: ptr<MdAv1> d: 0; int plane: 0; int x: 0; int y: 0; int txSz: 0; : int]
+		if (txSz < 0) or (txSz >= TX_SIZES_ALL)
+			throw 'AV1: bad transform size';
+		;;
+		if (plane < 0) or (plane > 2) or (d.segment_id < 0) or (d.segment_id > 7)
+			throw 'AV1: bad plane or segment';
+		;;
+		int dqDenom: 1;
+		if (txSz is TX_32X32) or (txSz is TX_16X32) or (txSz is TX_32X16) or (txSz is TX_16X64) or (txSz is TX_64X16)
+			dqDenom is 2;
+		;;
+		elif (txSz is TX_64X64) or (txSz is TX_32X64) or (txSz is TX_64X32)
+			dqDenom is 4;
+		;;
+		int log2W: MdAv1Tables.Tx_Width_Log2:txSz;
+		int log2H: MdAv1Tables.Tx_Height_Log2:txSz;
+		int w: 1 << log2W;
+		int h: 1 << log2H;
+		int tw: (MdAv1M.Min: 32 w);
+		int th: (MdAv1M.Min: 32 h);
+		int t: d.PlaneTxType;
+		bln flipUD: (t is FLIPADST_DCT) or (t is FLIPADST_ADST) or (t is V_FLIPADST) or (t is FLIPADST_FLIPADST);
+		bln flipLR: (t is DCT_FLIPADST) or (t is ADST_FLIPADST) or (t is H_FLIPADST) or (t is FLIPADST_FLIPADST);
+
+		# 1. dequantization
+		int dcQ: (MdAv1Recon.get_dc_quant: d plane);
+		int acQ: (MdAv1Recon.get_ac_quant: d plane);
+		ptr<u8> qm: 0;
+		int qmLevel: d.SegQMLevel:(plane * 8 + d.segment_id);
+		if (d.using_qmatrix is 1) and (t < IDTX) and (qmLevel < 15)
+			int qmPlane: 0;
+			if plane > 0
+				qmPlane is 1;
+			;;
+			qm is (MdAv1Tables.QmFor: qmLevel qmPlane);
+			if qm is 0
+				throw 'AV1: out of memory';
+			;;
+			qm is qm + MdAv1Tables.Qm_Offset:txSz;
+		;;
+		int top: (1 << (7 + d.BitDepth)) - 1;
+		int bottom: 0 - (1 << (7 + d.BitDepth));
+		while int i: 0; i < th; i++;
+			while int j: 0; j < tw; j++;
+				int level: d.Quant:(i * tw + j);
+				int dq2: 0;
+				if level is not 0
+					int q: acQ;
+					if (i is 0) and (j is 0)
+						q is dcQ;
+					;;
+					if qm is not 0
+						q is (MdAv1M.Round2: q * qm:(i * tw + j) 5);
+					;;
+					i64 dq: (level as i64) * q;
+					i64 mag: dq;
+					if dq < 0
+						mag is 0 - dq;
+					;;
+					dq2 is ((mag & 0xFFFFFF) as int) / dqDenom;
+					if dq < 0
+						dq2 is 0 - dq2;
+					;;
+					if dq2 > top
+						dq2 is top;
+					;;
+					if dq2 < bottom
+						dq2 is bottom;
+					;;
+				;;
+				d.Dequant:(i * 64 + j) is dq2;
+			;;
+		;;
+
+		# 2. the 2D inverse transform, into Residual
+		call MdAv1Recon.inverse_transform_2d: d txSz;
+
+		# 3. adding it to the prediction
+		ptr<u8> base: d.cur.plane:plane;
+		int stride: d.cur.stride:plane;
+		if (base is 0) or (x < 0) or (y < 0) or (x + w > stride)
+			throw 'AV1: transform block outside the frame';
+		;;
+		int pmax: (1 << d.BitDepth) - 1;
+		while int i: 0; i < h; i++;
+			int yy: i;
+			if flipUD
+				yy is h - i - 1;
+			;;
+			ptr<u8> row: base + (y + yy) * stride + x;
+			int ri: i * 64;
+			if flipLR
+				ri is ri + w - 1;
+			;;
+			int step: 1;
+			if flipLR
+				step is -1;
+			;;
+			unsafe
+				while int xx: 0; xx < w; xx++;
+					int v: row:xx + d.Residual:ri;
+					if v < 0
+						v is 0;
+					;;
+					if v > pmax
+						v is pmax;
+					;;
+					row:xx is v as u8;
+					ri is ri + step;
+				;;
+			;;
+		;;
 	[end: 0]
 
-	[is_tx_type_in_set: ptr<MdAv1> d: 0; int a0: 0; int a1: 0; : int]
-		throw 'AV1: is_tx_type_in_set isn\'t done yet';
-	[end: 0]
+	# ---------------------------------------------------------------- the 2D inverse transform process (7.13.3)
 
-	[reconstruct: ptr<MdAv1> d: 0; int a0: 0; int a1: 0; int a2: 0; int a3: 0; : int]
-		throw 'AV1: reconstruct isn\'t done yet';
-	[end: 0]
+	# the kinds of 1D transform
+	const int KIND_DCT: 0;
+	const int KIND_ADST: 1;
+	const int KIND_IDENTITY: 2;
+	const int KIND_WHT: 3;
 
+	[inverse_transform_2d: ptr<MdAv1> d: 0; int txSz: 0;]
+		int log2W: MdAv1Tables.Tx_Width_Log2:txSz;
+		int log2H: MdAv1Tables.Tx_Height_Log2:txSz;
+		int w: 1 << log2W;
+		int h: 1 << log2H;
+		int rowShift: 0;
+		int colShift: 0;
+		if d.Lossless is 0
+			rowShift is MdAv1Tables.Transform_Row_Shift:txSz;
+			colShift is 4;
+		;;
+		int rowRound: 0;
+		if rowShift > 0
+			rowRound is 1 << (rowShift - 1);
+		;;
+		int colRound: 0;
+		if colShift > 0
+			colRound is 1 << (colShift - 1);
+		;;
+		int rowClampRange: d.BitDepth + 8;
+		int colClampRange: (MdAv1M.Max: (d.BitDepth + 6) 16);
+		int colMax: (1 << (colClampRange - 1)) - 1;
+		int colMin: 0 - (1 << (colClampRange - 1));
+		bln rect: ((log2W - log2H) is 1) or ((log2H - log2W) is 1);
+
+		# which 1D transforms
+		int t: d.PlaneTxType;
+		int rowKind: KIND_IDENTITY;
+		int colKind: KIND_IDENTITY;
+		if d.Lossless is not 0
+			rowKind is KIND_WHT;
+			colKind is KIND_WHT;
+		;;
+		else
+			if (t is DCT_DCT) or (t is ADST_DCT) or (t is FLIPADST_DCT) or (t is H_DCT)
+				rowKind is KIND_DCT;
+			;;
+			elif (t is DCT_ADST) or (t is ADST_ADST) or (t is DCT_FLIPADST) or (t is FLIPADST_FLIPADST) or (t is ADST_FLIPADST) or (t is FLIPADST_ADST) or (t is H_ADST) or (t is H_FLIPADST)
+				rowKind is KIND_ADST;
+			;;
+			if (t is DCT_DCT) or (t is DCT_ADST) or (t is DCT_FLIPADST) or (t is V_DCT)
+				colKind is KIND_DCT;
+			;;
+			elif (t is ADST_DCT) or (t is ADST_ADST) or (t is FLIPADST_DCT) or (t is FLIPADST_FLIPADST) or (t is ADST_FLIPADST) or (t is FLIPADST_ADST) or (t is V_ADST) or (t is V_FLIPADST)
+				colKind is KIND_ADST;
+			;;
+		;;
+		# (the sets never give a large ADST or identity, but a broken stream might)
+		if ((rowKind is KIND_ADST) and (log2W > 4)) or ((colKind is KIND_ADST) and (log2H > 4)) or ((rowKind is KIND_IDENTITY) and (log2W > 5)) or ((colKind is KIND_IDENTITY) and (log2H > 5)) or ((rowKind is KIND_WHT) and ((log2W is not 2) or (log2H is not 2)))
+			throw 'AV1: a transform type the size doesn\'t have';
+		;;
+
+		# the row transforms (a row of zeros stays zeros, so those are only cleared)
+		while int i: 0; i < h; i++;
+			int ri: i * 64;
+			bln any: false;
+			if i < 32
+				unsafe
+					while int j: 0; j < w; j++;
+						int v: 0;
+						if j < 32
+							v is d.Dequant:(ri + j);
+						;;
+						if v is not 0
+							any is true;
+						;;
+						d.T:j is v;
+					;;
+				;;
+			;;
+			if not any
+				unsafe
+					while int j: 0; j < w; j++;
+						d.Residual:(ri + j) is 0;
+					;;
+				;;
+				continue;
+			;;
+			if rect
+				unsafe
+					while int j: 0; j < w; j++;
+						d.T:j is (d.T:j * 2896 + 2048) >> 12;
+					;;
+				;;
+			;;
+			call MdAv1Recon.transform_1d: d rowKind log2W rowClampRange 2;
+			unsafe
+				while int j: 0; j < w; j++;
+					# (and the clamping between the row and column transforms)
+					int v: (d.T:j + rowRound) >> rowShift;      # Round2( T[ j ], rowShift )
+					if v > colMax
+						v is colMax;
+					;;
+					if v < colMin
+						v is colMin;
+					;;
+					d.Residual:(ri + j) is v;
+				;;
+			;;
+		;;
+
+		# the column transforms
+		while int j: 0; j < w; j++;
+			unsafe
+				while int i: 0; i < h; i++;
+					d.T:i is d.Residual:(i * 64 + j);
+				;;
+			;;
+			call MdAv1Recon.transform_1d: d colKind log2H colClampRange 0;
+			unsafe
+				while int i: 0; i < h; i++;
+					d.Residual:(i * 64 + j) is (d.T:i + colRound) >> colShift;
+				;;
+			;;
+		;;
+	[end]
+
+	# one 1D transform of d.T, 2^n long, of a kind (KIND_...); r is the clamping range, shift the WHT's
+	[transform_1d: ptr<MdAv1> d: 0; int kind: 0; int n: 0; int r: 0; int shift: 0;]
+		if kind is KIND_DCT
+			call MdAv1Recon.inverse_dct: d n r;
+		;;
+		elif kind is KIND_ADST
+			if n is 2
+				call MdAv1Recon.inverse_adst4: d;
+			;;
+			elif n is 3
+				call MdAv1Recon.inverse_adst8: d r;
+			;;
+			else
+				call MdAv1Recon.inverse_adst16: d r;
+			;;
+		;;
+		elif kind is KIND_WHT
+			call MdAv1Recon.inverse_wht: d shift;
+		;;
+		else
+			call MdAv1Recon.inverse_identity: d n;
+		;;
+	[end]
+
+	# ---------------------------------------------------------------- 1D transforms (7.13.2)
+
+	# brev( numBits, x ): the bit reversal of numBits of x
+	[brev: int numBits: 0; int x: 0; : int]
+		int t: 0;
+		while int i: 0; i < numBits; i++;
+			int bit: (x >> i) & 1;
+			t is t + (bit << (numBits - 1 - i));
+		;;
+	[end: t]
+
+	[cos128: int angle: 0; : int]
+		int angle2: angle & 255;
+		if angle2 <= 64
+			return MdAv1Tables.Cos128_Lookup:angle2;
+		;;
+		if angle2 <= 128
+			return 0 - MdAv1Tables.Cos128_Lookup:(128 - angle2);
+		;;
+		if angle2 <= 192
+			return 0 - MdAv1Tables.Cos128_Lookup:(angle2 - 128);
+		;;
+	[end: MdAv1Tables.Cos128_Lookup:(256 - angle2)]
+
+	# B( a, b, angle, flip ): a butterfly rotation (and exchange, with flip)
+	[B: ptr<MdAv1> d: 0; int a: 0; int b: 0; int angle: 0; int flip: 0;]
+		i64 c: (MdAv1Recon.cos128: angle);
+		i64 s: (MdAv1Recon.cos128: angle - 64);
+		unsafe
+			i64 ta: d.T:a;
+			i64 tb: d.T:b;
+			int x: ((ta * c - tb * s + 2048) >> 12) as int;
+			int y: ((ta * s + tb * c + 2048) >> 12) as int;
+			if flip is 0
+				d.T:a is x;
+				d.T:b is y;
+			;;
+			else
+				d.T:a is y;
+				d.T:b is x;
+			;;
+		;;
+	[end]
+
+	# H( a, b, flip, r ): a Hadamard rotation, clamped to r bits
+	[H: ptr<MdAv1> d: 0; int a: 0; int b: 0; int flip: 0; int r: 0;]
+		if flip is not 0
+			int k: a;
+			a is b;
+			b is k;
+		;;
+		int hi: (1 << (r - 1)) - 1;
+		int lo: 0 - (1 << (r - 1));
+		unsafe
+			int x: d.T:a;
+			int y: d.T:b;
+			int u: x + y;
+			int v: x - y;
+			if u > hi
+				u is hi;
+			;;
+			if u < lo
+				u is lo;
+			;;
+			if v > hi
+				v is hi;
+			;;
+			if v < lo
+				v is lo;
+			;;
+			d.T:a is u;
+			d.T:b is v;
+		;;
+	[end]
+
+	# the inverse DCT array permutation process (7.13.2.2)
+	[dct_permutation: ptr<MdAv1> d: 0; int n: 0;]
+		int n0: 1 << n;
+		unsafe
+			while int i: 0; i < n0; i++;
+				d.copyT:i is d.T:i;
+			;;
+			while int i: 0; i < n0; i++;
+				d.T:i is d.copyT:(MdAv1Recon.brev: n i);
+			;;
+		;;
+	[end]
+
+	# the inverse DCT process (7.13.2.3): 2^n long, 2 <= n <= 6
+	[inverse_dct: ptr<MdAv1> d: 0; int n: 0; int r: 0;]
+		call MdAv1Recon.dct_permutation: d n;
+		if n is 6
+			while int i: 0; i < 16; i++;
+				call MdAv1Recon.B: d (32 + i) (63 - i) (63 - 4 * (MdAv1Recon.brev: 4 i)) 0;
+			;;
+		;;
+		if n >= 5
+			while int i: 0; i < 8; i++;
+				call MdAv1Recon.B: d (16 + i) (31 - i) (6 + ((MdAv1Recon.brev: 3 (7 - i)) << 3)) 0;
+			;;
+		;;
+		if n is 6
+			while int i: 0; i < 16; i++;
+				call MdAv1Recon.H: d (32 + i * 2) (33 + i * 2) (i & 1) r;
+			;;
+		;;
+		if n >= 4
+			while int i: 0; i < 4; i++;
+				call MdAv1Recon.B: d (8 + i) (15 - i) (12 + ((MdAv1Recon.brev: 2 (3 - i)) << 4)) 0;
+			;;
+		;;
+		if n >= 5
+			while int i: 0; i < 8; i++;
+				call MdAv1Recon.H: d (16 + 2 * i) (17 + 2 * i) (i & 1) r;
+			;;
+		;;
+		if n is 6
+			while int i: 0; i < 4; i++;
+				while int j: 0; j < 2; j++;
+					call MdAv1Recon.B: d (62 - i * 4 - j) (33 + i * 4 + j) (60 - 16 * (MdAv1Recon.brev: 2 i) + 64 * j) 1;
+				;;
+			;;
+		;;
+		if n >= 3
+			while int i: 0; i < 2; i++;
+				call MdAv1Recon.B: d (4 + i) (7 - i) (56 - 32 * i) 0;
+			;;
+		;;
+		if n >= 4
+			while int i: 0; i < 4; i++;
+				call MdAv1Recon.H: d (8 + 2 * i) (9 + 2 * i) (i & 1) r;
+			;;
+		;;
+		if n >= 5
+			while int i: 0; i < 2; i++;
+				while int j: 0; j < 2; j++;
+					call MdAv1Recon.B: d (30 - 4 * i - j) (17 + 4 * i + j) (24 + (j << 6) + ((1 - i) << 5)) 1;
+				;;
+			;;
+		;;
+		if n is 6
+			while int i: 0; i < 8; i++;
+				while int j: 0; j < 2; j++;
+					call MdAv1Recon.H: d (32 + i * 4 + j) (35 + i * 4 - j) (i & 1) r;
+				;;
+			;;
+		;;
+		while int i: 0; i < 2; i++;
+			call MdAv1Recon.B: d (2 * i) (2 * i + 1) (32 + 16 * i) (1 - i);
+		;;
+		if n >= 3
+			while int i: 0; i < 2; i++;
+				call MdAv1Recon.H: d (4 + 2 * i) (5 + 2 * i) i r;
+			;;
+		;;
+		if n >= 4
+			while int i: 0; i < 2; i++;
+				call MdAv1Recon.B: d (14 - i) (9 + i) (48 + 64 * i) 1;
+			;;
+		;;
+		if n >= 5
+			while int i: 0; i < 4; i++;
+				while int j: 0; j < 2; j++;
+					call MdAv1Recon.H: d (16 + 4 * i + j) (19 + 4 * i - j) (i & 1) r;
+				;;
+			;;
+		;;
+		if n is 6
+			while int i: 0; i < 2; i++;
+				while int j: 0; j < 4; j++;
+					call MdAv1Recon.B: d (61 - i * 8 - j) (34 + i * 8 + j) (56 - i * 32 + (j >> 1) * 64) 1;
+				;;
+			;;
+		;;
+		while int i: 0; i < 2; i++;
+			call MdAv1Recon.H: d i (3 - i) 0 r;
+		;;
+		if n >= 3
+			call MdAv1Recon.B: d 6 5 32 1;
+		;;
+		if n >= 4
+			while int i: 0; i < 2; i++;
+				while int j: 0; j < 2; j++;
+					call MdAv1Recon.H: d (8 + 4 * i + j) (11 + 4 * i - j) i r;
+				;;
+			;;
+		;;
+		if n >= 5
+			while int i: 0; i < 4; i++;
+				call MdAv1Recon.B: d (29 - i) (18 + i) (48 + (i >> 1) * 64) 1;
+			;;
+		;;
+		if n is 6
+			while int i: 0; i < 4; i++;
+				while int j: 0; j < 4; j++;
+					call MdAv1Recon.H: d (32 + 8 * i + j) (39 + 8 * i - j) (i & 1) r;
+				;;
+			;;
+		;;
+		if n >= 3
+			while int i: 0; i < 4; i++;
+				call MdAv1Recon.H: d i (7 - i) 0 r;
+			;;
+		;;
+		if n >= 4
+			while int i: 0; i < 2; i++;
+				call MdAv1Recon.B: d (13 - i) (10 + i) 32 1;
+			;;
+		;;
+		if n >= 5
+			while int i: 0; i < 2; i++;
+				while int j: 0; j < 4; j++;
+					call MdAv1Recon.H: d (16 + i * 8 + j) (23 + i * 8 - j) i r;
+				;;
+			;;
+		;;
+		if n is 6
+			while int i: 0; i < 8; i++;
+				int angle: 112;
+				if i < 4
+					angle is 48;
+				;;
+				call MdAv1Recon.B: d (59 - i) (36 + i) angle 1;
+			;;
+		;;
+		if n >= 4
+			while int i: 0; i < 8; i++;
+				call MdAv1Recon.H: d i (15 - i) 0 r;
+			;;
+		;;
+		if n >= 5
+			while int i: 0; i < 4; i++;
+				call MdAv1Recon.B: d (27 - i) (20 + i) 32 1;
+			;;
+		;;
+		if n is 6
+			while int i: 0; i < 8; i++;
+				call MdAv1Recon.H: d (32 + i) (47 - i) 0 r;
+				call MdAv1Recon.H: d (48 + i) (63 - i) 1 r;
+			;;
+		;;
+		if n >= 5
+			while int i: 0; i < 16; i++;
+				call MdAv1Recon.H: d i (31 - i) 0 r;
+			;;
+		;;
+		if n is 6
+			while int i: 0; i < 8; i++;
+				call MdAv1Recon.B: d (55 - i) (40 + i) 32 1;
+			;;
+		;;
+		if n is 6
+			while int i: 0; i < 32; i++;
+				call MdAv1Recon.H: d i (63 - i) 0 r;
+			;;
+		;;
+	[end]
+
+	# the inverse ADST input array permutation process (7.13.2.4)
+	[adst_in_permutation: ptr<MdAv1> d: 0; int n: 0;]
+		int n0: 1 << n;
+		unsafe
+			while int i: 0; i < n0; i++;
+				d.copyT:i is d.T:i;
+			;;
+			while int i: 0; i < n0; i++;
+				int idx: n0 - i - 1;
+				if i & 1 is 1
+					idx is i - 1;
+				;;
+				d.T:i is d.copyT:idx;
+			;;
+		;;
+	[end]
+
+	# the inverse ADST output array permutation process (7.13.2.5)
+	[adst_out_permutation: ptr<MdAv1> d: 0; int n: 0;]
+		int n0: 1 << n;
+		unsafe
+			while int i: 0; i < n0; i++;
+				d.copyT:i is d.T:i;
+			;;
+			while int i: 0; i < n0; i++;
+				int a: (i >> 3) & 1;
+				int b: ((i >> 2) & 1) ^ ((i >> 3) & 1);
+				int c: ((i >> 1) & 1) ^ ((i >> 2) & 1);
+				int e: (i & 1) ^ ((i >> 1) & 1);
+				int idx: ((e << 3) | (c << 2) | (b << 1) | a) >> (4 - n);
+				if i & 1 is 1
+					d.T:i is 0 - d.copyT:idx;
+				;;
+				else
+					d.T:i is d.copyT:idx;
+				;;
+			;;
+		;;
+	[end]
+
+	# the inverse ADST4 process (7.13.2.6)
+	[inverse_adst4: ptr<MdAv1> d: 0;]
+		i64 t0: d.T:0;
+		i64 t1: d.T:1;
+		i64 t2: d.T:2;
+		i64 t3: d.T:3;
+		i64 s0: SINPI_1_9 * t0;
+		i64 s1: SINPI_2_9 * t0;
+		i64 s2: SINPI_3_9 * t1;
+		i64 s3: SINPI_4_9 * t2;
+		i64 s4: SINPI_1_9 * t2;
+		i64 s5: SINPI_2_9 * t3;
+		i64 s6: SINPI_4_9 * t3;
+		i64 a7: t0 - t2;
+		i64 b7: a7 + t3;
+		s0 is s0 + s3;
+		s1 is s1 - s4;
+		s3 is s2;
+		s2 is SINPI_3_9 * b7;
+		s0 is s0 + s5;
+		s1 is s1 - s6;
+		i64 x0: s0 + s3;
+		i64 x1: s1 + s3;
+		i64 x2: s2;
+		i64 x3: s0 + s1;
+		x3 is x3 - s3;
+		d.T:0 is (MdAv1M.Round2L: x0 12) as int;
+		d.T:1 is (MdAv1M.Round2L: x1 12) as int;
+		d.T:2 is (MdAv1M.Round2L: x2 12) as int;
+		d.T:3 is (MdAv1M.Round2L: x3 12) as int;
+	[end]
+
+	# the inverse ADST8 process (7.13.2.7)
+	[inverse_adst8: ptr<MdAv1> d: 0; int r: 0;]
+		call MdAv1Recon.adst_in_permutation: d 3;
+		while int i: 0; i < 4; i++;
+			call MdAv1Recon.B: d (2 * i) (2 * i + 1) (60 - 16 * i) 1;
+		;;
+		while int i: 0; i < 4; i++;
+			call MdAv1Recon.H: d i (4 + i) 0 r;
+		;;
+		while int i: 0; i < 2; i++;
+			call MdAv1Recon.B: d (4 + 3 * i) (5 + i) (48 - 32 * i) 1;
+		;;
+		while int i: 0; i < 2; i++;
+			while int j: 0; j < 2; j++;
+				call MdAv1Recon.H: d (4 * j + i) (2 + 4 * j + i) 0 r;
+			;;
+		;;
+		while int i: 0; i < 2; i++;
+			call MdAv1Recon.B: d (2 + 4 * i) (3 + 4 * i) 32 1;
+		;;
+		call MdAv1Recon.adst_out_permutation: d 3;
+	[end]
+
+	# the inverse ADST16 process (7.13.2.8)
+	[inverse_adst16: ptr<MdAv1> d: 0; int r: 0;]
+		call MdAv1Recon.adst_in_permutation: d 4;
+		while int i: 0; i < 8; i++;
+			call MdAv1Recon.B: d (2 * i) (2 * i + 1) (62 - 8 * i) 1;
+		;;
+		while int i: 0; i < 8; i++;
+			call MdAv1Recon.H: d i (8 + i) 0 r;
+		;;
+		while int i: 0; i < 2; i++;
+			call MdAv1Recon.B: d (8 + 2 * i) (9 + 2 * i) (56 - 32 * i) 1;
+			call MdAv1Recon.B: d (13 + 2 * i) (12 + 2 * i) (8 + 32 * i) 1;
+		;;
+		while int i: 0; i < 4; i++;
+			while int j: 0; j < 2; j++;
+				call MdAv1Recon.H: d (8 * j + i) (4 + 8 * j + i) 0 r;
+			;;
+		;;
+		while int i: 0; i < 2; i++;
+			while int j: 0; j < 2; j++;
+				call MdAv1Recon.B: d (4 + 8 * j + 3 * i) (5 + 8 * j + i) (48 - 32 * i) 1;
+			;;
+		;;
+		while int i: 0; i < 2; i++;
+			while int j: 0; j < 4; j++;
+				call MdAv1Recon.H: d (4 * j + i) (2 + 4 * j + i) 0 r;
+			;;
+		;;
+		while int i: 0; i < 4; i++;
+			call MdAv1Recon.B: d (2 + 4 * i) (3 + 4 * i) 32 1;
+		;;
+		call MdAv1Recon.adst_out_permutation: d 4;
+	[end]
+
+	# the inverse Walsh-Hadamard transform process (7.13.2.10)
+	[inverse_wht: ptr<MdAv1> d: 0; int shift: 0;]
+		int a: d.T:0 >> shift;
+		int c: d.T:1 >> shift;
+		int e: d.T:2 >> shift;      # (the specification's d)
+		int b: d.T:3 >> shift;
+		a is a + c;
+		e is e - b;
+		int f: (a - e) >> 1;        # (its e)
+		b is f - b;
+		c is f - c;
+		a is a - b;
+		e is e + c;
+		d.T:0 is a;
+		d.T:1 is b;
+		d.T:2 is c;
+		d.T:3 is e;
+	[end]
+
+	# the inverse identity transform process (7.13.2.15): 2^n long, 2 <= n <= 5
+	[inverse_identity: ptr<MdAv1> d: 0; int n: 0;]
+		unsafe
+			if n is 2
+				while int i: 0; i < 4; i++;
+					d.T:i is (((d.T:i as i64) * 5793 + 2048) >> 12) as int;
+				;;
+			;;
+			elif n is 3
+				while int i: 0; i < 8; i++;
+					d.T:i is d.T:i * 2;
+				;;
+			;;
+			elif n is 4
+				while int i: 0; i < 16; i++;
+					d.T:i is (((d.T:i as i64) * 11586 + 2048) >> 12) as int;
+				;;
+			;;
+			else
+				while int i: 0; i < 32; i++;
+					d.T:i is d.T:i * 4;
+				;;
+			;;
+		;;
+	[end]
 }
-
