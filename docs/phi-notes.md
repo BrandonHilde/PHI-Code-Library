@@ -613,3 +613,31 @@ as a 32-bit Linux program since PHI 1.1.
   the figures). What it showed that's worth keeping: weblib's atoms (every distinct tag, attribute
   and class name, 62 bytes and two blocks each) are never freed, so a page can make that table
   grow without limit in PHI OS's browser.
+
+## A compiled library's own catches don't work in a program that calls C (2026-12-13, phi 1.2.0)
+
+Found by the PHI Media player (SDL3 and Vulkan, `--target linux64`): an error a `.philib` throws and
+catches inside itself isn't caught when the program also calls a C library. `MdMedia.Open` on a file
+that isn't media throws from `OpenInner` and catches it in `Open`; with `medialib.philib` the program
+stopped instead (`PHI: not a media file I know on line 412 in media.phi`), and with medialib's source
+beside the program it gave 0 and the reason, as it should. A program that calls no C is fine either
+way. The likely cause: a program that calls C reaches a thread's own data (where its catches are)
+through `gs`, `fs` being C's, and the library's finished code doesn't. The smallest case:
+
+```phi
+use vendor.sdl3;
+use medialib;
+
+phi.T:Program
+{
+	call MediaLib.Start;
+	log 'SDL ticks ' (SDL.GetTicks) '\n';           # any call into C
+	u8 junk[64];
+	ptr<MdMedia> m: (MdMedia.Open: addr junk 64);   # with medialib.philib: the program stops here
+	log 'open gave ' (m as u64) ': ' MdMedia.error '\n';
+	exit 0;
+}
+```
+
+**Here:** a program that calls C builds the libraries from source for now (PHI Media's `build.sh`
+does). **For PHI:** a fix, or an error when such a program uses a `.philib`.

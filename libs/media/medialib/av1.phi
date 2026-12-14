@@ -1,0 +1,192 @@
+# An AV1 decoder: MdAv1Dec's methods on an MdAv1 (av1state.phi), as MdVideo uses it.
+#
+#   ptr<MdAv1> d: (MdAv1Dec.New);
+#   bln ok: (MdAv1Dec.Configure: d av1c n);       # an MP4's or WebM's av1C (its sequence header), if any
+#   int n: (MdAv1Dec.Decode: d sample size us);   # a temporal unit: pictures ready, or -1 (d.error)
+#   while (MdAv1Dec.Take: d)                      # d.out_y, out_u, out_v, rows ys and uvs apart, w by h, at out_us
+#       ...
+#   call MdAv1Dec.Reset: d;                       # before a seek: decoding goes on from a key frame
+#   call MdAv1Dec.Free: d;
+#
+# It follows the specification (the AV1 Bitstream & Decoding Process Specification): the syntax is
+# av1syntax.phi, the symbol decoder av1bits.phi, its CDFs av1cdf.phi, and the processes the modules
+# av1proc.phi names. Pictures come out in the order they're shown, each with its packet's time.
+
+use memory.mem;
+use medialib.av1tables;
+use medialib.av1state;
+use medialib.av1bits;
+
+phi.MdAv1Dec:Library
+{
+	const int MOST_PIXELS: 35389440;     # 8192 x 4320: past it, a stream is refused
+
+	str error: [120];
+
+	[New: : ptr<MdAv1>]
+		ptr<MdAv1> d: new MdAv1;
+		if d is 0 return 0;
+		d.tile_cdf is new u16[CDF_SIZE];
+		d.frame_cdf is new u16[CDF_SIZE];
+		d.saved_cdf is new u16[CDF_SIZE];
+		if d.tile_cdf is 0 or d.frame_cdf is 0 or d.saved_cdf is 0
+			call Free: d;
+			return 0;
+		;;
+	[end: d]
+
+	[Free: ptr<MdAv1> d: 0;]
+		if d is 0 return;
+		call Reset: d;
+		call MdAv1Frame.FreeArrays: d;
+		if d.tile_cdf is not 0
+			free d.tile_cdf;
+		;;
+		if d.frame_cdf is not 0
+			free d.frame_cdf;
+		;;
+		if d.saved_cdf is not 0
+			free d.saved_cdf;
+		;;
+		free d;
+	[end]
+
+	# An av1C box's contents (ISO BMFF's AV1CodecConfigurationRecord, which WebM's CodecPrivate is too):
+	# four bytes, then OBUs (a sequence header) to read before the first sample.
+	[Configure: ptr<MdAv1> d: 0; ptr<u8> cfg: 0; int n: 0; : bln]
+		if n < 4 return true;
+		if (cfg:0 & 0x7F) is not 1
+			MdAv1Dec.error is 'not an AV1 configuration record';
+			return false;
+		;;
+		if n is 4 return true;
+	[end: (Decode: d cfg + 4 n - 4 (-1)) >= 0]
+
+	# A temporal unit's OBUs: how many pictures are ready to take, or -1 (error says why).
+	[Decode: ptr<MdAv1> d: 0; ptr<u8> data: 0; int n: 0; i64 us: 0; : int]
+		d.sample_us is us;
+		if call Obus: d data n throws err
+			MdAv1Dec.error is err.text;
+			d.error is err.text;
+			d.SeenFrameHeader is 0;
+			return -1;
+		;;
+	[end: d.shown_n]
+
+	[Obus: ptr<MdAv1> d: 0; ptr<u8> data: 0; int n: 0;]
+		d.buf is data;
+		d.buf_bits is n * 8;
+		d.bitpos is 0;
+		d.overrun is false;
+		while d.bitpos + 8 <= d.buf_bits
+			int start: d.bitpos;
+			call MdAv1Syn.obu_header: d;
+			int size: 0;
+			if d.obu_has_size_field is not 0
+				size is (MdAv1Bits.leb128: d);
+			;;
+			else
+				size is (d.buf_bits - d.bitpos) / 8;
+			;;
+			if d.overrun or size < 0 or d.bitpos + size * 8 > d.buf_bits
+				throw 'an OBU runs past the end of its packet';
+			;;
+			int stop: d.bitpos + size * 8;
+			d.obu_size is size;
+			call One: d size;
+			if d.overrun
+				throw 'an OBU is shorter than what it says it holds';
+			;;
+			d.bitpos is stop;
+			d.buf_bits is n * 8;
+		;;
+	[end]
+
+	# One OBU, its header read: those for another operating point's layers are passed over
+	[One: ptr<MdAv1> d: 0; int size: 0;]
+		int kind: d.obu_type;
+		if kind is not OBU_SEQUENCE_HEADER and kind is not OBU_TEMPORAL_DELIMITER and d.OperatingPointIdc is not 0 and d.obu_extension_flag is 1
+			int inTemporalLayer: (d.OperatingPointIdc >> d.temporal_id) & 1;
+			int inSpatialLayer: (d.OperatingPointIdc >> (d.spatial_id + 8)) & 1;
+			if inTemporalLayer is 0 or inSpatialLayer is 0 return;
+		;;
+		# what's read of it can't go past its end
+		d.buf_bits is d.bitpos + size * 8;
+		when kind
+			is OBU_SEQUENCE_HEADER
+				call MdAv1Syn.sequence_header_obu: d;
+				d.seen_sequence is true;
+			;;
+			is OBU_TEMPORAL_DELIMITER
+				call MdAv1Syn.temporal_delimiter_obu: d;
+			;;
+			is OBU_FRAME_HEADER OBU_REDUNDANT_FRAME_HEADER
+				if not d.seen_sequence
+					throw 'a frame before any sequence header';
+				;;
+				call MdAv1Syn.frame_header_obu: d;
+			;;
+			is OBU_TILE_GROUP
+				if d.SeenFrameHeader is 0
+					throw 'tiles before their frame header';
+				;;
+				call MdAv1Syn.tile_group_obu: d size;
+			;;
+			is OBU_FRAME
+				if not d.seen_sequence
+					throw 'a frame before any sequence header';
+				;;
+				call MdAv1Syn.frame_obu: d size;
+			;;
+			else
+			;;
+		;;
+	[end]
+
+	# The next picture to be shown: true, with out_y ... set (good until the next Decode or Take).
+	[Take: ptr<MdAv1> d: 0; : bln]
+		if d.shown_n is 0 return false;
+		ptr<MdAv1Pic> p: d.shown:0;
+		if d.taken is not 0
+			call MdAv1Frame.Release: d d.taken;
+		;;
+		d.taken is p;
+		while int i: 1; i < d.shown_n; i++;
+			d.shown:(i - 1) is d.shown:i;
+		;;
+		d.shown_n--;
+		d.out_y is p.plane:0;
+		d.out_u is p.plane:1;
+		d.out_v is p.plane:2;
+		d.ys is p.stride:0;
+		d.uvs is p.stride:1;
+		d.w is p.w:0;
+		d.h is p.h:0;
+		d.out_us is p.us;
+	[end: true]
+
+	# Before a seek: what's waiting is dropped, and so are the references (decoding goes on from a
+	# key frame). The sequence header is kept.
+	[Reset: ptr<MdAv1> d: 0;]
+		while int i: 0; i < d.shown_n; i++;
+			call MdAv1Frame.Release: d d.shown:i;
+		;;
+		d.shown_n is 0;
+		if d.taken is not 0
+			call MdAv1Frame.Release: d d.taken;
+			d.taken is 0;
+		;;
+		while int i: 0; i < 8; i++;
+			if d.FrameStore:i is not 0
+				call MdAv1Frame.Release: d d.FrameStore:i;
+				d.FrameStore:i is 0;
+			;;
+			d.RefValid:i is 0;
+		;;
+		if d.cur is not 0
+			call MdAv1Frame.Release: d d.cur;
+			d.cur is 0;
+		;;
+		d.SeenFrameHeader is 0;
+	[end]
+}

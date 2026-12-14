@@ -1,0 +1,279 @@
+# AV1's arithmetic (the specification's section 4.7), its descriptors for bits read plainly (4.10:
+# f(n), su(n), le(n), ns(n), uvlc(), leb128()), and the symbol decoder (8.2: init_symbol, read_symbol,
+# read_bool, read_literal, exit_symbol), as the specification gives them.
+#
+# Bits are read from d.buf, d.buf_bits long, at d.bitpos (bits from d.buf's start). Reading past the
+# end gives zeros and sets d.overrun, which the decoder treats as a damaged stream: nothing is read
+# outside the buffer.
+
+use medialib.av1tables;
+
+phi.MdAv1M:Library
+{
+	[Abs: int x: 0; : int]
+		if x < 0 return 0 - x;
+	[end: x]
+
+	[Min: int a: 0; int b: 0; : int]
+		if a < b return a;
+	[end: b]
+
+	[Max: int a: 0; int b: 0; : int]
+		if a > b return a;
+	[end: b]
+
+	[Clip3: int lo: 0; int hi: 0; int x: 0; : int]
+		if x < lo return lo;
+		if x > hi return hi;
+	[end: x]
+
+	[Clip1: ptr<MdAv1> d: 0; int x: 0; : int]
+		if x < 0 return 0;
+		int top: (1 << d.BitDepth) - 1;
+		if x > top return top;
+	[end: x]
+
+	[Round2: int x: 0; int n: 0; : int]
+		if n is 0 return x;
+	[end: (x + (1 << (n - 1))) >> n]
+
+	[Round2L: i64 x: 0; int n: 0; : i64]
+		if n is 0 return x;
+		i64 one: 1;
+	[end: (x + (one << (n - 1))) >> n]
+
+	[Round2Signed: int x: 0; int n: 0; : int]
+		if x >= 0 return (Round2: x n);
+	[end: 0 - (Round2: 0 - x n)]
+
+	[Round2SignedL: i64 x: 0; int n: 0; : i64]
+		if x >= 0 return (Round2L: x n);
+	[end: 0 - (Round2L: 0 - x n)]
+
+	[FloorLog2: int x: 0; : int]
+		int s: 0;
+		while x > 1
+			x is x >> 1;
+			s++;
+		;;
+	[end: s]
+
+	[CeilLog2: int x: 0; : int]
+		if x < 2 return 0;
+		int i: 1;
+		int p: 2;
+		while p < x
+			i++;
+			p is p << 1;
+		;;
+	[end: i]
+}
+
+phi.MdAv1Bits:Library
+{
+	# f(n): n bits, the first the most significant
+	[f: ptr<MdAv1> d: 0; int n: 0; : int]
+		int x: 0;
+		unsafe
+			while int i: 0; i < n; i++;
+				int bit: 0;
+				if d.bitpos < d.buf_bits
+					bit is (d.buf:(d.bitpos >> 3) >> (7 - (d.bitpos & 7))) & 1;
+				;;
+				else
+					d.overrun is true;
+				;;
+				d.bitpos++;
+				x is (x << 1) | bit;
+			;;
+		;;
+	[end: x]
+
+	[get_position: ptr<MdAv1> d: 0; : int]
+	[end: d.bitpos]
+
+	[su: ptr<MdAv1> d: 0; int n: 0; : int]
+		int value: (f: d n);
+		int sign: 1 << (n - 1);
+		if (value & sign) is not 0
+			value is value - 2 * sign;
+		;;
+	[end: value]
+
+	[ns: ptr<MdAv1> d: 0; int n: 0; : int]
+		int w: (MdAv1M.FloorLog2: n) + 1;
+		int m: (1 << w) - n;
+		int v: (f: d w - 1);
+		if v < m return v;
+		int extra: (f: d 1);
+	[end: (v << 1) - m + extra]
+
+	[le: ptr<MdAv1> d: 0; int n: 0; : int]
+		int t: 0;
+		while int i: 0; i < n; i++;
+			int b: (f: d 8);
+			if i < 4
+				t is t + (b << (i * 8));
+			;;
+		;;
+	[end: t]
+
+	# leb128(): sizes past 2^31 - 1 are refused (d.overrun), as no buffer here is that long
+	[leb128: ptr<MdAv1> d: 0; : int]
+		i64 value: 0;
+		while int i: 0; i < 8; i++;
+			int b: (f: d 8);
+			value is value | ((b & 0x7F) as i64 << (i * 7));
+			d.Leb128Bytes is i + 1;
+			if (b & 0x80) is 0
+				break;
+			;;
+		;;
+		if value > 0x7FFFFFFF
+			d.overrun is true;
+			return 0;
+		;;
+	[end: value as int]
+
+	[uvlc: ptr<MdAv1> d: 0; : int]
+		int zeros: 0;
+		while true
+			int done: (f: d 1);
+			if done is not 0 or d.overrun
+				break;
+			;;
+			zeros++;
+		;;
+		if zeros >= 31
+			d.overrun is true;
+			return 0;
+		;;
+		int value: (f: d zeros);
+	[end: value + (1 << zeros) - 1]
+
+	# byte_alignment( ): on to the next whole byte
+	[byte_alignment: ptr<MdAv1> d: 0;]
+		while (d.bitpos & 7) is not 0
+			int zero: (f: d 1);
+		;;
+	[end]
+}
+
+phi.MdAv1Sym:Library
+{
+	# init_symbol( sz ): the symbol decoder over the next sz bytes
+	[init_symbol: ptr<MdAv1> d: 0; int sz: 0;]
+		int numBits: (MdAv1M.Min: sz * 8 15);
+		int buf: (MdAv1Bits.f: d numBits);
+		int paddedBuf: buf << (15 - numBits);
+		d.SymbolValue is ((1 << 15) - 1) ^ paddedBuf;
+		d.SymbolRange is 1 << 15;
+		d.SymbolMaxBits is 8 * sz - 15;
+		# the tile's own copy of each CDF, and its intra frame y modes from their defaults
+		call MdAv1Cdfs.Copy: d.tile_cdf d.frame_cdf;
+		call MdAv1Tables.CopyCdf: (d.tile_cdf as ptr<u8>) + MdAv1Tables.CDF_IntraFrameYModeCdf * 2 addr MdAv1Tables.Default_Intra_Frame_Y_Mode_Cdf MdAv1Tables.CDF_IntraFrameYModeCdf_D1 * MdAv1Tables.CDF_IntraFrameYModeCdf_D2 * MdAv1Tables.CDF_IntraFrameYModeCdf_D3;
+	[end]
+
+	# read_symbol( cdf ): one symbol of n, cdf being n + 1 u16s in the tile's context
+	[read_symbol: ptr<MdAv1> d: 0; ptr<u16> cdf: 0; int n: 0; : int]
+		int cur: d.SymbolRange;
+		int symbol: -1;
+		int prev: 0;
+		unsafe
+			while true
+				symbol++;
+				prev is cur;
+				int f: (1 << 15) - cdf:symbol;
+				cur is (((d.SymbolRange >> 8) * (f >> EC_PROB_SHIFT)) >> (7 - EC_PROB_SHIFT)) + EC_MIN_PROB * (n - symbol - 1);
+				if d.SymbolValue >= cur or symbol >= n - 1
+					break;
+				;;
+			;;
+		;;
+		d.SymbolRange is prev - cur;
+		d.SymbolValue is d.SymbolValue - cur;
+		call Renormalize: d;
+		if d.disable_cdf_update is 0
+			unsafe
+				int count: cdf:n;
+				int rate: 3 + (MdAv1M.Min: (MdAv1M.FloorLog2: n) 2);
+				if count > 15
+					rate++;
+				;;
+				if count > 31
+					rate++;
+				;;
+				int tmp: 0;
+				while int i: 0; i < n - 1; i++;
+					if i is symbol
+						tmp is 1 << 15;
+					;;
+					int c: cdf:i;
+					if tmp < c
+						cdf:i is (c - ((c - tmp) >> rate)) as u16;
+					;;
+					else
+						cdf:i is (c + ((tmp - c) >> rate)) as u16;
+					;;
+				;;
+				if count < 32
+					cdf:n is (count + 1) as u16;
+				;;
+			;;
+		;;
+	[end: symbol]
+
+	[Renormalize: ptr<MdAv1> d: 0;]
+		int bits: 15 - (MdAv1M.FloorLog2: d.SymbolRange);
+		if bits is 0 return;
+		d.SymbolRange is d.SymbolRange << bits;
+		int numBits: (MdAv1M.Min: bits (MdAv1M.Max: 0 d.SymbolMaxBits));
+		int newData: (MdAv1Bits.f: d numBits);
+		int paddedData: newData << (bits - numBits);
+		d.SymbolValue is paddedData ^ (((d.SymbolValue + 1) << bits) - 1);
+		d.SymbolMaxBits is d.SymbolMaxBits - bits;
+	[end]
+
+	# read_bool( ): an even chance (its cdf's update is never used, so none is made)
+	[read_bool: ptr<MdAv1> d: 0; : int]
+		int cur: (((d.SymbolRange >> 8) * ((1 << 14) >> EC_PROB_SHIFT)) >> (7 - EC_PROB_SHIFT)) + EC_MIN_PROB;
+		int symbol: 0;
+		if d.SymbolValue < cur
+			symbol is 1;
+			d.SymbolRange is cur;
+		;;
+		else
+			d.SymbolRange is d.SymbolRange - cur;
+			d.SymbolValue is d.SymbolValue - cur;
+		;;
+		call Renormalize: d;
+	[end: symbol]
+
+	# L(n): read_literal( n )
+	[L: ptr<MdAv1> d: 0; int n: 0; : int]
+		int x: 0;
+		while int i: 0; i < n; i++;
+			x is 2 * x + (read_bool: d);
+		;;
+	[end: x]
+
+	# NS(n): as ns(n), its bits read by read_literal
+	[NS: ptr<MdAv1> d: 0; int n: 0; : int]
+		int w: (MdAv1M.FloorLog2: n) + 1;
+		int m: (1 << w) - n;
+		int v: (L: d w - 1);
+		if v < m return v;
+		int extra: (L: d 1);
+	[end: (v << 1) - m + extra]
+
+	# exit_symbol( ): past the tile's padding; its CDFs kept if it's the one the frame's are updated from
+	[exit_symbol: ptr<MdAv1> d: 0;]
+		if d.SymbolMaxBits < -14
+			d.overrun is true;
+		;;
+		d.bitpos is d.bitpos + (MdAv1M.Max: 0 d.SymbolMaxBits);
+		if d.disable_frame_end_update_cdf is 0 and d.TileNum is d.context_update_tile_id
+			call MdAv1Cdfs.Copy: d.saved_cdf d.tile_cdf;
+		;;
+	[end]
+}

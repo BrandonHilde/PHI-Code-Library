@@ -563,6 +563,41 @@ its tables worked out from fdlibm's functions so every system gets the same answ
 | Opus, VP9 | then: Wikipedia's and YouTube's |
 | Media Source Extensions | for YouTube, after those |
 
+### Phase 8: AV1 (2026-12-14)
+
+The owner, 2026-12-14: AV1 is to be part of the PHI Code Library, so that PHI programs play it
+natively. YouTube's downloads (and the PHI Media player's first test file: 3840x2160, 23.976 frames a
+second, Opus sound) are AV1. So **medialib** gets an AV1 decoder, `MdAv1`, behind `MdVideo` as VP8 and
+H.264 are: Main profile (8-bit 4:2:0) first, then 10-bit. Opus comes alongside, on its own branch.
+
+Written from the AV1 specification (AOMedia's, its source at github.com/AOMediaCodec/av1-spec), whose
+decoding process is written out exactly; its tables are read from that source by
+`tools/media/av1_tables.py`, which checks each against its dimensions and the default CDFs against
+dav1d's. Every picture is checked to the bit against dav1d (VideoLAN's decoder) by
+`tools/media/av1_reference.py`, which can also check that dav1d and libaom (AOM's own) agree. AV1's
+decoding is exact, film grain included, so every conforming decoder gives the same pictures.
+
+| Milestone | What | Shown by |
+|---|---|---|
+| M0 | The reference tool, the tables, test streams | ✓ the tables build; dav1d and libaom agree on the test streams |
+| M1 | Key frames: headers, the symbol decoder, partitions, every intra mode, coefficients, every transform | streams made without in-loop filters, every picture dav1d's |
+| M2 | Deblocking, CDEF, loop restoration, superres | any all-intra stream |
+| M3 | Inter frames: references, motion vector prediction, every inter mode (compound, masks, OBMC, warped motion), segmentation, skip mode | streams from libaom, SVT-AV1, rav1e and the hardware encoders |
+| M4 | Film grain, frame size changes, limits for hostile files, the README | |
+| M5 | Speed: profiling, loops the 64-bit optimiser makes vector code of, and work (tiles, rows of filtering) a program can run on threads of its own through a hook, since a library starts none | 1080p in real time; 4K at 24 frames a second is the aim |
+
+**Speed, measured 2026-12-14** (Intel Core Ultra 9 185H): a 4K frame of the target file takes dav1d
+8.8 ms on one thread with its assembly, libaom 26 ms; PHI's H.264 is about 2.7 times as slow as
+ffmpeg's plain C, and its VP8 3.7 times. A plain PHI AV1 decoder is expected to take 60 to 150 ms
+for a 4K frame on one thread, where 41.7 ms is real time: hence M5's threads. The target file has 32
+tiles a frame, each decoded on its own.
+
+**Table sizes.** The specification's tables are 133,000 values; a library's tables go into every
+program that uses it. The default CDFs (19,718 values) are kept as they are. Of Quantizer_Matrix's
+100,320, only the fundamental matrices (46,080) are kept, and the rest made from them the first time
+a stream uses quantizer matrices, as the specification's section 9.5.2 says (the script checks this
+gives every value of the table).
+
 ## Order, and what can run at once
 
 ```
