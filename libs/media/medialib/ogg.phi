@@ -1,8 +1,10 @@
 # Ogg (RFC 3533): pages of segments, a stream's packets made of them (a packet can go on from one
 # page to the next), each page's granule position saying how far the stream has got. The first
-# Vorbis stream's packets become an MdMedia's sound: its three headers set the decoder up, and
-# the rest are its packets, copied one after another (as they may cross pages) into a buffer of
-# the MdMedia's own.
+# Vorbis or Opus stream's packets become an MdMedia's sound: its headers set the decoder up (Vorbis's
+# three; Opus's OpusHead, and OpusTags, passed over), and the rest are its packets, copied one after
+# another (as they may cross pages) into a buffer of the MdMedia's own. The last page's granule
+# position says how long the sound is: for Opus (RFC 7845 4), in 48 kHz samples counting the
+# pre-skip, from the first page's (which can start the stream after 0).
 
 use memory.mem;
 
@@ -24,7 +26,12 @@ phi.MdOgg:Library
 		u32 serial: 0;
 		bln have_stream: false;
 		bln vorbis: false;
+		bln opus: false;
+		int headers: 3;              # (Opus: 2)
 		int packets: 0;              # of the stream, headers included
+		i64 first_granule: -1;       # (Opus: the first page of sound's, and its packets' samples)
+		i64 first_samples: 0;
+		ptr<MdOpus> od: 0;
 		u32 packet_start: 0;          # where the packet being put together began in own
 		bln in_packet: false;
 		i64 last_granule: -1;
@@ -65,6 +72,18 @@ phi.MdOgg:Library
 					return false;
 				;;
 			;;
+			elif not have_stream and (flags & 2) is not 0 and total >= 8 and d:body is 'O' and d:(body + 1) is 'p' and d:(body + 2) is 'u' and d:(body + 3) is 's' and d:(body + 4) is 'H'
+				have_stream is true;
+				opus is true;
+				headers is 2;
+				serial is page_serial;
+				od is (MdOpus.New);
+				if od is 0
+					free own;
+					MdMedia.error is 'out of memory';
+					return false;
+				;;
+			;;
 			if have_stream and page_serial is serial
 				u32 at_: body;
 				while u32 k: 0; k < segs; k++;
@@ -80,11 +99,22 @@ phi.MdOgg:Library
 						# a packet ends
 						u32 size: own_len - packet_start;
 						in_packet is false;
-						if packets < 3
-							bln ok: (dec.Header: own + packet_start size as int);
+						if packets < headers
+							bln ok: true;
+							if vorbis
+								ok is (dec.Header: own + packet_start size as int);
+								if not ok
+									MdMedia.error is MdVorbis.error;
+								;;
+							;;
+							elif packets is 0
+								ok is (od.Head: own + packet_start size as int);
+								if not ok
+									MdMedia.error is MdOpus.error;
+								;;
+							;;
 							if not ok
-								MdMedia.error is MdVorbis.error;
-								call MdVorbis.Free: dec;
+								call FreeDecoders: dec od;
 								free own;
 								return false;
 							;;
@@ -92,26 +122,59 @@ phi.MdOgg:Library
 						;;
 						else
 							i64 us: 0;
-							if granule > 0 and dec.rate > 0
+							if vorbis and granule > 0 and dec.rate > 0
 								us is granule * 1000000 / dec.rate as i64;
 							;;
 							call m.AddPacket: packet_start size us 0;
+							if opus and first_granule < 0
+								first_samples++ (MdOpus.Samples: own + packet_start size) as i64;
+							;;
 						;;
 						packets++;
 					;;
 				;;
-				if granule >= 0 and packets > 3
+				if granule >= 0 and packets > headers
 					last_granule is granule;
+					if opus and first_granule < 0
+						first_granule is granule;
+					;;
 				;;
 			;;
 			pos is body + total;
 		;;
-		if not vorbis or packets < 3 or dec.headers < 3
-			if dec is not 0
-				call MdVorbis.Free: dec;
+		if opus
+			if packets < 2
+				call FreeDecoders: dec od;
+				free own;
+				MdMedia.error is 'an Ogg Opus file with no sound';
+				return false;
 			;;
+			m.own is own;
+			m.data is own;
+			m.format is MdMedia.OGG;
+			m.has_audio is true;
+			m.codec is MdMedia.CODEC_OPUS;
+			m.opus is od;
+			m.rate is 48000;
+			m.channels is od.channels;
+			if last_granule > 0
+				# (a first page that ends before its packets do starts the stream later than 0)
+				i64 start: 0;
+				if first_granule >= 0 and first_granule > first_samples
+					start is first_granule - first_samples;
+				;;
+				m.total is last_granule - start - od.pre_skip as i64;
+				if m.total < 0
+					m.total is 0;
+				;;
+				m.duration_us is m.total * 1000000 / 48000;
+			;;
+			return true;
+		;;
+		if not vorbis or packets < 3 or dec.headers < 3
+			call FreeDecoders: dec od;
 			free own;
-			MdMedia.error is 'an Ogg file with no Vorbis sound';
+			MdMedia.error is 'an Ogg file with no Vorbis or Opus sound';
 			return false;
 		;;
 		m.own is own;
@@ -128,4 +191,13 @@ phi.MdOgg:Library
 			m.duration_us is last_granule * 1000000 / dec.rate as i64;
 		;;
 	[end: true]
+
+	[FreeDecoders: ptr<MdVorbis> dec: 0; ptr<MdOpus> od: 0;]
+		if dec is not 0
+			call MdVorbis.Free: dec;
+		;;
+		if od is not 0
+			call MdOpus.Free: od;
+		;;
+	[end]
 }

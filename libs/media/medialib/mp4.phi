@@ -159,10 +159,19 @@ phi.MdMp4:Library
 	[end]
 
 	[Movie: u32 pos: 0; u32 stop: 0;]
+		movie_scale is 0;
 		while (Box: pos stop)
 			u32 b: body_at;
 			u32 e: box_end;
-			if (Is: pos + 4 'trak')
+			if (Is: pos + 4 'mvhd')
+				if d:b is 1
+					movie_scale is (U32: b + 20);
+				;;
+				else
+					movie_scale is (U32: b + 12);
+				;;
+			;;
+			elif (Is: pos + 4 'trak')
 				call Track: b e;
 			;;
 			pos is e;
@@ -182,6 +191,8 @@ phi.MdMp4:Library
 	int channels: 0;
 	int rate: 0;
 	i64 edit_start: 0;          # in the track's time scale
+	u64 edit_length: 0;         # the first edit's, in the movie's time scale (movie_scale)
+	u32 movie_scale: 0;
 	u32 stsz_at: 0;
 	u32 stco_at: 0;
 	bln co64: false;
@@ -199,6 +210,7 @@ phi.MdMp4:Library
 		cfg_at is 0;
 		cfg_len is 0;
 		edit_start is 0;
+		edit_length is 0;
 		stsz_at is 0;
 		stco_at is 0;
 		stsc_at is 0;
@@ -226,6 +238,10 @@ phi.MdMp4:Library
 			if edit_start > 0 and rate > 0
 				m.skip is edit_start * rate as i64 / timescale as i64;
 				m.lead is m.skip;
+			;;
+			# (Opus: the edit's length is how long the sound is, its end trimmed to it)
+			if codec is MdMedia.CODEC_OPUS and edit_length > 0 and movie_scale > 0 and edit_length < 0x100000000
+				m.total is (edit_length as i64) * rate as i64 / movie_scale as i64;
 			;;
 		;;
 		elif video and not m.has_video and (MdMedia.Decodes: codec)
@@ -281,6 +297,14 @@ phi.MdMp4:Library
 					;;
 					if media_time > 0
 						edit_start is media_time;
+					;;
+					if media_time >= 0
+						if d:b is 1
+							edit_length is (U64: b + 8);
+						;;
+						else
+							edit_length is (U32: b + 8) as u64;
+						;;
 					;;
 				;;
 			;;
