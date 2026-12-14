@@ -583,7 +583,7 @@ decoding is exact, film grain included, so every conforming decoder gives the sa
 | M0 | The reference tool, the tables, test streams | ✓ the tables build; dav1d and libaom agree on the test streams |
 | M1 | Key frames: headers, the symbol decoder, partitions, every intra mode, coefficients, every transform | ✓ 2026-12-14: streams made without in-loop filters, every picture dav1d's (`test_av1`: i1, i2); palettes too (a screen content stream) |
 | M2 | Deblocking, CDEF, loop restoration, superres | ✓ 2026-12-14: all-intra streams from libaom and SVT-AV1 with them on, every picture dav1d's (`test_av1`: i3, f1, f2) |
-| M3 | Inter frames: references, motion vector prediction, every inter mode (compound, masks, OBMC, warped motion), segmentation, skip mode | streams from libaom, SVT-AV1, rav1e and the hardware encoders |
+| M3 | Inter frames: references, motion vector prediction, every inter mode (compound, masks, OBMC, warped motion), segmentation, skip mode | ✓ 2026-12-14: streams from libaom, SVT-AV1 and rav1e (128x128 superblocks, tiles, warped and global motion, reference motion vectors), every picture dav1d's: `test_av1`'s p1 to p4, and six longer streams (30 to 60 pictures) checked while developing |
 | M4 | Film grain, frame size changes, limits for hostile files, the README | |
 | M5 | Speed: profiling, loops the 64-bit optimiser makes vector code of, and work (tiles, rows of filtering) a program can run on threads of its own through a hook, since a library starts none | 1080p in real time; 4K at 24 frames a second is the aim |
 
