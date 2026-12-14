@@ -1,0 +1,3493 @@
+# Opus's CELT layer (RFC 6716, 4.3): a frame of 2.5, 5, 10 or 20 ms at 48 kHz, from its range-coded
+# bytes to samples. Ported from libopus's fixed-point decoder (celt/celt_decoder.c, bands.c, vq.c,
+# cwrs.c, rate.c, quant_bands.c, laplace.c, mathops.c, mdct.c, kiss_fft.c; BSD 3-clause, Xiph.Org
+# and others: THIRD_PARTY.md), its 24-bit build (ENABLE_RES24): band shapes in Q24, energies in Q24
+# of log2, the signal in Q12 of 16-bit samples.
+#
+# A frame: the energy of each band (coarse, by a Laplace model predicted from the frame before, then
+# fine bits), the bit allocation worked out from the bytes left (the same integer arithmetic as the
+# encoder's, so it must be exact), then each band's shape as a pulse vector (PVQ), split in halves
+# and in mid and side while it has many bits, folded from lower bands where it has none. The
+# shapes are scaled by their energies, the inverse MDCT (one long, or 2 to 8 short) overlaps them
+# with the frame before, a pitch post-filter (comb) runs over them, and de-emphasis gives samples.
+#
+# Where libopus's fixed point is coarser than its float decoder (which is what players use), this
+# keeps more: the MDCT's and FFT's twiddles and window are Q31 (libopus's 32-bit ENABLE_QEXT
+# tables), band gains are 2^x to about 30 bits (libopus: a 16-bit polynomial of a Q10 fraction),
+# the spreading rotation and renormalisation work on the Q24 shapes (libopus: Q14 copies), and the
+# post-filter's taps are Q30 with a Q31 window (libopus: Q15).
+#
+#   ptr<MdOpusCelt> d: new MdOpusCelt;  ...  call d.Init: 2;
+#   d.end_band is 21;                        # from the TOC's bandwidth
+#   call d.Decode: frame length pcm 960 0 false;
+#
+# A frame with no bytes is concealed as libopus does it: the last pitch period repeated through the
+# history's LPC filter, fading (its pitch search and filters ported as they are), or after 100 ms,
+# in hybrid, or straight after a reset, noise at the last energies. (libopus's float decoder's
+# concealment comes out a little different, about 15 to 20 dB from this one: Opus doesn't fix it.)
+
+use memory.mem;
+use medialib.opusrange;
+use medialib.opusceltables;
+
+phi.MdOpusCelt:Library
+{
+	const int SIG_SAT: 536870911;
+	const int Q31ONE: 2147483647;
+	const int NB: 21;                   # bands
+	const int MEM: 2168;                # each channel's history: 2048 and the overlap's 120
+
+	bln started: false;
+	ptr<int> trig: 0;                   # the inverse MDCT's twiddles, Q31, for 1920 to 240 (1800)
+	ptr<int> tw: 0;                     # the FFT's, Q31: cos and sin of -2 pi k / 480, k < 480
+	ptr<int> exp2: 0;                   # 2^(k / 256), Q30, k < 256
+
+	i16 gains: 10048 7112 4248 15200 8784 0 26208 3280 0;
+	i8 tf_select: 0 -1 0 -1 0 -1 0 -1 0 -1 0 -2 1 0 1 -1 0 -2 0 -3 2 0 1 -1 0 -2 0 -3 3 0 1 -1;
+	u8 trim_icdf: 126 124 119 109 87 41 19 9 4 2 0;
+	u8 spread_icdf: 25 23 2 0;
+	u8 tapset_icdf: 2 1 0;
+	u8 small_energy_icdf: 2 1 0;
+	i16 pred_coef: 29440 26112 21248 16384;
+	i16 beta_coef: 30147 22282 12124 6554;
+	u8 ordery: 1 0 3 0 2 1 7 0 4 3 6 1 5 2 15 0 8 7 12 3 11 4 14 1 9 6 13 2 10 5;
+	u8 interleave: 0 1 1 1 2 3 3 3 2 3 3 3 2 3 3 3;
+	u8 deinterleave: 0x00 0x03 0x0C 0x0F 0x30 0x33 0x3C 0x3F 0xC0 0xC3 0xCC 0xCF 0xF0 0xF3 0xFC 0xFF;
+	i16 exp2_table8: 16384 17866 19483 21247 23170 25267 27554 30048;
+	# the FFTs' radixes and lengths after them, for 480, 240, 120 and 60 points
+	u8 factors:
+		5 96 3 32 4 8 2 4 4 1
+		5 48 3 16 4 4 4 1 0 0
+		5 24 3 8 2 4 4 1 0 0
+		5 12 3 4 4 1 0 0 0 0;
+
+	# The tables worked out once: the twiddles from Float's fdlibm cos and sin, as libopus's 32-bit
+	# build makes them.
+	[Start]
+		if started return;
+		trig is new int[1800];
+		tw is new int[960];
+		exp2 is new int[256];
+		if trig is 0 or tw is 0 or exp2 is 0 return;
+		f64 pi: 3.14159265358979323846;
+		int at_: 0;
+		int n: 1920;
+		while int s: 0; s < 4; s++;
+			int n4: n / 4;
+			while int i: 0; i < n4; i++;
+				f64 a: 2.0 * pi * ((i as f64) + 0.125) / (n as f64);
+				trig:(at_ + 2 * i) is (Q31: 0.5 - 2147483648.0 * (Float.Sin: a));
+				trig:(at_ + 2 * i + 1) is (Q31: 0.5 + 2147483648.0 * (Float.Cos: a));
+			;;
+			at_++ n / 2;
+			n is n / 2;
+		;;
+		while int i: 0; i < 480; i++;
+			f64 a: (2.0 * pi / 480.0) * (0.0 - (i as f64));
+			tw:(2 * i) is (Q31: 0.5 + 2147483648.0 * (Float.Cos: a));
+			tw:(2 * i + 1) is (Q31: 0.5 + 2147483648.0 * (Float.Sin: a));
+		;;
+		while int k: 0; k < 256; k++;
+			exp2:k is (Q31: 0.5 + 1073741824.0 * (Float.Pow: 2.0 (k as f64) / 256.0));
+		;;
+		started is true;
+	[end]
+
+	# floor(v), within an int
+	[Q31: f64 v: 0.0; : int]
+		f64 f: (Float.Floor: v);
+		if f > 2147483647.0 return 2147483647;
+		if f < -2147483648.0 return -2147483648;
+	[end: f as int]
+
+	# EC_ILOG: the bits x needs (0 for 0)
+	[Ilog: u32 x: 0; : int]
+		int n: 0;
+		if x >= 0x10000
+			n++ 16;
+			x is x >> 16;
+		;;
+		if x >= 0x100
+			n++ 8;
+			x is x >> 8;
+		;;
+		if x >= 0x10
+			n++ 4;
+			x is x >> 4;
+		;;
+		if x >= 4
+			n++ 2;
+			x is x >> 2;
+		;;
+		if x >= 2
+			n++ 1;
+			x is x >> 1;
+		;;
+		if x >= 1
+			n++;
+		;;
+	[end: n]
+
+	# celt_ilog2 (x > 0), and of a 64-bit number
+	[Ilog2: int x: 0; : int]
+		if x <= 0 return 0;
+	[end: (Ilog: x as u32) - 1]
+
+	[Ilog64: i64 x: 0; : int]
+		if x <= 0 return 0;
+		if x >= 0x100000000
+			return (Ilog: (x >> 32) as u32) + 31;
+		;;
+	[end: (Ilog: x as u32) - 1]
+
+	# a 16-bit number's value from the low 16 bits of v (C's opus_val16 casts)
+	[S16: int v: 0; : int]
+	[end: (v << 16) >> 16]
+
+	[Zlog2: int x: 0; : int]
+		if x <= 0 return 0;
+	[end: (Ilog2: x)]
+
+	# SROUND16: rounded right by s, to within 16 bits
+	[Sround16: int x: 0; int s: 0; : int]
+		int v: (x + (1 << (s - 1))) >> s;
+		if v > 32767 return 32767;
+		if v < -32767 return -32767;
+	[end: v]
+
+	# within the signal's limits
+	[Sat: i64 v: 0; : int]
+		if v > SIG_SAT return SIG_SAT;
+		if v < 0 - SIG_SAT return 0 - SIG_SAT;
+	[end: v as int]
+
+	# a / b, Q31 (frac_div32: b > 0)
+	[FracDiv32: int a: 0; int b: 0; : int]
+		int shift: (Ilog2: b) - 29;
+		a is (Vshr: a shift);
+		b is (Vshr: b shift);
+		int rcp: (S16: ((Rcp: (S16: (b + 32768) >> 16)) + 4) >> 3);
+		int result: (((rcp as i64) * a) >> 15) as int;
+		int rem: ((a + 2) >> 2) - ((((result as i64) * b) >> 31) as int);
+		result is result + (((((rcp as i64) * rem) >> 15) as int) << 2);
+		if result >= 536870912 return 2147483647;
+		if result <= -536870912 return -2147483647;
+	[end: result << 2]
+
+	# VSHR32: right by s, or left by -s
+	[Vshr: int a: 0; int s: 0; : int]
+		if s > 0 return a >> s;
+	[end: a << (0 - s)]
+
+	[Isqrt32: u32 val: 0; : u32]
+		if val is 0 return 0;
+		u32 g: 0;
+		int bshift: ((Ilog: val) - 1) >> 1;
+		u32 b: (1 as u32) << bshift;
+		while true
+			u32 t: ((g << 1) + b) << bshift;
+			if t <= val
+				g is g + b;
+				val is val - t;
+			;;
+			b is b >> 1;
+			bshift--;
+			if bshift < 0 break;
+		;;
+	[end: g]
+
+	# Q16 in [0.25, 1) to its reciprocal square root, Q14 (celt_rsqrt_norm)
+	[RsqrtNorm: int x: 0; : int]
+		int n: (S16: x - 32768);
+		int r: (S16: 23557 + (((n * (S16: -13490 + ((n * 6713) >> 15))) >> 15)));
+		int r2: (r * r) >> 15;
+		int y: (S16: ((S16: ((r2 * n) >> 15) + r2) - 16384) << 1);
+		int t: (S16: ((y * 12288) >> 15) - 16384);
+	[end: (S16: r + ((r * ((y * t) >> 15)) >> 15))]
+
+	# Q31 in [0.25, 1) to Q29 (celt_rsqrt_norm32)
+	[RsqrtNorm32: int x: 0; : int]
+		int r: (RsqrtNorm: x >> 15) << 15;
+		int t: (((r as i64) * r) >> 31) as int;
+		t is (((t as i64) * 1073741824) >> 31) as int;
+		t is (((x as i64) * t) >> 31) as int;
+	[end: ((((r as i64) * (201326592 - t)) >> 31) as int) << 4]
+
+	# celt_sqrt: Qx in, Qx/2 out (16-bit precision)
+	[Sqrt: int x: 0; : int]
+		if x is 0 return 0;
+		if x >= 1073741824 return 32767;
+		int k: ((Ilog2: x) >> 1) - 7;
+		x is (Vshr: x 2 * k);
+		int n: (S16: x - 32768);
+		int t: (S16: 1592 + ((n * (S16: -1002 + ((n * 336) >> 15))) >> 15));
+		t is (S16: -2901 + ((n * t) >> 15));
+		t is (S16: 11574 + ((n * t) >> 15));
+		int rt: 23171 + ((n * t) >> 15);
+	[end: (Vshr: rt 7 - k)]
+
+	# cos(pi/2 x), x Q30 in [-1, 1], to Q31 (celt_cos_norm32)
+	[CosNorm32: int x: 0; : int]
+		if x is 1073741824 or x is -1073741824 return 0;
+		int x2: (((x as i64) * x) >> 31) as int;
+		int t: -178761936 + ((((x2 as i64) * 29487206) >> 31) as int);
+		t is 544710848 + ((((x2 as i64) * t) >> 31) as int);
+		t is -662336704 + ((((x2 as i64) * t) >> 31) as int);
+	[end: (134217720 + ((((x2 as i64) * t) >> 31) as int)) << 4]
+
+	# 1/x: Q15 in, Q16 out (celt_rcp)
+	[Rcp: int x: 0; : int]
+		int i: (Ilog2: x);
+		int n: (S16: (Vshr: x i - 15) - 32768);
+		int r: (S16: 30840 + ((-15420 * n) >> 15));
+		r is (S16: r - ((r * (S16: ((r * n) >> 15) + (S16: r - 32768))) >> 15));
+		r is (S16: r - (S16: 1 + ((r * (S16: ((r * n) >> 15) + (S16: r - 32768))) >> 15)));
+	[end: (Vshr: r i - 16)]
+
+	# 2^x: Q10 in, Q16 out (celt_exp2)
+	[Exp2: int x: 0; : int]
+		x is (S16: x);
+		int integer: x >> 10;
+		if integer > 14 return 0x7f000000;
+		if integer < -15 return 0;
+		int f: (S16: (x - (S16: integer << 10)) << 4);
+		int t: (S16: 14819 + ((10204 * f) >> 15));
+		t is (S16: 22804 + ((f * t) >> 15));
+		t is (S16: 16383 + ((f * t) >> 15));
+	[end: (Vshr: t (0 - integer) - 2)]
+
+	# 2^f for a Q24 fraction f, Q30: a table of 2^(k/256) and the series for the rest
+	[Exp2Q30: int f: 0; : int]
+		int k: (f >> 16) & 255;
+		i64 r: f & 0xFFFF;
+		i64 t: (r * 2977044472) >> 24;                  # r ln 2, Q32
+		i64 e: t + ((t * t) >> 33) + ((((t * t) >> 32) * t) / 25769803776);
+		i64 g: (exp2:k as i64) + (((exp2:k as i64) * e) >> 32);
+		if g > 2147483647 return 2147483647;
+	[end: g as int]
+
+	[FracMul16: int a: 0; int b: 0; : int]
+	[end: (16384 + (S16: a) * (S16: b)) >> 15]
+
+	[BitexactCos: int x: 0; : int]
+		int x2: (4096 + x * x) >> 13;
+		x2 is (32767 - x2) + (FracMul16: x2 (-7651 + (FracMul16: x2 (8277 + (FracMul16: -626 x2)))));
+	[end: 1 + x2]
+
+	[BitexactLog2tan: int isin: 0; int icos: 0; : int]
+		int lc: (Ilog: icos as u32);
+		int ls: (Ilog: isin as u32);
+		icos is icos << (15 - lc);
+		isin is isin << (15 - ls);
+	[end: (ls - lc) * 2048 + (FracMul16: isin (FracMul16: isin (-2597)) + 7932) - (FracMul16: icos (FracMul16: icos (-2597)) + 7932)]
+
+	[Lcg: u32 seed: 0; : u32]
+	[end: 1664525 * seed + 1013904223]
+
+	# the pulses the cache's index q stands for
+	[GetPulses: int i: 0; : int]
+		if i < 8 return i;
+	[end: (8 + (i & 7)) << ((i >> 3) - 1)]
+
+	[Bits2Pulses: int band: 0; int lm: 0; int bits: 0; : int]
+		int c: MdOpusCeltTables.cache_index:((lm + 1) * 21 + band);
+		if c < 0 return 0;
+		int lo: 0;
+		int hi: MdOpusCeltTables.cache_bits:c;
+		bits--;
+		while int i: 0; i < 6; i++;
+			int mid: (lo + hi + 1) >> 1;
+			if (MdOpusCeltTables.cache_bits:(c + mid) as int) >= bits
+				hi is mid;
+			;;
+			else
+				lo is mid;
+			;;
+		;;
+		int under: -1;
+		if lo is not 0
+			under is MdOpusCeltTables.cache_bits:(c + lo);
+		;;
+		if bits - under <= (MdOpusCeltTables.cache_bits:(c + hi) as int) - bits return lo;
+	[end: hi]
+
+	[Pulses2Bits: int band: 0; int lm: 0; int pulses: 0; : int]
+		if pulses is 0 return 0;
+		int c: MdOpusCeltTables.cache_index:((lm + 1) * 21 + band);
+		if c < 0 return 0;
+	[end: (MdOpusCeltTables.cache_bits:(c + pulses) as int) + 1]
+
+	# U(n, k) of the PVQ codebooks (the table's rows are by the smaller)
+	[PvqU: int n: 0; int k: 0; : u32]
+		if n < k
+			return MdOpusCeltTables.pvq_u:(MdOpusCeltTables.pvq_row:n + k);
+		;;
+	[end: MdOpusCeltTables.pvq_u:(MdOpusCeltTables.pvq_row:k + n)]
+}
+
+struct.MdOpusCelt
+{
+	int start_band;
+	int end_band;
+	int stream_channels;
+	u32 rng;
+	int channels;
+	bln disable_inv;
+	# what's kept from frame to frame (libopus's, from rng on: Reset clears it)
+	int loss_duration;
+	int plc_duration;
+	int last_frame_type;        # 0 none, 1 normal, 2 concealed (noise)
+	bln skip_plc;
+	int postfilter_period;
+	int postfilter_period_old;
+	int postfilter_gain;
+	int postfilter_gain_old;
+	int postfilter_tapset;
+	int postfilter_tapset_old;
+	int preemph_mem[2];
+	ptr<int> decode_mem;        # channels of MdOpusCelt.MEM: the output history, then the overlap
+	int old_band_e[42];         # [channel * 21 + band], Q24 of log2
+	int old_log_e[42];
+	int old_log_e2[42];
+	int background_log_e[42];
+	# a frame's work
+	ptr<int> x;                 # the shapes, Q24: channel 0's N then channel 1's
+	ptr<int> freq;              # a channel's spectrum (960)
+	ptr<int> norm;              # bands decoded so far, for folding (2 * 8 * 78)
+	ptr<int> iy;                # a pulse vector (176)
+	ptr<int> tmp;               # (hadamard reordering: 176)
+	int tf_res[21];
+	int cap[21];
+	int offsets[21];
+	int fine_quant[21];
+	int pulses[21];
+	int fine_priority[21];
+	u8 collapse[42];
+	int intensity;
+	int dual_stereo;
+	int balance;
+	# the range decoder: its own, or the caller's
+	MdOpusRange own;
+	ptr<MdOpusRange> ec;
+	# quant_all_bands' context, and what compute_theta answers
+	int c_remaining;
+	u32 c_seed;
+	int c_spread;
+	int c_tf_change;
+	int c_i;
+	bln c_avoid_split_noise;
+	int t_b;
+	int t_fill;
+	int s_inv;
+	int s_imid;
+	int s_iside;
+	int s_delta;
+	int s_itheta;
+	int s_qalloc;
+	# concealment's: the pitch it repeats, each channel's decay and LPC (Q12), and its work buffers
+	int last_pitch_index;
+	int plc_decay[2];
+	int lpc[48];
+	bln prefilter_and_fold;
+	ptr<int> plc_lp;            # (1024) the history, low-passed and halved, for the pitch search
+	ptr<int> plc_sig;           # (24 + 1440) the history, 16-bit
+	ptr<int> plc_exc;           # (1440) its excitation
+	int etmp[120];
+	int old_overlap[60];
+
+	# celt_decoder_init (48 kHz): false if out of memory
+	[Init: int chans: 2; : bln]
+		call MdOpusCelt.Start;
+		if MdOpusCelt.trig is 0 return false;
+		if chans < 1 or chans > 2 return false;
+		call Release;
+		channels is chans;
+		decode_mem is new int[chans * MdOpusCelt.MEM];
+		x is new int[1920];
+		freq is new int[960];
+		norm is new int[1248];
+		iy is new int[176];
+		tmp is new int[176];
+		if decode_mem is 0 or x is 0 or freq is 0 or norm is 0 or iy is 0 or tmp is 0
+			call Release;
+			return false;
+		;;
+		stream_channels is chans;
+		start_band is 0;
+		end_band is 21;
+		disable_inv is false;
+		if chans is 1
+			disable_inv is true;
+		;;
+		call Reset;
+	[end: true]
+
+	[Release]
+		call FreeIf: decode_mem;
+		call FreeIf: x;
+		call FreeIf: freq;
+		call FreeIf: norm;
+		call FreeIf: iy;
+		call FreeIf: tmp;
+		call FreeIf: plc_lp;
+		call FreeIf: plc_sig;
+		call FreeIf: plc_exc;
+		plc_lp is 0;
+		plc_sig is 0;
+		plc_exc is 0;
+		decode_mem is 0;
+		x is 0;
+		freq is 0;
+		norm is 0;
+		iy is 0;
+		tmp is 0;
+	[end]
+
+	[FreeIf: ptr<int> p: 0;]
+		if p is not 0
+			free p;
+		;;
+	[end]
+
+	# OPUS_RESET_STATE
+	[Reset]
+		rng is 0;
+		loss_duration is 0;
+		plc_duration is 0;
+		postfilter_period is 0;
+		postfilter_period_old is 0;
+		postfilter_gain is 0;
+		postfilter_gain_old is 0;
+		postfilter_tapset is 0;
+		postfilter_tapset_old is 0;
+		preemph_mem:0 is 0;
+		preemph_mem:1 is 0;
+		if decode_mem is not 0
+			call Mem.Fill: decode_mem as ptr<u8> 0 (channels * MdOpusCelt.MEM * 4) as u32;
+		;;
+		while int i: 0; i < 42; i++;
+			old_band_e:i is 0;
+			old_log_e:i is -469762048;
+			old_log_e2:i is -469762048;
+			background_log_e:i is 0;
+		;;
+		last_pitch_index is 0;
+		plc_decay:0 is 0;
+		plc_decay:1 is 0;
+		while int i: 0; i < 48; i++;
+			lpc:i is 0;
+		;;
+		prefilter_and_fold is false;
+		skip_plc is true;
+		last_frame_type is 0;
+	[end]
+
+	# the mode's window at i (< 120), Q15
+	[WindowAt: int i: 0; : int]
+		if i < 0 or i >= 120 return 0;
+	[end: MdOpusCeltTables.window:i]
+
+	# One CELT frame (celt_decode_with_ec): frame_size samples of each channel into pcm (interleaved,
+	# 16-bit << 8), or added to what's there. data 0 or len <= 1: concealment.
+	[Decode: ptr<u8> data: 0; int len: 0; ptr<int> pcm: 0; int frame_size: 960; ptr<MdOpusRange> rd: 0; bln accum: false; : int]
+		if decode_mem is 0
+			throw 'CELT without its setup';
+		;;
+		int lm: -1;
+		while int l: 0; l < 4; l++;
+			if (120 << l) is frame_size
+				lm is l;
+			;;
+		;;
+		if lm < 0 or len < 0 or len > 1275 or pcm is 0
+			throw 'a CELT frame of a size it can\'t have';
+		;;
+		int start: start_band;
+		int stop: end_band;
+		if start < 0 or start > 20 or stop < 1 or stop > 21 or start >= stop
+			throw 'CELT bands out of range';
+		;;
+		int cc: channels;
+		int c_: stream_channels;
+		if c_ < 1 or c_ > 2
+			c_ is cc;
+		;;
+		int n: 120 << lm;
+		int m: 1 << lm;
+		int eff_end: stop;
+		if data is 0 or len <= 1
+			call Lost: n lm;
+			call Deemphasis: pcm n accum;
+			return frame_size;
+		;;
+		if loss_duration is 0
+			skip_plc is false;
+		;;
+		if rd is 0
+			call own.Init: data len as u32;
+			ec is addr own;
+		;;
+		else
+			ec is rd;
+		;;
+		if c_ is 1
+			while int i: 0; i < 21; i++;
+				if old_band_e:(21 + i) > old_band_e:i
+					old_band_e:i is old_band_e:(21 + i);
+				;;
+			;;
+		;;
+		int total_bits: len * 8;
+		int tell: (ec.Tell);
+		bln silence: false;
+		if tell >= total_bits
+			silence is true;
+		;;
+		elif tell is 1
+			if (ec.BitLogp: 15) is 1
+				silence is true;
+			;;
+		;;
+		if silence
+			tell is len * 8;
+			ec.nbits_total++ tell - (ec.Tell);
+		;;
+		int pf_gain: 0;
+		int pf_pitch: 0;
+		int pf_tapset: 0;
+		if start is 0 and tell + 16 <= total_bits
+			if (ec.BitLogp: 1) is 1
+				int octave: (ec.Uint: 6) as int;
+				pf_pitch is (16 << octave) + (ec.Bits: 4 + octave) as int - 1;
+				int qg: (ec.Bits: 3) as int;
+				if (ec.Tell) + 2 <= total_bits
+					pf_tapset is (ec.Icdf: MdOpusCelt.tapset_icdf 2);
+				;;
+				pf_gain is 3072 * (qg + 1);
+			;;
+			tell is (ec.Tell);
+		;;
+		bln transient: false;
+		if lm > 0 and tell + 3 <= total_bits
+			if (ec.BitLogp: 3) is 1
+				transient is true;
+			;;
+			tell is (ec.Tell);
+		;;
+		int intra: 0;
+		if tell + 3 <= total_bits
+			intra is (ec.BitLogp: 3);
+		;;
+		if intra is 0 and loss_duration is not 0
+			call LossSafety: start stop lm;
+		;;
+		call UnquantCoarse: start stop intra c_ lm;
+		call TfDecode: start stop transient lm;
+		tell is (ec.Tell);
+		int spread: 2;
+		if tell + 4 <= total_bits
+			spread is (ec.Icdf: MdOpusCelt.spread_icdf 5);
+		;;
+		while int i: 0; i < 21; i++;
+			int w: (MdOpusCeltTables.ebands:(i + 1) - MdOpusCeltTables.ebands:i) << lm;
+			cap:i is (((MdOpusCeltTables.cache_caps:(21 * (2 * lm + c_ - 1) + i) as int) + 64) * c_ * w) >> 2;
+		;;
+		# dynamic allocation: boosts of bands
+		int dynalloc_logp: 6;
+		total_bits is total_bits << 3;
+		tell is (ec.TellFrac);
+		while int i: 0; i < 21; i++;
+			offsets:i is 0;
+		;;
+		while int i: start; i < stop; i++;
+			int width: (c_ * (MdOpusCeltTables.ebands:(i + 1) - MdOpusCeltTables.ebands:i)) << lm;
+			int quanta: width << 3;
+			int most: width;
+			if most < 48
+				most is 48;
+			;;
+			if quanta > most
+				quanta is most;
+			;;
+			int loop_logp: dynalloc_logp;
+			int boost: 0;
+			int guard: 0;
+			while tell + (loop_logp << 3) < total_bits and boost < cap:i and guard < 100000
+				guard++;
+				int flag: (ec.BitLogp: loop_logp);
+				tell is (ec.TellFrac);
+				if flag is 0 break;
+				boost++ quanta;
+				total_bits is total_bits - quanta;
+				loop_logp is 1;
+			;;
+			offsets:i is boost;
+			if boost > 0 and dynalloc_logp > 2
+				dynalloc_logp--;
+			;;
+		;;
+		int alloc_trim: 5;
+		if tell + 48 <= total_bits
+			alloc_trim is (ec.Icdf: MdOpusCelt.trim_icdf 7);
+		;;
+		int bits: ((len * 8) << 3) - (ec.TellFrac) - 1;
+		int anti_collapse_rsv: 0;
+		if transient and lm >= 2 and bits >= (lm + 2) << 3
+			anti_collapse_rsv is 8;
+		;;
+		bits is bits - anti_collapse_rsv;
+		int coded: (Allocation: start stop alloc_trim bits c_ lm);
+		call UnquantFine: start stop c_;
+		# the history moves on by a frame
+		while int c: 0; c < cc; c++;
+			ptr<int> dm: decode_mem + c * MdOpusCelt.MEM * 4;
+			call Mem.Move: dm as ptr<u8> (dm + n * 4) as ptr<u8> ((2048 - n + 120) * 4) as u32;
+		;;
+		ptr<int> y_: 0;
+		if c_ is 2
+			y_ is x + n * 4;
+		;;
+		call QuantAllBands: start stop x y_ transient spread dual_stereo intensity len * 64 - anti_collapse_rsv balance lm coded;
+		int anti_collapse_on: 0;
+		if anti_collapse_rsv > 0
+			anti_collapse_on is (ec.Bits: 1) as int;
+		;;
+		call UnquantFinalise: start stop len * 8 - (ec.Tell) c_;
+		if anti_collapse_on is not 0
+			call AntiCollapse: lm c_ n start stop rng;
+		;;
+		if silence
+			while int i: 0; i < c_ * 21; i++;
+				old_band_e:i is -469762048;
+			;;
+		;;
+		if prefilter_and_fold
+			call PrefilterAndFold: n;
+		;;
+		call Synthesis: start eff_end c_ cc transient lm silence;
+		call PostFilter: n lm pf_pitch pf_gain pf_tapset;
+		if c_ is 1
+			while int i: 0; i < 21; i++;
+				old_band_e:(21 + i) is old_band_e:i;
+			;;
+		;;
+		if not transient
+			while int i: 0; i < 42; i++;
+				old_log_e2:i is old_log_e:i;
+				old_log_e:i is old_band_e:i;
+			;;
+		;;
+		else
+			while int i: 0; i < 42; i++;
+				if old_band_e:i < old_log_e:i
+					old_log_e:i is old_band_e:i;
+				;;
+			;;
+		;;
+		int lost: loss_duration + m;
+		if lost > 160
+			lost is 160;
+		;;
+		int max_increase: lost * 16777;
+		while int i: 0; i < 42; i++;
+			int b: background_log_e:i + max_increase;
+			if old_band_e:i < b
+				b is old_band_e:i;
+			;;
+			background_log_e:i is b;
+		;;
+		while int c: 0; c < 2; c++;
+			while int i: 0; i < start; i++;
+				old_band_e:(c * 21 + i) is 0;
+				old_log_e:(c * 21 + i) is -469762048;
+				old_log_e2:(c * 21 + i) is -469762048;
+			;;
+			while int i: stop; i < 21; i++;
+				old_band_e:(c * 21 + i) is 0;
+				old_log_e:(c * 21 + i) is -469762048;
+				old_log_e2:(c * 21 + i) is -469762048;
+			;;
+		;;
+		rng is ec.rng;
+		call Deemphasis: pcm n accum;
+		loss_duration is 0;
+		plc_duration is 0;
+		last_frame_type is 1;
+		prefilter_and_fold is false;
+		if (ec.Tell) > 8 * len
+			throw 'a damaged CELT frame';
+		;;
+	[end: frame_size]
+
+	# after a loss, the energy prediction is made safe (celt_decode_with_ec)
+	[LossSafety: int start: 0; int stop: 0; int lm: 0;]
+		while int c: 0; c < 2; c++;
+			int safety: 0;
+			int missing: loss_duration >> lm;
+			if missing > 10
+				missing is 10;
+			;;
+			if lm is 0
+				safety is 25165824;
+			;;
+			elif lm is 1
+				safety is 8388608;
+			;;
+			while int i: start; i < stop; i++;
+				int k: c * 21 + i;
+				int e0: old_band_e:k;
+				int e1: old_log_e:k;
+				int e2: old_log_e2:k;
+				int most: e1;
+				if e2 > most
+					most is e2;
+				;;
+				if e0 < most
+					int slope: e1 - e0;
+					if (e2 - e0) >> 1 > slope
+						slope is (e2 - e0) >> 1;
+					;;
+					if slope > 33554432
+						slope is 33554432;
+					;;
+					int drop: (1 + missing) * slope;
+					if drop > 0
+						e0 is e0 - drop;
+					;;
+					if e0 < -335544320
+						e0 is -335544320;
+					;;
+					old_band_e:k is e0;
+				;;
+				else
+					int least: e0;
+					if e1 < least
+						least is e1;
+					;;
+					if e2 < least
+						least is e2;
+					;;
+					old_band_e:k is least;
+				;;
+				old_band_e:k is old_band_e:k - safety;
+			;;
+		;;
+	[end]
+
+	# ---- energy
+
+	[Laplace: u32 fs: 0; int decay: 0; : int]
+		int val: 0;
+		u32 fm: (ec.DecodeBin: 15);
+		u32 fl: 0;
+		if fm >= fs
+			val++;
+			fl is fs;
+			fs is ((((32768 - 32 - fs) as i64) * (16384 - decay)) >> 15) as u32 + 1;
+			int guard: 0;
+			while fs > 1 and fm >= fl + 2 * fs and guard < 40000
+				guard++;
+				fs is fs * 2;
+				fl is fl + fs;
+				fs is ((((fs - 2) as i64) * decay) >> 15) as u32;
+				fs++;
+				val++;
+			;;
+			if fs <= 1
+				int di: ((fm - fl) >> 1) as int;
+				val++ di;
+				fl is fl + (2 * di) as u32;
+			;;
+			if fm < fl + fs
+				val is 0 - val;
+			;;
+			else
+				fl is fl + fs;
+			;;
+		;;
+		u32 fh: fl + fs;
+		if fh > 32768
+			fh is 32768;
+		;;
+		if fl >= fh
+			# (a damaged frame: keep the decoder's arithmetic sound)
+			fl is fh - 1;
+		;;
+		call ec.Update: fl fh 32768;
+	[end: val]
+
+	[UnquantCoarse: int start: 0; int stop: 0; int intra: 0; int c_: 1; int lm: 0;]
+		int pm: (lm * 2 + intra) * 42;
+		i64 prev[2];
+		prev:0 is 0;
+		prev:1 is 0;
+		int coef: 0;
+		int beta: 4915;
+		if intra is 0
+			beta is MdOpusCelt.beta_coef:lm;
+			coef is MdOpusCelt.pred_coef:lm;
+		;;
+		int budget: (ec.storage * 8) as int;
+		while int i: start; i < stop; i++;
+			while int c: 0; c < c_; c++;
+				int qi: 0;
+				int tell: (ec.Tell);
+				if budget - tell >= 15
+					int pi: 2 * i;
+					if pi > 40
+						pi is 40;
+					;;
+					qi is (Laplace: (MdOpusCeltTables.e_prob:(pm + pi) as u32) << 7 (MdOpusCeltTables.e_prob:(pm + pi + 1) as int) << 6);
+				;;
+				elif budget - tell >= 2
+					qi is (ec.Icdf: MdOpusCelt.small_energy_icdf 2);
+					qi is (qi >> 1) ^ (0 - (qi & 1));
+				;;
+				elif budget - tell >= 1
+					qi is 0 - (ec.BitLogp: 1);
+				;;
+				else
+					qi is -1;
+				;;
+				i64 q: (qi as i64) << 24;
+				int k: i + c * 21;
+				int e: old_band_e:k;
+				if e < -150994944
+					e is -150994944;
+				;;
+				i64 t: (((coef as i64) * e) >> 15) + prev:c + q;
+				if t > 469762048
+					t is 469762048;
+				;;
+				if t < -469762048
+					t is -469762048;
+				;;
+				old_band_e:k is t as int;
+				prev:c is prev:c + q - (((beta as i64) * q) >> 15);
+			;;
+		;;
+	[end]
+
+	[UnquantFine: int start: 0; int stop: 0; int c_: 1;]
+		while int i: start; i < stop; i++;
+			int extra: fine_quant:i;
+			if extra <= 0 continue;
+			if (ec.Tell) + c_ * extra > (ec.storage * 8) as int continue;
+			while int c: 0; c < c_; c++;
+				int q2: (ec.Bits: extra) as int;
+				int offset: (MdOpusCelt.Vshr: 2 * q2 + 1 extra - 23) - 8388608;
+				old_band_e:(i + c * 21) is old_band_e:(i + c * 21) + offset;
+			;;
+		;;
+	[end]
+
+	[UnquantFinalise: int start: 0; int stop: 0; int bits_left: 0; int c_: 1;]
+		while int prio: 0; prio < 2; prio++;
+			int i: start;
+			while i < stop and bits_left >= c_
+				if fine_quant:i < 8 and fine_priority:i is prio
+					while int c: 0; c < c_; c++;
+						int q2: (ec.Bits: 1) as int;
+						int offset: ((q2 << 24) - 8388608) >> (fine_quant:i + 1);
+						old_band_e:(i + c * 21) is old_band_e:(i + c * 21) + offset;
+						bits_left--;
+					;;
+				;;
+				i++;
+			;;
+		;;
+	[end]
+
+	[TfDecode: int start: 0; int stop: 0; bln transient: false; int lm: 0;]
+		int budget: (ec.storage * 8) as int;
+		int tell: (ec.Tell);
+		int logp: 4;
+		int tr: 0;
+		if transient
+			logp is 2;
+			tr is 1;
+		;;
+		int tf_select_rsv: 0;
+		if lm > 0 and tell + logp + 1 <= budget
+			tf_select_rsv is 1;
+		;;
+		budget is budget - tf_select_rsv;
+		int tf_changed: 0;
+		int curr: 0;
+		while int i: start; i < stop; i++;
+			if tell + logp <= budget
+				curr is curr ^ (ec.BitLogp: logp);
+				tell is (ec.Tell);
+				tf_changed is tf_changed | curr;
+			;;
+			tf_res:i is curr;
+			if transient
+				logp is 4;
+			;;
+			else
+				logp is 5;
+			;;
+		;;
+		int tf_select: 0;
+		if tf_select_rsv is 1 and MdOpusCelt.tf_select:(lm * 8 + 4 * tr + tf_changed) is not MdOpusCelt.tf_select:(lm * 8 + 4 * tr + 2 + tf_changed)
+			tf_select is (ec.BitLogp: 1);
+		;;
+		while int i: start; i < stop; i++;
+			tf_res:i is MdOpusCelt.tf_select:(lm * 8 + 4 * tr + 2 * tf_select + tf_res:i);
+		;;
+	[end]
+
+	# ---- the bit allocation (rate.c): exact integer arithmetic, as the encoder's
+
+	[Allocation: int start: 0; int stop: 0; int alloc_trim: 0; int total: 0; int c_: 1; int lm: 0; : int]
+		int bits1[21];
+		int bits2[21];
+		int thresh[21];
+		int trim_offset[21];
+		if total < 0
+			total is 0;
+		;;
+		int skip_start: start;
+		int skip_rsv: 0;
+		if total >= 8
+			skip_rsv is 8;
+		;;
+		total is total - skip_rsv;
+		int intensity_rsv: 0;
+		int dual_stereo_rsv: 0;
+		if c_ is 2
+			intensity_rsv is MdOpusCeltTables.log2_frac:(stop - start);
+			if intensity_rsv > total
+				intensity_rsv is 0;
+			;;
+			else
+				total is total - intensity_rsv;
+				if total >= 8
+					dual_stereo_rsv is 8;
+				;;
+				total is total - dual_stereo_rsv;
+			;;
+		;;
+		while int j: start; j < stop; j++;
+			int w: MdOpusCeltTables.ebands:(j + 1) - MdOpusCeltTables.ebands:j;
+			int th: (3 * w << lm << 3) >> 4;
+			if th < c_ << 3
+				th is c_ << 3;
+			;;
+			thresh:j is th;
+			trim_offset:j is (c_ * w * (alloc_trim - 5 - lm) * (stop - j - 1) * (1 << (lm + 3))) >> 6;
+			if w << lm is 1
+				trim_offset:j is trim_offset:j - (c_ << 3);
+			;;
+		;;
+		int lo: 1;
+		int hi: 10;
+		while lo <= hi
+			bln done: false;
+			int psum: 0;
+			int mid: (lo + hi) >> 1;
+			int j: stop - 1;
+			while j >= start
+				int w: MdOpusCeltTables.ebands:(j + 1) - MdOpusCeltTables.ebands:j;
+				int bitsj: (c_ * w * (MdOpusCeltTables.alloc:(mid * 21 + j) as int) << lm) >> 2;
+				if bitsj > 0
+					bitsj is bitsj + trim_offset:j;
+					if bitsj < 0
+						bitsj is 0;
+					;;
+				;;
+				bitsj is bitsj + offsets:j;
+				if bitsj >= thresh:j or done
+					done is true;
+					if bitsj < cap:j
+						psum++ bitsj;
+					;;
+					else
+						psum++ cap:j;
+					;;
+				;;
+				elif bitsj >= c_ << 3
+					psum++ c_ << 3;
+				;;
+				j--;
+			;;
+			if psum > total
+				hi is mid - 1;
+			;;
+			else
+				lo is mid + 1;
+			;;
+		;;
+		hi is lo;
+		lo--;
+		while int j: start; j < stop; j++;
+			int w: MdOpusCeltTables.ebands:(j + 1) - MdOpusCeltTables.ebands:j;
+			int b1: (c_ * w * (MdOpusCeltTables.alloc:(lo * 21 + j) as int) << lm) >> 2;
+			int b2: cap:j;
+			if hi < 11
+				b2 is (c_ * w * (MdOpusCeltTables.alloc:(hi * 21 + j) as int) << lm) >> 2;
+			;;
+			if b1 > 0
+				b1 is b1 + trim_offset:j;
+				if b1 < 0
+					b1 is 0;
+				;;
+			;;
+			if b2 > 0
+				b2 is b2 + trim_offset:j;
+				if b2 < 0
+					b2 is 0;
+				;;
+			;;
+			if lo > 0
+				b1 is b1 + offsets:j;
+			;;
+			b2 is b2 + offsets:j;
+			if offsets:j > 0
+				skip_start is j;
+			;;
+			b2 is b2 - b1;
+			if b2 < 0
+				b2 is 0;
+			;;
+			bits1:j is b1;
+			bits2:j is b2;
+		;;
+	[end: (Interp: start stop skip_start addr bits1 addr bits2 addr thresh total skip_rsv intensity_rsv dual_stereo_rsv c_ lm)]
+
+	[Interp: int start: 0; int stop: 0; int skip_start: 0; ptr<int> bits1: 0; ptr<int> bits2: 0; ptr<int> thresh: 0; int total: 0; int skip_rsv: 0; int intensity_rsv: 0; int dual_stereo_rsv: 0; int c_: 1; int lm: 0; : int]
+		int alloc_floor: c_ << 3;
+		int stereo: 0;
+		if c_ > 1
+			stereo is 1;
+		;;
+		int log_m: lm << 3;
+		int lo: 0;
+		int hi: 64;
+		while int step: 0; step < 6; step++;
+			int mid: (lo + hi) >> 1;
+			int psum: 0;
+			bln done: false;
+			int j: stop - 1;
+			while j >= start
+				int t: bits1:j + ((mid * bits2:j) >> 6);
+				if t >= thresh:j or done
+					done is true;
+					if t < cap:j
+						psum++ t;
+					;;
+					else
+						psum++ cap:j;
+					;;
+				;;
+				elif t >= alloc_floor
+					psum++ alloc_floor;
+				;;
+				j--;
+			;;
+			if psum > total
+				hi is mid;
+			;;
+			else
+				lo is mid;
+			;;
+		;;
+		int psum: 0;
+		bln done: false;
+		int j: stop - 1;
+		while j >= start
+			int t: bits1:j + ((lo * bits2:j) >> 6);
+			if t < thresh:j and not done
+				if t >= alloc_floor
+					t is alloc_floor;
+				;;
+				else
+					t is 0;
+				;;
+			;;
+			else
+				done is true;
+			;;
+			if t > cap:j
+				t is cap:j;
+			;;
+			pulses:j is t;
+			psum++ t;
+			j--;
+		;;
+		# which bands to skip, from the top down
+		int coded: stop;
+		int left: 0;
+		int percoeff: 0;
+		while true
+			j is coded - 1;
+			if j <= skip_start
+				total++ skip_rsv;
+				break;
+			;;
+			left is total - psum;
+			int span: MdOpusCeltTables.ebands:coded - MdOpusCeltTables.ebands:start;
+			percoeff is left / span;
+			left is left - span * percoeff;
+			int rem: left - (MdOpusCeltTables.ebands:j - MdOpusCeltTables.ebands:start);
+			if rem < 0
+				rem is 0;
+			;;
+			int band_width: MdOpusCeltTables.ebands:coded - MdOpusCeltTables.ebands:j;
+			int band_bits: pulses:j + percoeff * band_width + rem;
+			int least: alloc_floor + 8;
+			if thresh:j > least
+				least is thresh:j;
+			;;
+			if band_bits >= least
+				if (ec.BitLogp: 1) is 1
+					break;
+				;;
+				psum++ 8;
+				band_bits is band_bits - 8;
+			;;
+			psum is psum - (pulses:j + intensity_rsv);
+			if intensity_rsv > 0
+				intensity_rsv is MdOpusCeltTables.log2_frac:(j - start);
+			;;
+			psum++ intensity_rsv;
+			if band_bits >= alloc_floor
+				psum++ alloc_floor;
+				pulses:j is alloc_floor;
+			;;
+			else
+				pulses:j is 0;
+			;;
+			coded--;
+		;;
+		if intensity_rsv > 0
+			intensity is start + (ec.Uint: (coded + 1 - start) as u32) as int;
+		;;
+		else
+			intensity is 0;
+		;;
+		if intensity <= start
+			total++ dual_stereo_rsv;
+			dual_stereo_rsv is 0;
+		;;
+		if dual_stereo_rsv > 0
+			dual_stereo is (ec.BitLogp: 1);
+		;;
+		else
+			dual_stereo is 0;
+		;;
+		left is total - psum;
+		int span: MdOpusCeltTables.ebands:coded - MdOpusCeltTables.ebands:start;
+		percoeff is left / span;
+		left is left - span * percoeff;
+		while int k: start; k < coded; k++;
+			pulses:k is pulses:k + percoeff * (MdOpusCeltTables.ebands:(k + 1) - MdOpusCeltTables.ebands:k);
+		;;
+		while int k: start; k < coded; k++;
+			int t: MdOpusCeltTables.ebands:(k + 1) - MdOpusCeltTables.ebands:k;
+			if left < t
+				t is left;
+			;;
+			pulses:k is pulses:k + t;
+			left is left - t;
+		;;
+		int bal: 0;
+		int k: start;
+		while k < coded
+			int n0: MdOpusCeltTables.ebands:(k + 1) - MdOpusCeltTables.ebands:k;
+			int n: n0 << lm;
+			int bit: pulses:k + bal;
+			int excess: 0;
+			if n > 1
+				excess is bit - cap:k;
+				if excess < 0
+					excess is 0;
+				;;
+				pulses:k is bit - excess;
+				int den: c_ * n;
+				if c_ is 2 and n > 2 and dual_stereo is 0 and k < intensity
+					den++;
+				;;
+				int nclogn: den * (MdOpusCeltTables.logn:k + log_m);
+				int offset: (nclogn >> 1) - den * 21;
+				if n is 2
+					offset++ (den << 3) >> 2;
+				;;
+				if pulses:k + offset < (den * 2) << 3
+					offset++ nclogn >> 2;
+				;;
+				elif pulses:k + offset < (den * 3) << 3
+					offset++ nclogn >> 3;
+				;;
+				int eb: pulses:k + offset + (den << 2);
+				if eb < 0
+					eb is 0;
+				;;
+				eb is (eb / den) >> 3;
+				if c_ * eb > pulses:k >> 3
+					eb is (pulses:k >> stereo) >> 3;
+				;;
+				if eb > 8
+					eb is 8;
+				;;
+				fine_quant:k is eb;
+				fine_priority:k is 0;
+				if eb * (den << 3) >= pulses:k + offset
+					fine_priority:k is 1;
+				;;
+				pulses:k is pulses:k - ((c_ * eb) << 3);
+			;;
+			else
+				excess is bit - (c_ << 3);
+				if excess < 0
+					excess is 0;
+				;;
+				pulses:k is bit - excess;
+				fine_quant:k is 0;
+				fine_priority:k is 1;
+			;;
+			if excess > 0
+				int extra_fine: excess >> (stereo + 3);
+				if extra_fine > 8 - fine_quant:k
+					extra_fine is 8 - fine_quant:k;
+				;;
+				fine_quant:k is fine_quant:k + extra_fine;
+				int extra_bits: (extra_fine * c_) << 3;
+				fine_priority:k is 0;
+				if extra_bits >= excess - bal
+					fine_priority:k is 1;
+				;;
+				excess is excess - extra_bits;
+			;;
+			bal is excess;
+			k++;
+		;;
+		balance is bal;
+		while k < stop
+			fine_quant:k is (pulses:k >> stereo) >> 3;
+			pulses:k is 0;
+			fine_priority:k is 0;
+			if fine_quant:k < 1
+				fine_priority:k is 1;
+			;;
+			k++;
+		;;
+	[end: coded]
+
+	# ---- the bands' shapes (bands.c, vq.c, cwrs.c)
+
+	[QuantAllBands: int start: 0; int stop: 0; ptr<int> xs: 0; ptr<int> ys: 0; bln transient: false; int spread: 0; int dual: 0; int intens: 0; int total_bits: 0; int bal: 0; int lm: 0; int coded: 0;]
+		int m: 1 << lm;
+		int b_: 1;
+		if transient
+			b_ is m;
+		;;
+		int c_: 1;
+		if ys is not 0
+			c_ is 2;
+		;;
+		int norm_offset: m * MdOpusCeltTables.ebands:start;
+		ptr<int> norm2: norm + (m * MdOpusCeltTables.ebands:20 - norm_offset) * 4;
+		ptr<int> scratch: xs + m * MdOpusCeltTables.ebands:20 * 4;
+		int lowband_offset: 0;
+		bln update_lowband: true;
+		c_seed is rng;
+		c_spread is spread;
+		c_avoid_split_noise is b_ > 1;
+		while int i: start; i < stop; i++;
+			c_i is i;
+			bln last: i is stop - 1;
+			int at_: m * MdOpusCeltTables.ebands:i;
+			ptr<int> xb: xs + at_ * 4;
+			ptr<int> yb: 0;
+			if ys is not 0
+				yb is ys + at_ * 4;
+			;;
+			int n: m * MdOpusCeltTables.ebands:(i + 1) - at_;
+			int tell: (ec.TellFrac);
+			if i is not start
+				bal is bal - tell;
+			;;
+			int remaining: total_bits - tell - 1;
+			c_remaining is remaining;
+			int b: 0;
+			if i <= coded - 1
+				int div: coded - i;
+				if div > 3
+					div is 3;
+				;;
+				int curr_balance: bal / div;
+				b is pulses:i + curr_balance;
+				if remaining + 1 < b
+					b is remaining + 1;
+				;;
+				if b > 16383
+					b is 16383;
+				;;
+				if b < 0
+					b is 0;
+				;;
+			;;
+			if (at_ - n >= m * MdOpusCeltTables.ebands:start or i is start + 1) and (update_lowband or lowband_offset is 0)
+				lowband_offset is i;
+			;;
+			if i is start + 1
+				call HybridFolding: start m dual;
+			;;
+			int tf_change: tf_res:i;
+			c_tf_change is tf_change;
+			if last
+				scratch is 0;
+			;;
+			int effective_lowband: -1;
+			u32 x_cm: 0;
+			u32 y_cm: 0;
+			if lowband_offset is not 0 and (spread is not 3 or b_ > 1 or tf_change < 0)
+				effective_lowband is m * MdOpusCeltTables.ebands:lowband_offset - norm_offset - n;
+				if effective_lowband < 0
+					effective_lowband is 0;
+				;;
+				int fold_start: lowband_offset - 1;
+				while fold_start > 0 and m * MdOpusCeltTables.ebands:fold_start > effective_lowband + norm_offset
+					fold_start--;
+				;;
+				int fold_end: lowband_offset;
+				while fold_end < i and m * MdOpusCeltTables.ebands:fold_end < effective_lowband + norm_offset + n
+					fold_end++;
+				;;
+				int fold_i: fold_start;
+				while true
+					x_cm is x_cm | collapse:(fold_i * c_);
+					y_cm is y_cm | collapse:(fold_i * c_ + c_ - 1);
+					fold_i++;
+					if fold_i >= fold_end break;
+				;;
+			;;
+			else
+				x_cm is ((1 << b_) - 1) as u32;
+				y_cm is x_cm;
+			;;
+			if dual is not 0 and i is intens
+				dual is 0;
+				while int j: 0; j < at_ - norm_offset; j++;
+					norm:j is (norm:j + norm2:j) >> 1;
+				;;
+			;;
+			ptr<int> lowband: 0;
+			ptr<int> lowband2: 0;
+			if effective_lowband is not -1
+				lowband is norm + effective_lowband * 4;
+				lowband2 is norm2 + effective_lowband * 4;
+			;;
+			ptr<int> lb_out: 0;
+			ptr<int> lb_out2: 0;
+			if not last
+				lb_out is norm + (at_ - norm_offset) * 4;
+				lb_out2 is norm2 + (at_ - norm_offset) * 4;
+			;;
+			if dual is not 0
+				x_cm is (QuantBand: xb n b / 2 b_ lowband lm lb_out MdOpusCelt.Q31ONE scratch x_cm as int);
+				y_cm is (QuantBand: yb n b / 2 b_ lowband2 lm lb_out2 MdOpusCelt.Q31ONE scratch y_cm as int);
+			;;
+			else
+				if yb is not 0
+					x_cm is (QuantBandStereo: xb yb n b b_ lowband lm lb_out scratch (x_cm | y_cm) as int);
+				;;
+				else
+					x_cm is (QuantBand: xb n b b_ lowband lm lb_out MdOpusCelt.Q31ONE scratch (x_cm | y_cm) as int);
+				;;
+				y_cm is x_cm;
+			;;
+			collapse:(i * c_) is (x_cm & 255) as u8;
+			collapse:(i * c_ + c_ - 1) is (y_cm & 255) as u8;
+			bal is bal + pulses:i + tell;
+			update_lowband is b > n << 3;
+			c_avoid_split_noise is false;
+		;;
+		rng is c_seed;
+	[end]
+
+	# special_hybrid_folding: enough of the first band copied up to fold the second from
+	[HybridFolding: int start: 0; int m: 0; int dual: 0;]
+		int n1: m * (MdOpusCeltTables.ebands:(start + 1) - MdOpusCeltTables.ebands:start);
+		int n2: m * (MdOpusCeltTables.ebands:(start + 2) - MdOpusCeltTables.ebands:(start + 1));
+		if n2 <= n1 return;
+		int half: m * MdOpusCeltTables.ebands:20 - m * MdOpusCeltTables.ebands:start;
+		while int j: 0; j < n2 - n1; j++;
+			norm:(n1 + j) is norm:(2 * n1 - n2 + j);
+			if dual is not 0
+				norm:(half + n1 + j) is norm:(half + 2 * n1 - n2 + j);
+			;;
+		;;
+	[end]
+
+	# quant_band_n1: a band of one sample a channel, its sign
+	[QuantBandN1: ptr<int> xb: 0; ptr<int> yb: 0; ptr<int> lb_out: 0; : u32]
+		ptr<int> p: xb;
+		while int c: 0; c < 2; c++;
+			if c is 1 and yb is 0 break;
+			int sign: 0;
+			if c_remaining >= 8
+				sign is (ec.Bits: 1) as int;
+				c_remaining is c_remaining - 8;
+			;;
+			if sign is 1
+				p:0 is -16777216;
+			;;
+			else
+				p:0 is 16777216;
+			;;
+			p is yb;
+		;;
+		if lb_out is not 0
+			lb_out:0 is xb:0 >> 4;
+		;;
+	[end: 1]
+
+	[QuantBand: ptr<int> xb: 0; int n: 0; int b: 0; int b_: 0; ptr<int> lowband: 0; int lm: 0; ptr<int> lb_out: 0; int gain: 0; ptr<int> scratch: 0; int fill: 0; : u32]
+		int n0: n;
+		int b0: b_;
+		int time_divide: 0;
+		int recombine: 0;
+		bln long_blocks: b0 is 1;
+		u32 cm: 0;
+		int n_b: n / b_;
+		if n is 1
+			return (QuantBandN1: xb 0 lb_out);
+		;;
+		int tf_change: c_tf_change;
+		if tf_change > 0
+			recombine is tf_change;
+		;;
+		if scratch is not 0 and lowband is not 0 and (recombine is not 0 or ((n_b & 1) is 0 and tf_change < 0) or b0 > 1)
+			call Mem.Copy: scratch as ptr<u8> lowband as ptr<u8> (n * 4) as u32;
+			lowband is scratch;
+		;;
+		while int k: 0; k < recombine; k++;
+			if lowband is not 0
+				call Haar1: lowband n >> k 1 << k;
+			;;
+			fill is (MdOpusCelt.interleave:(fill & 15) as int) | ((MdOpusCelt.interleave:((fill >> 4) & 15) as int) << 2);
+		;;
+		b_ is b_ >> recombine;
+		n_b is n_b << recombine;
+		while (n_b & 1) is 0 and tf_change < 0
+			if lowband is not 0
+				call Haar1: lowband n_b b_;
+			;;
+			fill is fill | (fill << b_);
+			b_ is b_ << 1;
+			n_b is n_b >> 1;
+			time_divide++;
+			tf_change++;
+		;;
+		b0 is b_;
+		int n_b0: n_b;
+		if b0 > 1 and lowband is not 0
+			call Deinterleave: lowband n_b >> recombine b0 << recombine long_blocks;
+		;;
+		cm is (QuantPartition: xb n b b_ lowband lm gain fill);
+		if b0 > 1
+			call Interleave: xb n_b >> recombine b0 << recombine long_blocks;
+		;;
+		n_b is n_b0;
+		b_ is b0;
+		while int k: 0; k < time_divide; k++;
+			b_ is b_ >> 1;
+			n_b is n_b << 1;
+			cm is cm | (cm >> b_);
+			call Haar1: xb n_b b_;
+		;;
+		while int k: 0; k < recombine; k++;
+			cm is MdOpusCelt.deinterleave:(cm & 15);
+			call Haar1: xb n0 >> k 1 << k;
+		;;
+		b_ is b_ << recombine;
+		if lb_out is not 0
+			int nn: (MdOpusCelt.Sqrt: n0 << 22);
+			while int j: 0; j < n0; j++;
+				lb_out:j is (((nn as i64) * xb:j) >> 15) as int;
+			;;
+		;;
+		cm is cm & (((1 as u32) << b_) - 1);
+	[end: cm]
+
+	[QuantPartition: ptr<int> xb: 0; int n: 0; int b: 0; int b_: 0; ptr<int> lowband: 0; int lm: 0; int gain: 0; int fill: 0; : u32]
+		int b0: b_;
+		u32 cm: 0;
+		int i: c_i;
+		int cache: MdOpusCeltTables.cache_index:((lm + 1) * 21 + i);
+		int most: 0;
+		if cache >= 0
+			most is MdOpusCeltTables.cache_bits:(cache + MdOpusCeltTables.cache_bits:cache);
+		;;
+		if lm is not -1 and b > most + 12 and n > 2
+			n is n >> 1;
+			ptr<int> yb: xb + n * 4;
+			lm--;
+			if b_ is 1
+				fill is (fill & 1) | (fill << 1);
+			;;
+			b_ is (b_ + 1) >> 1;
+			t_b is b;
+			t_fill is fill;
+			call ComputeTheta: xb yb n b_ b0 lm false;
+			b is t_b;
+			fill is t_fill;
+			int imid: s_imid;
+			int iside: s_iside;
+			int delta: s_delta;
+			int itheta: s_itheta;
+			int qalloc: s_qalloc;
+			int mid: imid << 16;
+			int side: iside << 16;
+			if b0 > 1 and (itheta & 0x3fff) is not 0
+				if itheta > 8192
+					delta is delta - (delta >> (4 - lm));
+				;;
+				else
+					delta is delta + ((n << 3) >> (5 - lm));
+					if delta > 0
+						delta is 0;
+					;;
+				;;
+			;;
+			int mbits: (b - delta) / 2;
+			if mbits > b
+				mbits is b;
+			;;
+			if mbits < 0
+				mbits is 0;
+			;;
+			int sbits: b - mbits;
+			c_remaining is c_remaining - qalloc;
+			ptr<int> next_lowband2: 0;
+			if lowband is not 0
+				next_lowband2 is lowband + n * 4;
+			;;
+			int rebalance: c_remaining;
+			int gmid: (((gain as i64) * mid) >> 31) as int;
+			int gside: (((gain as i64) * side) >> 31) as int;
+			if mbits >= sbits
+				cm is (QuantPartition: xb n mbits b_ lowband lm gmid fill);
+				rebalance is mbits - (rebalance - c_remaining);
+				if rebalance > 24 and itheta is not 0
+					sbits++ rebalance - 24;
+				;;
+				cm is cm | ((QuantPartition: yb n sbits b_ next_lowband2 lm gside fill >> b_) << (b0 >> 1));
+			;;
+			else
+				cm is (QuantPartition: yb n sbits b_ next_lowband2 lm gside fill >> b_) << (b0 >> 1);
+				rebalance is sbits - (rebalance - c_remaining);
+				if rebalance > 24 and itheta is not 16384
+					mbits++ rebalance - 24;
+				;;
+				cm is cm | (QuantPartition: xb n mbits b_ lowband lm gmid fill);
+			;;
+			return cm;
+		;;
+		int q: (MdOpusCelt.Bits2Pulses: i lm b);
+		int curr_bits: (MdOpusCelt.Pulses2Bits: i lm q);
+		c_remaining is c_remaining - curr_bits;
+		while c_remaining < 0 and q > 0
+			c_remaining++ curr_bits;
+			q--;
+			curr_bits is (MdOpusCelt.Pulses2Bits: i lm q);
+			c_remaining is c_remaining - curr_bits;
+		;;
+		if q is not 0
+			int k: (MdOpusCelt.GetPulses: q);
+			return (AlgUnquant: xb n k c_spread b_ gain);
+		;;
+		u32 cm_mask: ((1 as u32) << b_) - 1;
+		fill is fill & cm_mask as int;
+		if fill is 0
+			call Mem.Fill: xb as ptr<u8> 0 (n * 4) as u32;
+			return 0;
+		;;
+		if lowband is 0
+			while int j: 0; j < n; j++;
+				c_seed is (MdOpusCelt.Lcg: c_seed);
+				xb:j is ((c_seed as int) >> 20) << 10;
+			;;
+			cm is cm_mask;
+		;;
+		else
+			while int j: 0; j < n; j++;
+				c_seed is (MdOpusCelt.Lcg: c_seed);
+				int t: -4096;
+				if (c_seed & 0x8000) is not 0
+					t is 4096;
+				;;
+				xb:j is lowband:j + t;
+			;;
+			cm is fill as u32;
+		;;
+		call Renormalise: xb n gain;
+	[end: cm]
+
+	# compute_theta (decoding): the split's angle, into s_*; t_b and t_fill are its b and fill
+	[ComputeTheta: ptr<int> xb: 0; ptr<int> yb: 0; int n: 0; int b_: 0; int b0: 0; int lm: 0; bln stereo: false;]
+		int i: c_i;
+		int pulse_cap: MdOpusCeltTables.logn:i + lm * 8;
+		int offset: (pulse_cap >> 1) - 4;
+		if stereo and n is 2
+			offset is (pulse_cap >> 1) - 16;
+		;;
+		int qn: (ComputeQn: n t_b offset pulse_cap stereo);
+		if stereo and i >= intensity
+			qn is 1;
+		;;
+		int itheta: 0;
+		int inv: 0;
+		int tell: (ec.TellFrac);
+		if qn is not 1
+			if stereo and n > 2
+				int p0: 3;
+				int x0: qn / 2;
+				u32 ft: (p0 * (x0 + 1) + x0) as u32;
+				int fs: (ec.Decode: ft) as int;
+				int xv: 0;
+				if fs < (x0 + 1) * p0
+					xv is fs / p0;
+				;;
+				else
+					xv is x0 + 1 + (fs - (x0 + 1) * p0);
+				;;
+				int fl: 0;
+				int fh: 0;
+				if xv <= x0
+					fl is p0 * xv;
+					fh is p0 * (xv + 1);
+				;;
+				else
+					fl is (xv - 1 - x0) + (x0 + 1) * p0;
+					fh is (xv - x0) + (x0 + 1) * p0;
+				;;
+				call ec.Update: fl as u32 fh as u32 ft;
+				itheta is xv;
+			;;
+			elif b0 > 1 or stereo
+				itheta is (ec.Uint: (qn + 1) as u32) as int;
+			;;
+			else
+				int h: qn >> 1;
+				int ft: (h + 1) * (h + 1);
+				int fm: (ec.Decode: ft as u32) as int;
+				int fs: 0;
+				int fl: 0;
+				if fm < (h * (h + 1)) >> 1
+					itheta is ((MdOpusCelt.Isqrt32: (8 * fm + 1) as u32) as int - 1) >> 1;
+					fs is itheta + 1;
+					fl is (itheta * (itheta + 1)) >> 1;
+				;;
+				else
+					itheta is (2 * (qn + 1) - (MdOpusCelt.Isqrt32: (8 * (ft - fm - 1) + 1) as u32) as int) >> 1;
+					fs is qn + 1 - itheta;
+					fl is ft - (((qn + 1 - itheta) * (qn + 2 - itheta)) >> 1);
+				;;
+				call ec.Update: fl as u32 (fl + fs) as u32 ft as u32;
+			;;
+			if itheta < 0
+				itheta is 0;
+			;;
+			itheta is (itheta * 16384) / qn;
+			if itheta > 16384
+				itheta is 16384;
+			;;
+		;;
+		elif stereo
+			if t_b > 16 and c_remaining > 16
+				inv is (ec.BitLogp: 2);
+			;;
+			if disable_inv
+				inv is 0;
+			;;
+			itheta is 0;
+		;;
+		int qalloc: (ec.TellFrac) - tell;
+		t_b is t_b - qalloc;
+		if itheta is 0
+			s_imid is 32767;
+			s_iside is 0;
+			t_fill is t_fill & ((1 << b_) - 1);
+			s_delta is -16384;
+		;;
+		elif itheta is 16384
+			s_imid is 0;
+			s_iside is 32767;
+			t_fill is t_fill & (((1 << b_) - 1) << b_);
+			s_delta is 16384;
+		;;
+		else
+			s_imid is (MdOpusCelt.BitexactCos: itheta);
+			s_iside is (MdOpusCelt.BitexactCos: 16384 - itheta);
+			s_delta is (MdOpusCelt.FracMul16: (n - 1) << 7 (MdOpusCelt.BitexactLog2tan: s_iside s_imid));
+		;;
+		s_inv is inv;
+		s_itheta is itheta;
+		s_qalloc is qalloc;
+	[end]
+
+	[ComputeQn: int n: 0; int b: 0; int offset: 0; int pulse_cap: 0; bln stereo: false; : int]
+		int n2: 2 * n - 1;
+		if stereo and n is 2
+			n2--;
+		;;
+		int qb: (b + n2 * offset) / n2;
+		if b - pulse_cap - 32 < qb
+			qb is b - pulse_cap - 32;
+		;;
+		if qb > 64
+			qb is 64;
+		;;
+		if qb < 4 return 1;
+		int qn: MdOpusCelt.exp2_table8:(qb & 7) >> (14 - (qb >> 3));
+	[end: ((qn + 1) >> 1) << 1]
+
+	[QuantBandStereo: ptr<int> xb: 0; ptr<int> yb: 0; int n: 0; int b: 0; int b_: 0; ptr<int> lowband: 0; int lm: 0; ptr<int> lb_out: 0; ptr<int> scratch: 0; int fill: 0; : u32]
+		if n is 1
+			return (QuantBandN1: xb yb lb_out);
+		;;
+		int orig_fill: fill;
+		t_b is b;
+		t_fill is fill;
+		call ComputeTheta: xb yb n b_ b_ lm true;
+		b is t_b;
+		fill is t_fill;
+		int inv: s_inv;
+		int delta: s_delta;
+		int itheta: s_itheta;
+		int qalloc: s_qalloc;
+		int mid: s_imid << 16;
+		int side: s_iside << 16;
+		u32 cm: 0;
+		if n is 2
+			int mbits: b;
+			int sbits: 0;
+			if itheta is not 0 and itheta is not 16384
+				sbits is 8;
+			;;
+			mbits is mbits - sbits;
+			c_remaining is c_remaining - (qalloc + sbits);
+			ptr<int> x2: xb;
+			ptr<int> y2: yb;
+			if itheta > 8192
+				x2 is yb;
+				y2 is xb;
+			;;
+			int sign: 0;
+			if sbits is not 0
+				sign is (ec.Bits: 1) as int;
+			;;
+			sign is 1 - 2 * sign;
+			cm is (QuantBand: x2 n mbits b_ lowband lm lb_out MdOpusCelt.Q31ONE scratch orig_fill);
+			y2:0 is 0 - sign * x2:1;
+			y2:1 is sign * x2:0;
+			xb:0 is (((mid as i64) * xb:0) >> 31) as int;
+			xb:1 is (((mid as i64) * xb:1) >> 31) as int;
+			yb:0 is (((side as i64) * yb:0) >> 31) as int;
+			yb:1 is (((side as i64) * yb:1) >> 31) as int;
+			int t: xb:0;
+			xb:0 is t - yb:0;
+			yb:0 is t + yb:0;
+			t is xb:1;
+			xb:1 is t - yb:1;
+			yb:1 is t + yb:1;
+		;;
+		else
+			int mbits: (b - delta) / 2;
+			if mbits > b
+				mbits is b;
+			;;
+			if mbits < 0
+				mbits is 0;
+			;;
+			int sbits: b - mbits;
+			c_remaining is c_remaining - qalloc;
+			int rebalance: c_remaining;
+			if mbits >= sbits
+				cm is (QuantBand: xb n mbits b_ lowband lm lb_out MdOpusCelt.Q31ONE scratch fill);
+				rebalance is mbits - (rebalance - c_remaining);
+				if rebalance > 24 and itheta is not 0
+					sbits++ rebalance - 24;
+				;;
+				cm is cm | (QuantBand: yb n sbits b_ 0 lm 0 side 0 fill >> b_);
+			;;
+			else
+				cm is (QuantBand: yb n sbits b_ 0 lm 0 side 0 fill >> b_);
+				rebalance is sbits - (rebalance - c_remaining);
+				if rebalance > 24 and itheta is not 16384
+					mbits++ rebalance - 24;
+				;;
+				cm is cm | (QuantBand: xb n mbits b_ lowband lm lb_out MdOpusCelt.Q31ONE scratch fill);
+			;;
+			call StereoMerge: xb yb mid n;
+		;;
+		if inv is not 0
+			while int j: 0; j < n; j++;
+				yb:j is 0 - yb:j;
+			;;
+		;;
+	[end: cm]
+
+	[StereoMerge: ptr<int> xb: 0; ptr<int> yb: 0; int mid: 0; int n: 0;]
+		i64 sxp: 0;
+		i64 sside: 0;
+		while int j: 0; j < n; j++;
+			sxp++ (yb:j as i64) * xb:j;
+			sside++ (yb:j as i64) * yb:j;
+		;;
+		int xp: (sxp >> 20) as int;
+		int side: (sside >> 20) as int;
+		xp is (((mid as i64) * xp) >> 31) as int;
+		int mm: ((((mid as i64) * mid) >> 31) as int) >> 3;
+		int el: mm + side - 2 * xp;
+		int er: mm + side + 2 * xp;
+		if er < 161061 or el < 161061
+			call Mem.Copy: yb as ptr<u8> xb as ptr<u8> (n * 4) as u32;
+			return;
+		;;
+		int kl: (MdOpusCelt.Ilog2: el) >> 1;
+		int kr: (MdOpusCelt.Ilog2: er) >> 1;
+		int lgain: (MdOpusCelt.RsqrtNorm32: (MdOpusCelt.Vshr: el (kl << 1) - 29));
+		int rgain: (MdOpusCelt.RsqrtNorm32: (MdOpusCelt.Vshr: er (kr << 1) - 29));
+		if kl < 7
+			kl is 7;
+		;;
+		if kr < 7
+			kr is 7;
+		;;
+		while int j: 0; j < n; j++;
+			int l: (((mid as i64) * xb:j) >> 31) as int;
+			int r: yb:j;
+			xb:j is (MdOpusCelt.Vshr: (((lgain as i64) * (l - r)) >> 31) as int kl - 15);
+			yb:j is (MdOpusCelt.Vshr: (((rgain as i64) * (l + r)) >> 31) as int kr - 15);
+		;;
+	[end]
+
+	[Haar1: ptr<int> xb: 0; int n0: 0; int stride: 0;]
+		n0 is n0 >> 1;
+		while int i: 0; i < stride; i++;
+			while int j: 0; j < n0; j++;
+				int a: stride * 2 * j + i;
+				int b: a + stride;
+				int t1: ((1518500224 as i64) * xb:a >> 31) as int;
+				int t2: ((1518500224 as i64) * xb:b >> 31) as int;
+				xb:a is t1 + t2;
+				xb:b is t1 - t2;
+			;;
+		;;
+	[end]
+
+	[Deinterleave: ptr<int> xb: 0; int n0: 0; int stride: 0; bln hadamard: false;]
+		int n: n0 * stride;
+		if n > 176 return;
+		while int i: 0; i < stride; i++;
+			int row: i;
+			if hadamard
+				row is MdOpusCelt.ordery:(stride - 2 + i);
+			;;
+			while int j: 0; j < n0; j++;
+				tmp:(row * n0 + j) is xb:(j * stride + i);
+			;;
+		;;
+		call Mem.Copy: xb as ptr<u8> tmp as ptr<u8> (n * 4) as u32;
+	[end]
+
+	[Interleave: ptr<int> xb: 0; int n0: 0; int stride: 0; bln hadamard: false;]
+		int n: n0 * stride;
+		if n > 176 return;
+		while int i: 0; i < stride; i++;
+			int row: i;
+			if hadamard
+				row is MdOpusCelt.ordery:(stride - 2 + i);
+			;;
+			while int j: 0; j < n0; j++;
+				tmp:(j * stride + i) is xb:(row * n0 + j);
+			;;
+		;;
+		call Mem.Copy: xb as ptr<u8> tmp as ptr<u8> (n * 4) as u32;
+	[end]
+
+	# alg_unquant: a pulse vector, made unit length (times gain), spread, and its collapse mask
+	[AlgUnquant: ptr<int> xb: 0; int n: 0; int k: 0; int spread: 0; int b_: 0; int gain: 0; : u32]
+		if n > 176 or n < 2 or k < 1
+			throw 'a damaged CELT band';
+		;;
+		int ryy: (DecodePulses: n k);
+		int kk: (MdOpusCelt.Ilog2: ryy) >> 1;
+		int t: (MdOpusCelt.Vshr: ryy 2 * (kk - 7) - 15);
+		int g: ((((MdOpusCelt.RsqrtNorm32: t) as i64) * gain) >> 31) as int;
+		while int i: 0; i < n; i++;
+			xb:i is (MdOpusCelt.Vshr: ((((MdOpusCelt.S16: iy:i) as i64) * g) >> 15) as int kk + 15 - 24);
+		;;
+		call ExpRotation: xb n b_ k spread;
+		if b_ <= 1 return 1;
+		int n0: n / b_;
+		u32 mask: 0;
+		while int i: 0; i < b_; i++;
+			int any: 0;
+			while int j: 0; j < n0; j++;
+				any is any | iy:(i * n0 + j);
+			;;
+			if any is not 0
+				mask is mask | ((1 as u32) << i);
+			;;
+		;;
+	[end: mask]
+
+	# decode_pulses (cwrsi): the codeword's index to its pulses in iy; the sum of their squares
+	[DecodePulses: int n: 0; int k: 0; : int]
+		u32 v: (MdOpusCelt.PvqU: n k) + (MdOpusCelt.PvqU: n k + 1);
+		u32 i: (ec.Uint: v);
+		int yy: 0;
+		int at_: 0;
+		while n > 2
+			int val: 0;
+			if k >= n
+				int row: MdOpusCeltTables.pvq_row:n;
+				u32 p: MdOpusCeltTables.pvq_u:(row + k + 1);
+				int s: 0;
+				if i >= p
+					s is -1;
+					i is i - p;
+				;;
+				int k0: k;
+				u32 q: MdOpusCeltTables.pvq_u:(row + n);
+				if q > i
+					k is n;
+					while true
+						k--;
+						p is (MdOpusCelt.PvqU: k n);
+						if p <= i or k <= 0 break;
+					;;
+				;;
+				else
+					p is MdOpusCeltTables.pvq_u:(row + k);
+					while p > i and k > 0
+						k--;
+						p is MdOpusCeltTables.pvq_u:(row + k);
+					;;
+				;;
+				i is i - p;
+				val is (k0 - k + s) ^ s;
+			;;
+			else
+				u32 p: (MdOpusCelt.PvqU: k n);
+				u32 q: (MdOpusCelt.PvqU: k + 1 n);
+				if p <= i and i < q
+					i is i - p;
+					val is 0;
+				;;
+				else
+					int s: 0;
+					if i >= q
+						s is -1;
+						i is i - q;
+					;;
+					int k0: k;
+					while true
+						k--;
+						p is (MdOpusCelt.PvqU: k n);
+						if p <= i or k <= 0 break;
+					;;
+					i is i - p;
+					val is (k0 - k + s) ^ s;
+				;;
+			;;
+			iy:at_ is val;
+			at_++;
+			yy++ val * val;
+			n--;
+		;;
+		u32 p: (2 * k + 1) as u32;
+		int s: 0;
+		if i >= p
+			s is -1;
+			i is i - p;
+		;;
+		int k0: k;
+		k is ((i + 1) >> 1) as int;
+		if k is not 0
+			i is i - (2 * k - 1) as u32;
+		;;
+		int val: (k0 - k + s) ^ s;
+		iy:at_ is val;
+		yy++ val * val;
+		s is 0 - (i as int);
+		val is (k + s) ^ s;
+		iy:(at_ + 1) is val;
+		yy++ val * val;
+	[end: yy]
+
+	# exp_rotation (dir -1, decoding), with the angle's cos and sin to 31 bits
+	[ExpRotation: ptr<int> xb: 0; int len: 0; int stride: 0; int k: 0; int spread: 0;]
+		if 2 * k >= len or spread is 0 return;
+		int factor: 15;
+		if spread is 2
+			factor is 10;
+		;;
+		elif spread is 3
+			factor is 5;
+		;;
+		i64 gain: ((len as i64) << 30) / (len + factor * k);
+		int theta: ((gain * gain) >> 31) as int;
+		int c: (MdOpusCelt.CosNorm32: theta);
+		int s: (MdOpusCelt.CosNorm32: 1073741824 - theta);
+		int stride2: 0;
+		if len >= 8 * stride
+			stride2 is 1;
+			while (stride2 * stride2 + stride2) * stride + (stride >> 2) < len
+				stride2++;
+			;;
+		;;
+		len is len / stride;
+		while int i: 0; i < stride; i++;
+			ptr<int> p: xb + i * len * 4;
+			if stride2 is not 0
+				call Rotate: p len stride2 s c;
+			;;
+			call Rotate: p len 1 c s;
+		;;
+	[end]
+
+	[Rotate: ptr<int> xb: 0; int len: 0; int stride: 0; int c: 0; int s: 0;]
+		i64 cc: c;
+		i64 ss: s;
+		while int i: 0; i < len - stride; i++;
+			i64 x1: xb:i;
+			i64 x2: xb:(i + stride);
+			xb:(i + stride) is ((cc * x2 + ss * x1 + 0x40000000) >> 31) as int;
+			xb:i is ((cc * x1 - ss * x2 + 0x40000000) >> 31) as int;
+		;;
+		int i: len - 2 * stride - 1;
+		while i >= 0
+			i64 x1: xb:i;
+			i64 x2: xb:(i + stride);
+			xb:(i + stride) is ((cc * x2 + ss * x1 + 0x40000000) >> 31) as int;
+			xb:i is ((cc * x1 - ss * x2 + 0x40000000) >> 31) as int;
+			i--;
+		;;
+	[end]
+
+	# renormalise_vector, on the Q24 values themselves: unit length, times gain (Q31)
+	[Renormalise: ptr<int> xb: 0; int n: 0; int gain: 0;]
+		i64 e: 1;
+		while int j: 0; j < n; j++;
+			e++ (xb:j as i64) * xb:j;
+		;;
+		int k: (MdOpusCelt.Ilog64: e) >> 1;
+		int t: 0;
+		if 2 * k >= 29
+			t is (e >> (2 * k - 29)) as int;
+		;;
+		else
+			t is (e << (29 - 2 * k)) as int;
+		;;
+		int g: ((((MdOpusCelt.RsqrtNorm32: t) as i64) * gain) >> 31) as int;
+		int sh: k + 6;
+		i64 half: (1 as i64) << (sh - 1);
+		while int j: 0; j < n; j++;
+			xb:j is (((xb:j as i64) * g + half) >> sh) as int;
+		;;
+	[end]
+
+	[AntiCollapse: int lm: 0; int c_: 1; int size: 0; int start: 0; int stop: 0; u32 seed: 0;]
+		while int i: start; i < stop; i++;
+			int n0: MdOpusCeltTables.ebands:(i + 1) - MdOpusCeltTables.ebands:i;
+			int depth: ((1 + pulses:i) / n0) >> lm;
+			int thresh32: (MdOpusCelt.Exp2: 0 - (MdOpusCelt.S16: depth << 7)) >> 1;
+			if thresh32 > 32767
+				thresh32 is 32767;
+			;;
+			int thresh: (16384 * thresh32) >> 15;
+			int t: n0 << lm;
+			int shift: (MdOpusCelt.Ilog2: t) >> 1;
+			t is t << ((7 - shift) << 1);
+			int sqrt_1: (MdOpusCelt.RsqrtNorm: t);
+			while int c: 0; c < c_; c++;
+				int prev1: old_log_e:(c * 21 + i);
+				int prev2: old_log_e2:(c * 21 + i);
+				if c_ is 1
+					if old_log_e:(21 + i) > prev1
+						prev1 is old_log_e:(21 + i);
+					;;
+					if old_log_e2:(21 + i) > prev2
+						prev2 is old_log_e2:(21 + i);
+					;;
+				;;
+				if prev2 < prev1
+					prev1 is prev2;
+				;;
+				int ediff: old_band_e:(c * 21 + i) - prev1;
+				if ediff < 0
+					ediff is 0;
+				;;
+				int r: 0;
+				if ediff < 268435456
+					int r32: (MdOpusCelt.Exp2: (0 - ediff + 8192) >> 14) >> 1;
+					if r32 > 16383
+						r32 is 16383;
+					;;
+					r is 2 * r32;
+				;;
+				if lm is 3
+					int rr: r;
+					if rr > 23169
+						rr is 23169;
+					;;
+					r is (23170 * rr) >> 14;
+				;;
+				if thresh < r
+					r is thresh;
+				;;
+				r is r >> 1;
+				r is (MdOpusCelt.Vshr: (sqrt_1 * r) >> 15 shift + 14 - 24);
+				ptr<int> xb: x + (c * size + (MdOpusCeltTables.ebands:i << lm)) * 4;
+				bln renorm: false;
+				while int k: 0; k < 1 << lm; k++;
+					if (collapse:(i * c_ + c) & (1 << k)) is 0
+						while int j: 0; j < n0; j++;
+							seed is (MdOpusCelt.Lcg: seed);
+							if (seed & 0x8000) is not 0
+								xb:((j << lm) + k) is r;
+							;;
+							else
+								xb:((j << lm) + k) is 0 - r;
+							;;
+						;;
+						renorm is true;
+					;;
+				;;
+				if renorm
+					call Renormalise: xb n0 << lm MdOpusCelt.Q31ONE;
+				;;
+			;;
+		;;
+	[end]
+
+	# ---- synthesis
+
+	# denormalise_bands: a channel's shapes times its bands' gains, into freq
+	[Denormalise: ptr<int> xs: 0; int eoff: 0; int start: 0; int stop: 0; int m: 0; bln silence: false;]
+		int n: m * 120;
+		int bound: m * MdOpusCeltTables.ebands:stop;
+		if silence
+			bound is 0;
+			start is 0;
+			stop is 0;
+		;;
+		if start is not 0
+			call Mem.Fill: freq as ptr<u8> 0 (m * MdOpusCeltTables.ebands:start * 4) as u32;
+		;;
+		while int i: start; i < stop; i++;
+			int j: m * MdOpusCeltTables.ebands:i;
+			int band_end: m * MdOpusCeltTables.ebands:(i + 1);
+			int lg: old_band_e:(eoff + i) + ((MdOpusCeltTables.emeans:i as int) << 20);
+			int shift: 17 - (lg >> 24);
+			int g: 0;
+			if shift >= 31
+				shift is 0;
+			;;
+			else
+				g is (MdOpusCelt.Exp2Q30: lg & 0xFFFFFF);
+			;;
+			if shift < 0
+				g is 2147483647;
+				shift is 0;
+			;;
+			i64 gg: g;
+			if shift is 0
+				while j < band_end
+					freq:j is (((xs:j << 6) as i64 * gg) >> 31) as int;
+					j++;
+				;;
+			;;
+			else
+				int half: 1 << (shift - 1);
+				while j < band_end
+					freq:j is (((((xs:j << 6) as i64 * gg) >> 31) as int) + half) >> shift;
+					j++;
+				;;
+			;;
+		;;
+		if bound < n
+			call Mem.Fill: (freq + bound * 4) as ptr<u8> 0 ((n - bound) * 4) as u32;
+		;;
+	[end]
+
+	[Synthesis: int start: 0; int eff_end: 0; int c_: 1; int cc: 1; bln transient: false; int lm: 0; bln silence: false;]
+		int n: 120 << lm;
+		int m: 1 << lm;
+		int b_: 1;
+		int nb: n;
+		int shift: 3 - lm;
+		if transient
+			b_ is m;
+			nb is 120;
+			shift is 3;
+		;;
+		ptr<int> syn0: decode_mem + (2048 - n) * 4;
+		ptr<int> syn1: decode_mem + (MdOpusCelt.MEM + 2048 - n) * 4;
+		if cc is 2 and c_ is 1
+			call Denormalise: x 0 start eff_end m silence;
+			ptr<int> freq2: syn1 + 60 * 4;
+			call Mem.Copy: freq2 as ptr<u8> freq as ptr<u8> (n * 4) as u32;
+			while int b: 0; b < b_; b++;
+				call MdOpusCeltMdct.Backward: freq2 + b * 4 syn0 + nb * b * 4 shift b_;
+			;;
+			while int b: 0; b < b_; b++;
+				call MdOpusCeltMdct.Backward: freq + b * 4 syn1 + nb * b * 4 shift b_;
+			;;
+		;;
+		elif cc is 1 and c_ is 2
+			ptr<int> freq2: syn0 + 60 * 4;
+			call Denormalise: x + n * 4 21 start eff_end m silence;
+			call Mem.Copy: freq2 as ptr<u8> freq as ptr<u8> (n * 4) as u32;
+			call Denormalise: x 0 start eff_end m silence;
+			while int i: 0; i < n; i++;
+				freq:i is (freq:i >> 1) + (freq2:i >> 1);
+			;;
+			while int b: 0; b < b_; b++;
+				call MdOpusCeltMdct.Backward: freq + b * 4 syn0 + nb * b * 4 shift b_;
+			;;
+		;;
+		else
+			while int c: 0; c < cc; c++;
+				ptr<int> syn: syn0;
+				if c is 1
+					syn is syn1;
+				;;
+				call Denormalise: x + c * n * 4 c * 21 start eff_end m silence;
+				while int b: 0; b < b_; b++;
+					call MdOpusCeltMdct.Backward: freq + b * 4 syn + nb * b * 4 shift b_;
+				;;
+			;;
+		;;
+		while int c: 0; c < cc; c++;
+			ptr<int> syn: syn0;
+			if c is 1
+				syn is syn1;
+			;;
+			while int i: 0; i < n; i++;
+				int v: syn:i;
+				if v > MdOpusCelt.SIG_SAT
+					syn:i is MdOpusCelt.SIG_SAT;
+				;;
+				elif v < 0 - MdOpusCelt.SIG_SAT
+					syn:i is 0 - MdOpusCelt.SIG_SAT;
+				;;
+			;;
+		;;
+	[end]
+
+	# the pitch post-filter over the frame, from the last parameters to these
+	[PostFilter: int n: 0; int lm: 0; int pitch: 0; int gain: 0; int tapset: 0;]
+		if postfilter_period < 15
+			postfilter_period is 15;
+		;;
+		if postfilter_period_old < 15
+			postfilter_period_old is 15;
+		;;
+		while int c: 0; c < channels; c++;
+			int o: c * MdOpusCelt.MEM + 2048 - n;
+			call CombFilter: o postfilter_period_old postfilter_period 120 postfilter_gain_old postfilter_gain postfilter_tapset_old postfilter_tapset;
+			if lm is not 0
+				call CombFilter: o + 120 postfilter_period pitch n - 120 postfilter_gain gain postfilter_tapset tapset;
+			;;
+		;;
+		postfilter_period_old is postfilter_period;
+		postfilter_gain_old is postfilter_gain;
+		postfilter_tapset_old is postfilter_tapset;
+		postfilter_period is pitch;
+		postfilter_gain is gain;
+		postfilter_tapset is tapset;
+		if lm is not 0
+			postfilter_period_old is postfilter_period;
+			postfilter_gain_old is postfilter_gain;
+			postfilter_tapset_old is postfilter_tapset;
+		;;
+	[end]
+
+	# comb_filter at decode_mem's o, in place (or into dst): over the first ov from g0 at T0 to g1 at
+	# T1, then g1.
+	# (Its taps' gains are Q30 and the window Q31, where libopus's fixed point rounds both to Q15.)
+	[CombFilter: int o: 0; int t0: 0; int t1: 0; int n: 0; int g0: 0; int g1: 0; int tap0: 0; int tap1: 0; int ov: 120; ptr<int> dst: 0;]
+		ptr<int> m: decode_mem;
+		ptr<int> y_: dst;
+		int yo: 0;
+		if dst is 0
+			y_ is decode_mem;
+			yo is o;
+		;;
+		if g0 is 0 and g1 is 0
+			if dst is not 0
+				call Mem.Copy: dst as ptr<u8> (m + o * 4) as ptr<u8> (n * 4) as u32;
+			;;
+			return;
+		;;
+		if t0 < 15
+			t0 is 15;
+		;;
+		if t1 < 15
+			t1 is 15;
+		;;
+		if tap0 < 0 or tap0 > 2
+			tap0 is 0;
+		;;
+		if tap1 < 0 or tap1 > 2
+			tap1 is 0;
+		;;
+		i64 g00: (g0 as i64) * MdOpusCelt.gains:(tap0 * 3);
+		i64 g01: (g0 as i64) * MdOpusCelt.gains:(tap0 * 3 + 1);
+		i64 g02: (g0 as i64) * MdOpusCelt.gains:(tap0 * 3 + 2);
+		i64 g10: (g1 as i64) * MdOpusCelt.gains:(tap1 * 3);
+		i64 g11: (g1 as i64) * MdOpusCelt.gains:(tap1 * 3 + 1);
+		i64 g12: (g1 as i64) * MdOpusCelt.gains:(tap1 * 3 + 2);
+		i64 x1: m:(o - t1 + 1);
+		i64 x2: m:(o - t1);
+		i64 x3: m:(o - t1 - 1);
+		i64 x4: m:(o - t1 - 2);
+		int overlap: ov;
+		if g0 is g1 and t0 is t1 and tap0 is tap1
+			overlap is 0;
+		;;
+		if overlap > n
+			overlap is n;
+		;;
+		int i: 0;
+		while i < overlap
+			i64 x0: m:(o + i - t1 + 2);
+			i64 w: MdOpusCeltTables.window31:i;
+			i64 f: (w * w) >> 31;
+			i64 nf: 2147483647 - f;
+			int k: o + i - t0;
+			i64 a: (((nf * g00) >> 31) * m:k + ((nf * g01) >> 31) * ((m:(k + 1) as i64) + m:(k - 1)) + ((nf * g02) >> 31) * ((m:(k + 2) as i64) + m:(k - 2))) >> 30;
+			i64 b: (((f * g10) >> 31) * x2 + ((f * g11) >> 31) * (x1 + x3) + ((f * g12) >> 31) * (x0 + x4)) >> 30;
+			i64 y: (m:(o + i) as i64) + a + b;
+			if y > MdOpusCelt.SIG_SAT
+				y is MdOpusCelt.SIG_SAT;
+			;;
+			if y < 0 - MdOpusCelt.SIG_SAT
+				y is 0 - MdOpusCelt.SIG_SAT;
+			;;
+			y_:(yo + i) is y as int;
+			x4 is x3;
+			x3 is x2;
+			x2 is x1;
+			x1 is x0;
+			i++;
+		;;
+		if g1 is 0
+			if dst is not 0 and i < n
+				call Mem.Copy: (dst + i * 4) as ptr<u8> (m + (o + i) * 4) as ptr<u8> ((n - i) * 4) as u32;
+			;;
+			return;
+		;;
+		while i < n
+			i64 x0: m:(o + i - t1 + 2);
+			i64 y: (m:(o + i) as i64) + ((g10 * x2 + g11 * (x1 + x3) + g12 * (x0 + x4)) >> 30);
+			if y > MdOpusCelt.SIG_SAT
+				y is MdOpusCelt.SIG_SAT;
+			;;
+			if y < 0 - MdOpusCelt.SIG_SAT
+				y is 0 - MdOpusCelt.SIG_SAT;
+			;;
+			y_:(yo + i) is y as int;
+			x4 is x3;
+			x3 is x2;
+			x2 is x1;
+			x1 is x0;
+			i++;
+		;;
+	[end]
+
+	[Deemphasis: ptr<int> pcm: 0; int n: 0; bln accum: false;]
+		int cc: channels;
+		while int c: 0; c < cc; c++;
+			ptr<int> xs: decode_mem + (c * MdOpusCelt.MEM + 2048 - n) * 4;
+			int m: preemph_mem:c;
+			int at_: c;
+			while int j: 0; j < n; j++;
+				int t: xs:j + m;
+				if t > MdOpusCelt.SIG_SAT
+					t is MdOpusCelt.SIG_SAT;
+				;;
+				elif t < 0 - MdOpusCelt.SIG_SAT
+					t is 0 - MdOpusCelt.SIG_SAT;
+				;;
+				m is (((27853 as i64) * t) >> 15) as int;
+				if accum
+					pcm:at_ is pcm:at_ + ((t + 8) >> 4);
+				;;
+				else
+					pcm:at_ is (t + 8) >> 4;
+				;;
+				at_++ cc;
+			;;
+			preemph_mem:c is m;
+		;;
+	[end]
+
+	# celt_decode_lost: a frame with no bytes. The first after normal frames repeats the last pitch
+	# period through the last frames' LPC filter, fading (libopus's "periodic" concealment); after
+	# 40 of 2.5 ms, in hybrid, or straight after a reset, it's noise at the last energies.
+	[Lost: int n: 0; int lm: 0;]
+		bln periodic: plc_duration < 40 and start_band is 0 and not skip_plc;
+		if periodic and plc_lp is 0
+			plc_lp is new int[1024];
+			plc_sig is new int[24 + 1440];
+			plc_exc is new int[1440];
+			if plc_lp is 0 or plc_sig is 0 or plc_exc is 0
+				call FreeIf: plc_lp;
+				call FreeIf: plc_sig;
+				call FreeIf: plc_exc;
+				plc_lp is 0;
+				plc_sig is 0;
+				plc_exc is 0;
+			;;
+		;;
+		if plc_lp is 0
+			periodic is false;
+		;;
+		if periodic
+			call LostPeriodic: n;
+			last_frame_type is 3;
+		;;
+		else
+			call LostNoise: n lm;
+			last_frame_type is 2;
+		;;
+		loss_duration is loss_duration + (1 << lm);
+		if loss_duration > 10000
+			loss_duration is 10000;
+		;;
+		plc_duration is plc_duration + (1 << lm);
+		if plc_duration > 10000
+			plc_duration is 10000;
+		;;
+	[end]
+
+	[LostNoise: int n: 0; int lm: 0;]
+		int c_: channels;
+		int start: start_band;
+		int stop: end_band;
+		int eff_end: stop;
+		if eff_end < start
+			eff_end is start;
+		;;
+		while int c: 0; c < c_; c++;
+			ptr<int> dm: decode_mem + c * MdOpusCelt.MEM * 4;
+			call Mem.Move: dm as ptr<u8> (dm + n * 4) as ptr<u8> ((2048 - n + 120) * 4) as u32;
+		;;
+		if prefilter_and_fold
+			call PrefilterAndFold: n;
+		;;
+		int decay: (1 << lm) * 1048576;
+		if last_frame_type is not 2
+			int ld: loss_duration;
+			if ld > 160
+				ld is 160;
+			;;
+			ld is ld * 1048576;
+			if ld < 16777216
+				ld is 16777216;
+			;;
+			decay++ ld;
+		;;
+		while int c: 0; c < c_; c++;
+			while int i: start; i < stop; i++;
+				int k: c * 21 + i;
+				int e: old_band_e:k - decay;
+				if e < background_log_e:k
+					e is background_log_e:k;
+				;;
+				old_band_e:k is e;
+			;;
+		;;
+		u32 seed: rng;
+		while int c: 0; c < c_; c++;
+			while int i: start; i < eff_end; i++;
+				int boffs: n * c + (MdOpusCeltTables.ebands:i << lm);
+				int blen: (MdOpusCeltTables.ebands:(i + 1) - MdOpusCeltTables.ebands:i) << lm;
+				while int j: 0; j < blen; j++;
+					seed is (MdOpusCelt.Lcg: seed);
+					x:(boffs + j) is ((seed as int) >> 20) << 10;
+				;;
+				call Renormalise: x + boffs * 4 blen MdOpusCelt.Q31ONE;
+			;;
+		;;
+		rng is seed;
+		call Synthesis: start eff_end c_ c_ false lm false;
+		call PostFilter: n lm postfilter_period postfilter_gain postfilter_tapset;
+		prefilter_and_fold is false;
+		skip_plc is true;
+	[end]
+
+	# prefilter_and_fold: after periodic concealment, the pre-filter put back on the overlap, and
+	# TDAC's folding simulated, so the next frame's MDCT blends with it
+	[PrefilterAndFold: int n: 0;]
+		while int c: 0; c < channels; c++;
+			int o: c * MdOpusCelt.MEM + 2048 - n;
+			call CombFilter: o postfilter_period_old postfilter_period 120 0 - postfilter_gain_old 0 - postfilter_gain postfilter_tapset_old postfilter_tapset 0 addr etmp;
+			while int i: 0; i < 60; i++;
+				i64 w1: MdOpusCeltTables.window31:i;
+				i64 w2: MdOpusCeltTables.window31:(119 - i);
+				decode_mem:(o + i) is (((w1 * etmp:(119 - i)) >> 31) + ((w2 * etmp:i) >> 31)) as int;
+			;;
+		;;
+	[end]
+
+	# the pitch-repeating concealment (celt_decode_lost's FRAME_PLC_PERIODIC)
+	[LostPeriodic: int n: 0;]
+		int c_: channels;
+		int fade: 32767;
+		int pitch: last_pitch_index;
+		bln first: last_frame_type is not 3;
+		if first
+			pitch is (PitchSearch);
+			last_pitch_index is pitch;
+		;;
+		elif plc_duration * 120 >= pitch
+			fade is 26214;
+		;;
+		if pitch < 100
+			pitch is 100;
+		;;
+		int exc_length: 1024;
+		if 2 * pitch > exc_length
+			exc_length is 2 * pitch;
+		;;
+		ptr<int> sig: plc_sig + 24 * 4;
+		ptr<int> exc: plc_exc;
+		while int c: 0; c < c_; c++;
+			pitch is last_pitch_index;
+			if pitch < 100
+				pitch is 100;
+			;;
+			int bo: c * MdOpusCelt.MEM;
+			ptr<int> buf: decode_mem + bo * 4;
+			ptr<int> lp: addr lpc + c * 24 * 4;
+			while int i: 0; i < exc_length + 24; i++;
+				plc_sig:i is (MdOpusCelt.Sround16: buf:(2048 - exc_length - 24 + i) 12);
+			;;
+			if first
+				int ac[25];
+				call Autocorr: sig + (exc_length - 1024) * 4 addr ac 120 24 1024;
+				ac:0 is ac:0 + (ac:0 >> 13);
+				while int i: 1; i <= 24; i++;
+					ac:i is ac:i - ((((2 * i * i) as i64) * ac:i) >> 15) as int;
+				;;
+				call Lpc: lp addr ac 24 2147484;
+				int guard: 0;
+				while guard < 1000
+					guard++;
+					int sum: 4096;
+					while int i: 0; i < 24; i++;
+						int v: lp:i;
+						if v < 0
+							v is 0 - v;
+						;;
+						sum++ v;
+					;;
+					if sum < 65535 break;
+					int t: 32767;
+					while int i: 0; i < 24; i++;
+						t is (32440 * t) >> 15;
+						lp:i is (lp:i * t) >> 15;
+					;;
+				;;
+			;;
+			# the excitation: the history through the LPC's inverse
+			while int i: 0; i < exc_length; i++;
+				int sum: sig:i << 12;
+				while int k: 0; k < 24; k++;
+					sum++ lp:k * plc_sig:(24 + i - 1 - k);
+				;;
+				exc:i is (MdOpusCelt.Sround16: sum 12);
+			;;
+			int decay: 0;
+			if first
+				int e1: 1;
+				int e2: 1;
+				int sh: 2 * (MdOpusCelt.Zlog2: (MaxAbs: exc + (exc_length - 2 * pitch) * 4 2 * pitch)) - 19;
+				if sh < 0
+					sh is 0;
+				;;
+				while int i: 0; i < pitch; i++;
+					int e: exc:(exc_length - pitch + i);
+					e1++ (e * e) >> sh;
+					e is exc:(exc_length - 2 * pitch + i);
+					e2++ (e * e) >> sh;
+				;;
+				if e2 < e1
+					e1 is e2;
+				;;
+				decay is (MdOpusCelt.Sqrt: (MdOpusCelt.FracDiv32: e1 >> 1 e2));
+				plc_decay:c is decay;
+			;;
+			else
+				decay is plc_decay:c;
+			;;
+			# a large multiple of the pitch, stopping before any change of more than 6 dB
+			int e0: 1;
+			int sh0: 2 * (MdOpusCelt.Zlog2: (MaxAbs: exc exc_length)) - 19;
+			if sh0 < 0
+				sh0 is 0;
+			;;
+			int kk: exc_length / pitch;
+			while int i: 0; i < pitch; i++;
+				int e: exc:(exc_length - pitch + i);
+				e0++ (e * e) >> sh0;
+			;;
+			int k: 2;
+			while k <= kk
+				int ek: 1;
+				while int i: 0; i < pitch; i++;
+					int e: exc:(exc_length - k * pitch + i);
+					ek++ (e * e) >> sh0;
+				;;
+				if ek < ((8192 as i64) * e0 >> 15) as int or e0 < ((8192 as i64) * ek >> 15) as int break;
+				k++;
+			;;
+			pitch is pitch * (k - 1);
+			if last_frame_type is 1
+				while int i: 0; i < 60; i++;
+					old_overlap:i is buf:(2048 + i);
+				;;
+			;;
+			call Mem.Move: buf as ptr<u8> (buf + n * 4) as ptr<u8> ((2048 - n) * 4) as u32;
+			int ext_offset: exc_length - pitch;
+			int ext_len: n + 120;
+			int att: (fade * decay) >> 15;
+			int sh1: 2 * (MdOpusCelt.Zlog2: (att * (MaxAbs: sig + ext_offset * 4 pitch)) >> 15) - 18;
+			if sh1 < 0
+				sh1 is 0;
+			;;
+			int s1: 0;
+			int j: 0;
+			int d: 2048 - n;
+			while int i: 0; i < ext_len; i++;
+				if j >= pitch
+					j is j - pitch;
+					att is (att * decay) >> 15;
+				;;
+				buf:(d + i) is ((att * exc:(ext_offset + j)) + 4) >> 3;
+				int t: (att * sig:(ext_offset + j)) >> 15;
+				s1++ (t * t) >> sh1;
+				j++;
+			;;
+			# back through the LPC filter, from the last samples before
+			int mem[24];
+			while int i: 0; i < 24; i++;
+				mem:i is (MdOpusCelt.Sround16: buf:(d - 1 - i) 12);
+			;;
+			int ys[24];
+			while int i: 0; i < 24; i++;
+				ys:i is mem:i;
+			;;
+			while int i: 0; i < ext_len; i++;
+				int sum: buf:(d + i);
+				while int q: 0; q < 24; q++;
+					sum is sum - lp:q * ys:q;
+				;;
+				int q: 23;
+				while q > 0
+					ys:q is ys:(q - 1);
+					q--;
+				;;
+				ys:0 is (MdOpusCelt.Sround16: sum 12);
+				if sum > MdOpusCelt.SIG_SAT
+					sum is MdOpusCelt.SIG_SAT;
+				;;
+				elif sum < 0 - MdOpusCelt.SIG_SAT
+					sum is 0 - MdOpusCelt.SIG_SAT;
+				;;
+				buf:(d + i) is sum;
+			;;
+			# an "explosion" in the synthesis: quiet it
+			int s2: 0;
+			int sh2: 2 * (MdOpusCelt.Zlog2: (MdOpusCelt.Sround16: (MaxAbs: buf + d * 4 ext_len) 12)) - 18;
+			if sh2 < sh1
+				sh2 is sh1;
+			;;
+			s1 is s1 >> (sh2 - sh1);
+			while int i: 0; i < ext_len; i++;
+				int t: (MdOpusCelt.Sround16: buf:(d + i) 12);
+				s2++ (t * t) >> sh2;
+			;;
+			if s1 <= s2 >> 2
+				while int i: 0; i < ext_len; i++;
+					buf:(d + i) is 0;
+				;;
+			;;
+			elif s1 < s2
+				int ratio: (MdOpusCelt.Sqrt: (MdOpusCelt.FracDiv32: (s1 >> 1) + 1 s2 + 1));
+				while int i: 0; i < 120; i++;
+					int g: 32767 - ((MdOpusCeltTables.window:i * (32767 - ratio)) >> 15);
+					buf:(d + i) is (((g as i64) * buf:(d + i)) >> 15) as int;
+				;;
+				while int i: 120; i < ext_len; i++;
+					buf:(d + i) is (((ratio as i64) * buf:(d + i)) >> 15) as int;
+				;;
+			;;
+			if last_frame_type is 1
+				call CombFilter: bo + d postfilter_period_old postfilter_period_old 120 0 - postfilter_gain_old 0 - postfilter_gain_old postfilter_tapset_old postfilter_tapset_old 0 addr etmp;
+				while int i: 0; i < 60; i++;
+					i64 w1: MdOpusCeltTables.window31:i;
+					i64 w2: MdOpusCeltTables.window31:(119 - i);
+					i64 x2: old_overlap:i;
+					i64 x1: ((w2 * etmp:(119 - i)) >> 31) - ((w1 * etmp:i) >> 31);
+					i64 v: ((w2 * x2) >> 31) - ((w1 * x1) >> 31);
+					i64 u: ((w1 * x2) >> 31) + ((w2 * x1) >> 31);
+					buf:(d + i) is (MdOpusCelt.Sat: v);
+					buf:(d + 119 - i) is (MdOpusCelt.Sat: u);
+				;;
+				call CombFilter: bo + d postfilter_period_old postfilter_period_old 120 postfilter_gain_old postfilter_gain_old postfilter_tapset_old postfilter_tapset_old 0 0;
+			;;
+		;;
+		prefilter_and_fold is true;
+	[end]
+
+	[MaxAbs: ptr<int> v: 0; int n: 0; : int]
+		int most: 0;
+		while int i: 0; i < n; i++;
+			int a: v:i;
+			if a < 0
+				a is 0 - a;
+			;;
+			if a > most
+				most is a;
+			;;
+		;;
+	[end: most]
+
+	# celt_plc_pitch_search: the history's pitch period (100 to 720)
+	[PitchSearch: : int]
+		ptr<int> lp: plc_lp;
+		int c_: channels;
+		# pitch_downsample, by 2
+		int maxabs: (MaxAbs: decode_mem 2048);
+		if c_ is 2
+			int m1: (MaxAbs: decode_mem + MdOpusCelt.MEM * 4 2048);
+			if m1 > maxabs
+				maxabs is m1;
+			;;
+		;;
+		if maxabs < 1
+			maxabs is 1;
+		;;
+		int shift: (MdOpusCelt.Ilog2: maxabs) - 10;
+		if shift < 0
+			shift is 0;
+		;;
+		if c_ is 2
+			shift++;
+		;;
+		while int c: 0; c < c_; c++;
+			ptr<int> xs: decode_mem + c * MdOpusCelt.MEM * 4;
+			while int i: 1; i < 1024; i++;
+				int v: (xs:(2 * i - 1) >> (shift + 2)) + (xs:(2 * i + 1) >> (shift + 2)) + (xs:(2 * i) >> (shift + 1));
+				if c is 0
+					lp:i is v;
+				;;
+				else
+					lp:i is lp:i + v;
+				;;
+			;;
+			int v0: (xs:1 >> (shift + 2)) + (xs:0 >> (shift + 1));
+			if c is 0
+				lp:0 is v0;
+			;;
+			else
+				lp:0 is lp:0 + v0;
+			;;
+		;;
+		while int i: 0; i < 1024; i++;
+			lp:i is (MdOpusCelt.S16: lp:i);
+		;;
+		int ac[5];
+		call Autocorr: lp addr ac 0 4 1024;
+		ac:0 is ac:0 + (ac:0 >> 13);
+		while int i: 1; i <= 4; i++;
+			ac:i is ac:i - ((((2 * i * i) as i64) * ac:i) >> 15) as int;
+		;;
+		int l4[4];
+		call Lpc: addr l4 addr ac 4 2147484;
+		int t: 32767;
+		while int i: 0; i < 4; i++;
+			t is (29491 * t) >> 15;
+			l4:i is (l4:i * t) >> 15;
+		;;
+		int n0: (MdOpusCelt.S16: l4:0 + 3277);
+		int n1: (MdOpusCelt.S16: l4:1 + ((26214 * l4:0) >> 15));
+		int n2: (MdOpusCelt.S16: l4:2 + ((26214 * l4:1) >> 15));
+		int n3: (MdOpusCelt.S16: l4:3 + ((26214 * l4:2) >> 15));
+		int n4: (26214 * l4:3) >> 15;
+		int m0: 0;
+		int m1: 0;
+		int m2: 0;
+		int m3: 0;
+		int m4: 0;
+		while int i: 0; i < 1024; i++;
+			int sum: (lp:i << 12) + n0 * m0 + n1 * m1 + n2 * m2 + n3 * m3 + n4 * m4;
+			m4 is m3;
+			m3 is m2;
+			m2 is m1;
+			m1 is m0;
+			m0 is lp:i;
+			lp:i is (MdOpusCelt.S16: (sum + 2048) >> 12);
+		;;
+		# pitch_search over lp + 360 (1328) against lp, lags below 620
+		ptr<int> xl: lp + 360 * 4;
+		ptr<int> x4: plc_sig;
+		ptr<int> y4: plc_sig + 332 * 4;
+		ptr<int> xc: plc_exc;
+		while int j: 0; j < 332; j++;
+			x4:j is xl:(2 * j);
+		;;
+		while int j: 0; j < 487; j++;
+			y4:j is lp:(2 * j);
+		;;
+		int xmax: (MaxAbs: x4 332);
+		int ymax: (MaxAbs: y4 487);
+		if ymax > xmax
+			xmax is ymax;
+		;;
+		if xmax < 1
+			xmax is 1;
+		;;
+		int sh: (MdOpusCelt.Ilog2: xmax) - 14 + (MdOpusCelt.Ilog2: 1328) / 2;
+		if sh > 0
+			while int j: 0; j < 332; j++;
+				x4:j is x4:j >> sh;
+			;;
+			while int j: 0; j < 487; j++;
+				y4:j is y4:j >> sh;
+			;;
+			sh is sh * 2;
+		;;
+		else
+			sh is 0;
+		;;
+		int maxcorr: 1;
+		while int i: 0; i < 155; i++;
+			int sum: 0;
+			while int j: 0; j < 332; j++;
+				sum++ x4:j * y4:(i + j);
+			;;
+			xc:i is sum;
+			if sum > maxcorr
+				maxcorr is sum;
+			;;
+		;;
+		int best[2];
+		call BestPitch: xc y4 332 155 addr best 0 maxcorr;
+		maxcorr is 1;
+		while int i: 0; i < 310; i++;
+			xc:i is 0;
+			int d0: i - 2 * best:0;
+			int d1: i - 2 * best:1;
+			if d0 < 0
+				d0 is 0 - d0;
+			;;
+			if d1 < 0
+				d1 is 0 - d1;
+			;;
+			if d0 > 2 and d1 > 2 continue;
+			int sum: 0;
+			while int j: 0; j < 664; j++;
+				sum++ (xl:j * lp:(i + j)) >> sh;
+			;;
+			if sum < -1
+				sum is -1;
+			;;
+			xc:i is sum;
+			if sum > maxcorr
+				maxcorr is sum;
+			;;
+		;;
+		call BestPitch: xc lp 664 310 addr best sh + 1 maxcorr;
+		int offset: 0;
+		if best:0 > 0 and best:0 < 309
+			int a: xc:(best:0 - 1);
+			int b: xc:(best:0);
+			int c: xc:(best:0 + 1);
+			if (c - a) > ((22938 as i64) * (b - a) >> 15) as int
+				offset is 1;
+			;;
+			elif (a - c) > ((22938 as i64) * (b - c) >> 15) as int
+				offset is -1;
+			;;
+		;;
+		int p: 720 - (2 * best:0 - offset);
+		if p < 100
+			p is 100;
+		;;
+		if p > 720
+			p is 720;
+		;;
+	[end: p]
+
+	[BestPitch: ptr<int> xc: 0; ptr<int> y: 0; int len: 0; int max_pitch: 0; ptr<int> best: 0; int yshift: 0; int maxcorr: 0;]
+		int syy: 1;
+		int best_num0: -1;
+		int best_num1: -1;
+		int best_den0: 0;
+		int best_den1: 0;
+		int xshift: (MdOpusCelt.Ilog2: maxcorr) - 14;
+		best:0 is 0;
+		best:1 is 1;
+		while int j: 0; j < len; j++;
+			syy++ (y:j * y:j) >> yshift;
+		;;
+		while int i: 0; i < max_pitch; i++;
+			if xc:i > 0
+				int x16: (MdOpusCelt.S16: (MdOpusCelt.Vshr: xc:i xshift));
+				int num: (x16 * x16) >> 15;
+				if ((num as i64) * best_den1 >> 15) > ((best_num1 as i64) * syy >> 15)
+					if ((num as i64) * best_den0 >> 15) > ((best_num0 as i64) * syy >> 15)
+						best_num1 is best_num0;
+						best_den1 is best_den0;
+						best:1 is best:0;
+						best_num0 is num;
+						best_den0 is syy;
+						best:0 is i;
+					;;
+					else
+						best_num1 is num;
+						best_den1 is syy;
+						best:1 is i;
+					;;
+				;;
+			;;
+			syy++ ((y:(i + len) * y:(i + len)) >> yshift) - ((y:i * y:i) >> yshift);
+			if syy < 1
+				syy is 1;
+			;;
+		;;
+	[end]
+
+	# _celt_autocorr: lags 0 to lag of n 16-bit values (windowed at both ends by ov); its shift
+	[Autocorr: ptr<int> xs: 0; ptr<int> ac: 0; int ov: 0; int lag: 0; int n: 0;]
+		ptr<int> xx: plc_exc;
+		if xs is plc_exc
+			xx is plc_sig;
+		;;
+		ptr<int> xp: xs;
+		if ov > 0
+			while int i: 0; i < n; i++;
+				xx:i is xs:i;
+			;;
+			while int i: 0; i < ov; i++;
+				int w: MdOpusCeltTables.window:i;
+				xx:i is (xs:i * w) >> 15;
+				xx:(n - i - 1) is (xs:(n - i - 1) * w) >> 15;
+			;;
+			xp is xx;
+		;;
+		int ac0_shift: (MdOpusCelt.Ilog2: n + (n >> 4));
+		int ac0: 1 + (n << 7);
+		while int i: 0; i < n; i++;
+			ac0++ (xp:i * xp:i) >> ac0_shift;
+		;;
+		ac0++ ac0 >> 7;
+		int shift: ((MdOpusCelt.Ilog2: ac0) - 30 + ac0_shift + 1) / 2;
+		if shift > 0
+			while int i: 0; i < n; i++;
+				xx:i is (xp:i + (1 << (shift - 1))) >> shift;
+			;;
+			xp is xx;
+		;;
+		else
+			shift is 0;
+		;;
+		while int k: 0; k <= lag; k++;
+			int d: 0;
+			while int i: k; i < n; i++;
+				d++ xp:i * xp:(i - k);
+			;;
+			ac:k is d;
+		;;
+		shift is 2 * shift;
+		if shift <= 0
+			ac:0 is ac:0 + 1;
+		;;
+		if ac:0 < 268435456
+			int shift2: 29 - (MdOpusCelt.Ilog: ac:0 as u32);
+			while int i: 0; i <= lag; i++;
+				ac:i is ac:i << shift2;
+			;;
+		;;
+		elif ac:0 >= 536870912
+			int shift2: 1;
+			if ac:0 >= 1073741824
+				shift2++;
+			;;
+			while int i: 0; i <= lag; i++;
+				ac:i is ac:i >> shift2;
+			;;
+		;;
+	[end]
+
+	# _celt_lpc: Levinson-Durbin to p 16-bit (Q12) coefficients, fitted so none wraps
+	[Lpc: ptr<int> out16: 0; ptr<int> ac: 0; int p: 0; int min_error: 0;]
+		int l[24];
+		while int i: 0; i < p; i++;
+			l:i is 0;
+		;;
+		int error: ac:0;
+		if ac:0 is not 0
+			int thresh: (((min_error as i64) * ac:0) >> 31) as int;
+			while int i: 0; i < p; i++;
+				i64 acc: 0;
+				while int j: 0; j < i; j++;
+					acc++ (l:j as i64) * ac:(i - j);
+				;;
+				int rr: (acc >> 31) as int;
+				rr++ ac:(i + 1) >> 6;
+				int r: 0 - (MdOpusCelt.FracDiv32: rr << 6 error);
+				l:i is r >> 6;
+				while int j: 0; j < (i + 1) >> 1; j++;
+					int t1: l:j;
+					int t2: l:(i - 1 - j);
+					l:j is t1 + ((((r as i64) * t2) >> 31) as int);
+					l:(i - 1 - j) is t2 + ((((r as i64) * t1) >> 31) as int);
+				;;
+				int rr2: (((r as i64) * r) >> 31) as int;
+				error is error - ((((rr2 as i64) * error) >> 31) as int);
+				if error <= thresh break;
+			;;
+		;;
+		int iter: 0;
+		while iter < 10
+			int maxabs: 0;
+			int idx: 0;
+			while int i: 0; i < p; i++;
+				int a: l:i;
+				if a < 0
+					a is 0 - a;
+				;;
+				if a > maxabs
+					maxabs is a;
+					idx is i;
+				;;
+			;;
+			maxabs is (maxabs + 4096) >> 13;
+			if maxabs <= 32767 break;
+			if maxabs > 163838
+				maxabs is 163838;
+			;;
+			int chirp: 65470 - ((maxabs - 32767) << 14) / ((maxabs * (idx + 1)) >> 2);
+			int chirp_m1: chirp - 65536;
+			while int i: 0; i < p - 1; i++;
+				l:i is (((chirp as i64) * l:i) >> 16) as int;
+				chirp++ ((chirp * chirp_m1) + 32768) >> 16;
+			;;
+			l:(p - 1) is (((chirp as i64) * l:(p - 1)) >> 16) as int;
+			iter++;
+		;;
+		while int i: 0; i < p; i++;
+			if iter is 10
+				out16:i is 0;
+			;;
+			else
+				out16:i is (MdOpusCelt.S16: (l:i + 4096) >> 13);
+			;;
+		;;
+	[end]
+
+}
+
+# CELT's inverse MDCT (libopus's clt_mdct_backward and opus_fft_impl, mixed radix 5, 3, 4 and 2) with
+# Q31 twiddles and window: N = 1920 >> shift (an output of N/2 and the overlap's 120), its input every
+# stride'th value (a short block of several).
+phi.MdOpusCeltMdct:Library
+{
+	[Backward: ptr<int> inp: 0; ptr<int> o: 0; int shift: 0; int stride: 1;]
+		int n: 1920 >> shift;
+		int t: 0;
+		int k: 1920;
+		while int s: 0; s < shift; s++;
+			k is k >> 1;
+			t++ k;
+		;;
+		ptr<int> trig: MdOpusCelt.trig + t * 4;
+		int n2: n >> 1;
+		int n4: n >> 2;
+		int sumval: n2;
+		int maxval: 0;
+		while int i: 0; i < n2; i++;
+			int v: inp:(i * stride);
+			int a: v;
+			if a < 0
+				a is 0 - a;
+			;;
+			if a > maxval
+				maxval is a;
+			;;
+			int a11: v >> 11;
+			if a11 < 0
+				a11 is 0 - a11;
+			;;
+			sumval is sumval + a11;
+		;;
+		int pre_shift: 29 - (MdOpusCelt.Ilog2: 1 + maxval);
+		if pre_shift < 0
+			pre_shift is 0;
+		;;
+		int sv: sumval;
+		if sv < 0
+			sv is 0 - sv;
+		;;
+		int post_shift: 19 - (MdOpusCelt.Ilog2: sv);
+		if post_shift < 0
+			post_shift is 0;
+		;;
+		if post_shift > pre_shift
+			post_shift is pre_shift;
+		;;
+		int fft_shift: pre_shift - post_shift;
+		# pre-rotation, into the FFT's input order
+		ptr<int> yp: o + 60 * 4;
+		ptr<i16> rev: MdOpusCeltTables.bitrev480;
+		if shift is 1
+			rev is MdOpusCeltTables.bitrev240;
+		;;
+		elif shift is 2
+			rev is MdOpusCeltTables.bitrev120;
+		;;
+		elif shift is 3
+			rev is MdOpusCeltTables.bitrev60;
+		;;
+		int i1: 0;
+		int i2: stride * (n2 - 1);
+		while int i: 0; i < n4; i++;
+			i64 x1: (inp:i1 << pre_shift) as i64;
+			i64 x2: (inp:i2 << pre_shift) as i64;
+			i64 c: trig:(2 * i);
+			i64 d: trig:(2 * i + 1);
+			int yr: (((0x40000000 + x2 * d) >> 31) + ((0x40000000 + x1 * c) >> 31)) as int;
+			int yi: (((0x40000000 + x1 * d) >> 31) - ((0x40000000 + x2 * c) >> 31)) as int;
+			int r: rev:i;
+			yp:(2 * r + 1) is yr;
+			yp:(2 * r) is yi;
+			i1++ 2 * stride;
+			i2 is i2 - 2 * stride;
+		;;
+		call Fft: yp shift fft_shift;
+		# post-rotation, from both ends at once
+		int p0: 0;
+		int p1: n2 - 2;
+		int half: 0;
+		if post_shift > 0
+			half is 1 << (post_shift - 1);
+		;;
+		while int i: 0; i < (n4 + 1) >> 1; i++;
+			i64 re: yp:(p0 + 1);
+			i64 im: yp:p0;
+			i64 t0: trig:(2 * i);
+			i64 t1: trig:(2 * i + 1);
+			int yr: ((((0x40000000 + re * t1) >> 31) + ((0x40000000 + im * t0) >> 31)) as int + half) >> post_shift;
+			int yi: ((((0x40000000 + re * t0) >> 31) - ((0x40000000 + im * t1) >> 31)) as int + half) >> post_shift;
+			re is yp:(p1 + 1);
+			im is yp:p1;
+			yp:p0 is yr;
+			yp:(p1 + 1) is yi;
+			t0 is trig:(2 * (n4 - i - 1));
+			t1 is trig:(2 * (n4 - i - 1) + 1);
+			yr is ((((0x40000000 + re * t1) >> 31) + ((0x40000000 + im * t0) >> 31)) as int + half) >> post_shift;
+			yi is ((((0x40000000 + re * t0) >> 31) - ((0x40000000 + im * t1) >> 31)) as int + half) >> post_shift;
+			yp:p1 is yr;
+			yp:(p0 + 1) is yi;
+			p0++ 2;
+			p1 is p1 - 2;
+		;;
+		# the window's halves, mirrored (TDAC)
+		while int i: 0; i < 60; i++;
+			i64 x1: o:(119 - i);
+			i64 x2: o:i;
+			i64 w1: MdOpusCeltTables.window31:i;
+			i64 w2: MdOpusCeltTables.window31:(119 - i);
+			o:i is (((0x40000000 + x2 * w2) >> 31) - ((0x40000000 + x1 * w1) >> 31)) as int;
+			o:(119 - i) is (((0x40000000 + x2 * w1) >> 31) + ((0x40000000 + x1 * w2) >> 31)) as int;
+		;;
+	[end]
+
+	# the downshifts between stages (fft_downshift); total is what's left to do
+	[Down: ptr<int> f: 0; int n: 0; int step: 0; int total: 0; : int]
+		int s: step;
+		if total < s
+			s is total;
+		;;
+		if s is 1
+			while int i: 0; i < 2 * n; i++;
+				f:i is f:i >> 1;
+			;;
+		;;
+		elif s > 0
+			int h: 1 << (s - 1);
+			while int i: 0; i < 2 * n; i++;
+				f:i is (f:i + h) >> s;
+			;;
+		;;
+	[end: total - s]
+
+	[Fft: ptr<int> f: 0; int shift: 0; int downshift: 0;]
+		int nfft: 480 >> shift;
+		int fb: shift * 10;
+		int fstride[8];
+		fstride:0 is 1;
+		int l: 0;
+		int m: 0;
+		while true
+			int p: MdOpusCelt.factors:(fb + 2 * l);
+			m is MdOpusCelt.factors:(fb + 2 * l + 1);
+			fstride:(l + 1) is fstride:l * p;
+			l++;
+			if m is 1 or l >= 5 break;
+		;;
+		m is MdOpusCelt.factors:(fb + 2 * l - 1);
+		int i: l - 1;
+		while i >= 0
+			int m2: 1;
+			if i is not 0
+				m2 is MdOpusCelt.factors:(fb + 2 * i - 1);
+			;;
+			int radix: MdOpusCelt.factors:(fb + 2 * i);
+			if radix is 2
+				downshift is (Down: f nfft 1 downshift);
+				call Bfly2: f fstride:i;
+			;;
+			elif radix is 4
+				downshift is (Down: f nfft 2 downshift);
+				call Bfly4: f fstride:i << shift m fstride:i m2;
+			;;
+			elif radix is 3
+				downshift is (Down: f nfft 2 downshift);
+				call Bfly3: f fstride:i << shift m fstride:i m2;
+			;;
+			elif radix is 5
+				downshift is (Down: f nfft 3 downshift);
+				call Bfly5: f fstride:i << shift m fstride:i m2;
+			;;
+			m is m2;
+			i--;
+		;;
+		downshift is (Down: f nfft downshift downshift);
+	[end]
+
+	# radix 2, after a radix 4 (m is 4)
+	[Bfly2: ptr<int> f: 0; int count: 0;]
+		i64 tw: 1518500224;
+		int at_: 0;
+		while int i: 0; i < count; i++;
+			ptr<int> a: f + at_ * 8;
+			ptr<int> b: a + 32;
+			int tr: b:0;
+			int ti: b:1;
+			b:0 is a:0 - tr;
+			b:1 is a:1 - ti;
+			a:0 is a:0 + tr;
+			a:1 is a:1 + ti;
+			tr is ((0x40000000 + ((b:2 + b:3) as i64) * tw) >> 31) as int;
+			ti is ((0x40000000 + ((b:3 - b:2) as i64) * tw) >> 31) as int;
+			b:2 is a:2 - tr;
+			b:3 is a:3 - ti;
+			a:2 is a:2 + tr;
+			a:3 is a:3 + ti;
+			tr is b:5;
+			ti is 0 - b:4;
+			b:4 is a:4 - tr;
+			b:5 is a:5 - ti;
+			a:4 is a:4 + tr;
+			a:5 is a:5 + ti;
+			tr is ((0x40000000 + ((b:7 - b:6) as i64) * tw) >> 31) as int;
+			ti is ((0x40000000 + ((0 - (b:7 + b:6)) as i64) * tw) >> 31) as int;
+			b:6 is a:6 - tr;
+			b:7 is a:7 - ti;
+			a:6 is a:6 + tr;
+			a:7 is a:7 + ti;
+			at_++ 8;
+		;;
+	[end]
+
+	[Bfly4: ptr<int> f: 0; int fstride: 0; int m: 0; int count: 0; int mm: 0;]
+		ptr<int> tw: MdOpusCelt.tw;
+		if m is 1
+			int at_: 0;
+			while int i: 0; i < count; i++;
+				ptr<int> a: f + at_ * 8;
+				int s0r: a:0 - a:4;
+				int s0i: a:1 - a:5;
+				a:0 is a:0 + a:4;
+				a:1 is a:1 + a:5;
+				int s1r: a:2 + a:6;
+				int s1i: a:3 + a:7;
+				a:4 is a:0 - s1r;
+				a:5 is a:1 - s1i;
+				a:0 is a:0 + s1r;
+				a:1 is a:1 + s1i;
+				s1r is a:2 - a:6;
+				s1i is a:3 - a:7;
+				a:2 is s0r + s1i;
+				a:3 is s0i - s1r;
+				a:6 is s0r - s1i;
+				a:7 is s0i + s1r;
+				at_++ 4;
+			;;
+			return;
+		;;
+		while int i: 0; i < count; i++;
+			ptr<int> a: f + i * mm * 8;
+			int k1: 0;
+			int k2: 0;
+			int k3: 0;
+			while int j: 0; j < m; j++;
+				int q1: 2 * (j + m);
+				int q2: 2 * (j + 2 * m);
+				int q3: 2 * (j + 3 * m);
+				i64 ar: a:q1;
+				i64 ai: a:(q1 + 1);
+				i64 wr: tw:(2 * k1);
+				i64 wi: tw:(2 * k1 + 1);
+				int s0r: (((0x40000000 + ar * wr) >> 31) - ((0x40000000 + ai * wi) >> 31)) as int;
+				int s0i: (((0x40000000 + ar * wi) >> 31) + ((0x40000000 + ai * wr) >> 31)) as int;
+				ar is a:q2;
+				ai is a:(q2 + 1);
+				wr is tw:(2 * k2);
+				wi is tw:(2 * k2 + 1);
+				int s1r: (((0x40000000 + ar * wr) >> 31) - ((0x40000000 + ai * wi) >> 31)) as int;
+				int s1i: (((0x40000000 + ar * wi) >> 31) + ((0x40000000 + ai * wr) >> 31)) as int;
+				ar is a:q3;
+				ai is a:(q3 + 1);
+				wr is tw:(2 * k3);
+				wi is tw:(2 * k3 + 1);
+				int s2r: (((0x40000000 + ar * wr) >> 31) - ((0x40000000 + ai * wi) >> 31)) as int;
+				int s2i: (((0x40000000 + ar * wi) >> 31) + ((0x40000000 + ai * wr) >> 31)) as int;
+				int q0: 2 * j;
+				int s5r: a:q0 - s1r;
+				int s5i: a:(q0 + 1) - s1i;
+				a:q0 is a:q0 + s1r;
+				a:(q0 + 1) is a:(q0 + 1) + s1i;
+				int s3r: s0r + s2r;
+				int s3i: s0i + s2i;
+				int s4r: s0r - s2r;
+				int s4i: s0i - s2i;
+				a:q2 is a:q0 - s3r;
+				a:(q2 + 1) is a:(q0 + 1) - s3i;
+				k1++ fstride;
+				k2++ fstride * 2;
+				k3++ fstride * 3;
+				a:q0 is a:q0 + s3r;
+				a:(q0 + 1) is a:(q0 + 1) + s3i;
+				a:q1 is s5r + s4i;
+				a:(q1 + 1) is s5i - s4r;
+				a:q3 is s5r - s4i;
+				a:(q3 + 1) is s5i + s4r;
+			;;
+		;;
+	[end]
+
+	[Bfly3: ptr<int> f: 0; int fstride: 0; int m: 0; int count: 0; int mm: 0;]
+		ptr<int> tw: MdOpusCelt.tw;
+		i64 epi3: -1859775360;
+		while int i: 0; i < count; i++;
+			ptr<int> a: f + i * mm * 8;
+			int k1: 0;
+			int k2: 0;
+			while int u: 0; u < m; u++;
+				int q1: 2 * (u + m);
+				int q2: 2 * (u + 2 * m);
+				int q0: 2 * u;
+				i64 ar: a:q1;
+				i64 ai: a:(q1 + 1);
+				i64 wr: tw:(2 * k1);
+				i64 wi: tw:(2 * k1 + 1);
+				int s1r: (((0x40000000 + ar * wr) >> 31) - ((0x40000000 + ai * wi) >> 31)) as int;
+				int s1i: (((0x40000000 + ar * wi) >> 31) + ((0x40000000 + ai * wr) >> 31)) as int;
+				ar is a:q2;
+				ai is a:(q2 + 1);
+				wr is tw:(2 * k2);
+				wi is tw:(2 * k2 + 1);
+				int s2r: (((0x40000000 + ar * wr) >> 31) - ((0x40000000 + ai * wi) >> 31)) as int;
+				int s2i: (((0x40000000 + ar * wi) >> 31) + ((0x40000000 + ai * wr) >> 31)) as int;
+				int s3r: s1r + s2r;
+				int s3i: s1i + s2i;
+				int s0r: s1r - s2r;
+				int s0i: s1i - s2i;
+				k1++ fstride;
+				k2++ fstride * 2;
+				a:q1 is a:q0 - (s3r >> 1);
+				a:(q1 + 1) is a:(q0 + 1) - (s3i >> 1);
+				s0r is ((0x40000000 + (s0r as i64) * epi3) >> 31) as int;
+				s0i is ((0x40000000 + (s0i as i64) * epi3) >> 31) as int;
+				a:q0 is a:q0 + s3r;
+				a:(q0 + 1) is a:(q0 + 1) + s3i;
+				a:q2 is a:q1 + s0i;
+				a:(q2 + 1) is a:(q1 + 1) - s0r;
+				a:q1 is a:q1 - s0i;
+				a:(q1 + 1) is a:(q1 + 1) + s0r;
+			;;
+		;;
+	[end]
+
+	[Bfly5: ptr<int> f: 0; int fstride: 0; int m: 0; int count: 0; int mm: 0;]
+		ptr<int> tw: MdOpusCelt.tw;
+		i64 yar: 663608960;
+		i64 yai: -2042378368;
+		i64 ybr: -1737350784;
+		i64 ybi: -1262259200;
+		int sr[5];
+		int si[5];
+		while int i: 0; i < count; i++;
+			ptr<int> a: f + i * mm * 8;
+			while int u: 0; u < m; u++;
+				int q0: 2 * u;
+				int s0r: a:q0;
+				int s0i: a:(q0 + 1);
+				while int r: 1; r < 5; r++;
+					int q: 2 * (u + r * m);
+					int k: r * u * fstride;
+					i64 ar: a:q;
+					i64 ai: a:(q + 1);
+					i64 wr: tw:(2 * k);
+					i64 wi: tw:(2 * k + 1);
+					sr:r is (((0x40000000 + ar * wr) >> 31) - ((0x40000000 + ai * wi) >> 31)) as int;
+					si:r is (((0x40000000 + ar * wi) >> 31) + ((0x40000000 + ai * wr) >> 31)) as int;
+				;;
+				int s7r: sr:1 + sr:4;
+				int s7i: si:1 + si:4;
+				int s10r: sr:1 - sr:4;
+				int s10i: si:1 - si:4;
+				int s8r: sr:2 + sr:3;
+				int s8i: si:2 + si:3;
+				int s9r: sr:2 - sr:3;
+				int s9i: si:2 - si:3;
+				a:q0 is s0r + (s7r + s8r);
+				a:(q0 + 1) is s0i + (s7i + s8i);
+				int s5r: s0r + ((((0x40000000 + (s7r as i64) * yar) >> 31) + ((0x40000000 + (s8r as i64) * ybr) >> 31)) as int);
+				int s5i: s0i + ((((0x40000000 + (s7i as i64) * yar) >> 31) + ((0x40000000 + (s8i as i64) * ybr) >> 31)) as int);
+				int s6r: (((0x40000000 + (s10i as i64) * yai) >> 31) + ((0x40000000 + (s9i as i64) * ybi) >> 31)) as int;
+				int s6i: 0 - ((((0x40000000 + (s10r as i64) * yai) >> 31) + ((0x40000000 + (s9r as i64) * ybi) >> 31)) as int);
+				int q1: 2 * (u + m);
+				int q2: 2 * (u + 2 * m);
+				int q3: 2 * (u + 3 * m);
+				int q4: 2 * (u + 4 * m);
+				a:q1 is s5r - s6r;
+				a:(q1 + 1) is s5i - s6i;
+				a:q4 is s5r + s6r;
+				a:(q4 + 1) is s5i + s6i;
+				int s11r: s0r + ((((0x40000000 + (s7r as i64) * ybr) >> 31) + ((0x40000000 + (s8r as i64) * yar) >> 31)) as int);
+				int s11i: s0i + ((((0x40000000 + (s7i as i64) * ybr) >> 31) + ((0x40000000 + (s8i as i64) * yar) >> 31)) as int);
+				int s12r: (((0x40000000 + (s9i as i64) * yai) >> 31) - ((0x40000000 + (s10i as i64) * ybi) >> 31)) as int;
+				int s12i: (((0x40000000 + (s10r as i64) * ybi) >> 31) - ((0x40000000 + (s9r as i64) * yai) >> 31)) as int;
+				a:q2 is s11r + s12r;
+				a:(q2 + 1) is s11i + s12i;
+				a:q3 is s11r - s12r;
+				a:(q3 + 1) is s11i - s12i;
+			;;
+		;;
+	[end]
+}
