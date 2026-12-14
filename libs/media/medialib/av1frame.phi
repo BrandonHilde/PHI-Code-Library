@@ -97,8 +97,7 @@ phi.MdAv1Frame:Library
 	[end: 0]
 
 	[load_grain_params: ptr<MdAv1> d: 0; int idx: 0; : int]
-		throw 'AV1: film grain isn\'t done yet';
-	[end: 0]
+	[end: (MdAv1Grain.load_grain_params: d idx)]
 
 	# load_previous( ): what the primary reference frame left
 	[load_previous: ptr<MdAv1> d: 0; : int]
@@ -571,9 +570,6 @@ phi.MdAv1Frame:Library
 	# 7.20: each slot refresh_frame_flags names takes the frame and what's saved with it
 	[UpdateReferences: ptr<MdAv1> d: 0;]
 		if d.refresh_frame_flags is 0 return;
-		if d.film_grain_params_present is 1
-			throw 'AV1: film grain isn\'t done yet';
-		;;
 		ptr<MdAv1Pic> p: d.cur;
 		# what the picture keeps for later frames (once: a frame shown again already has it)
 		int n: d.MiRowsAlloc * d.MiStride;
@@ -620,6 +616,9 @@ phi.MdAv1Frame:Library
 				;;
 				d.SavedLoopFilterModeDeltas:(i * 2) is d.loop_filter_mode_deltas:0;
 				d.SavedLoopFilterModeDeltas:(i * 2 + 1) is d.loop_filter_mode_deltas:1;
+				if d.film_grain_params_present is 1
+					call MdAv1Grain.save_grain_params: d i;
+				;;
 				while int j: 0; j < 64; j++;
 					d.SavedFeatureEnabled:(i * 64 + j) is d.FeatureEnabled:j;
 					d.SavedFeatureData:(i * 64 + j) is d.FeatureData:j;
@@ -684,16 +683,19 @@ phi.MdAv1Frame:Library
 		;;
 	[end]
 
-	# 7.18: the frame shown goes to the queue Take takes from
+	# 7.18: the frame shown goes to the queue Take takes from (with film grain, a copy of it grained:
+	# the frame itself stays as it is, for the frames that predict from it)
 	[Output: ptr<MdAv1> d: 0;]
-		if d.film_grain_params_present is 1 and d.apply_grain is 1
-			throw 'AV1: film grain isn\'t done yet';
-		;;
 		if d.shown_n >= 16
 			throw 'AV1: pictures shown faster than they\'re taken';
 		;;
 		ptr<MdAv1Pic> p: d.cur;
-		p.refs++;
+		if d.film_grain_params_present is 1 and d.apply_grain is 1
+			p is (MdAv1Grain.film_grain: d d.cur);
+		;;
+		else
+			p.refs++;
+		;;
 		p.us is d.sample_us;
 		d.shown:(d.shown_n) is p;
 		d.shown_n++;

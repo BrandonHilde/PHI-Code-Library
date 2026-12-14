@@ -1,0 +1,607 @@
+# MdAv1: film grain (the film grain synthesis process, 7.18.3), added to a frame as it's output (7.18),
+# and what feeds it: the film grain parameters saved with each reference slot (save_grain_params) and
+# loaded back (load_grain_params).
+#
+# The frame decoded may be a reference later frames predict from, so it stays as it is: the picture
+# shown is a copy of it with the grain added (film_grain gives it). The noise is made in stripes of 32
+# rows of luma, the random numbers of each started again from grain_seed and the stripe's number, so
+# bands of stripes are independent: they're done at once when the program gives threads (run_jobs,
+# MdAv1Dec.JOB_GRAIN), each band making its stripes' noise in two stripes' room (noiseStripe), blending
+# each with the one above as it goes (noiseImage, a row at a time) and adding it to the picture's rows.
+# Samples are 8-bit.
+
+use memory.mem;
+use medialib.av1tables;
+use medialib.av1state;
+use medialib.av1bits;
+
+phi.MdAv1Grain:Library
+{
+	# d.grain_buf while a picture is grained: the grain templates LumaGrain, CbGrain and CrGrain (73 rows
+	# of 82 each; chroma's 38 rows of 44 when subsampled, at the same stride), then ScalingLut[ 3 ][ 256 ]
+	const int G_STRIDE: 82;
+	const int G_PLANE: 5986;
+	const int G_LUT: 17958;
+	const int G_SIZE: 18726;
+	const int SAVED_N: 192;      # each slot's parameters in d.SavedGrainParams
+	const int BANDS: 32;         # at most, of stripes
+
+	# ---------------------------------------------------------------- saved with the references
+
+	# save_grain_params( i ): every syntax element film_grain_params reads, kept with slot i
+	[save_grain_params: ptr<MdAv1> d: 0; int i: 0;]
+		if i < 0 or i > 7
+			throw 'AV1: a reference slot out of range';
+		;;
+		ptr<int> s: addr d.SavedGrainParams:(i * SAVED_N);
+		call Params: d s true;
+	[end]
+
+	# load_grain_params( idx ): film_grain_params's syntax elements back from slot idx
+	[load_grain_params: ptr<MdAv1> d: 0; int idx: 0; : int]
+		if idx < 0 or idx > 7
+			throw 'AV1: a reference slot out of range';
+		;;
+		ptr<int> s: addr d.SavedGrainParams:(idx * SAVED_N);
+		call Params: d s false;
+	[end: 0]
+
+	# the syntax elements to s (save) or from it: the single ones, then the points and coefficients
+	[Params: ptr<MdAv1> d: 0; ptr<int> s: 0; bln save: false;]
+		ptr<int> f[20];
+		f:0 is addr d.apply_grain;
+		f:1 is addr d.grain_seed;
+		f:2 is addr d.update_grain;
+		f:3 is addr d.film_grain_params_ref_idx;
+		f:4 is addr d.num_y_points;
+		f:5 is addr d.chroma_scaling_from_luma;
+		f:6 is addr d.num_cb_points;
+		f:7 is addr d.num_cr_points;
+		f:8 is addr d.grain_scaling_minus_8;
+		f:9 is addr d.ar_coeff_lag;
+		f:10 is addr d.ar_coeff_shift_minus_6;
+		f:11 is addr d.grain_scale_shift;
+		f:12 is addr d.cb_mult;
+		f:13 is addr d.cb_luma_mult;
+		f:14 is addr d.cb_offset;
+		f:15 is addr d.cr_mult;
+		f:16 is addr d.cr_luma_mult;
+		f:17 is addr d.cr_offset;
+		f:18 is addr d.overlap_flag;
+		f:19 is addr d.clip_to_restricted_range;
+		while int k: 0; k < 20; k++;
+			ptr<int> v: f:k;
+			if save
+				s:k is v:0;
+			;;
+			else
+				v:0 is s:k;
+			;;
+		;;
+		call Ints: addr d.point_y_value:0 addr s:20 16 save;
+		call Ints: addr d.point_y_scaling:0 addr s:36 16 save;
+		call Ints: addr d.point_cb_value:0 addr s:52 16 save;
+		call Ints: addr d.point_cb_scaling:0 addr s:68 16 save;
+		call Ints: addr d.point_cr_value:0 addr s:84 16 save;
+		call Ints: addr d.point_cr_scaling:0 addr s:100 16 save;
+		call Ints: addr d.ar_coeffs_y_plus_128:0 addr s:116 24 save;
+		call Ints: addr d.ar_coeffs_cb_plus_128:0 addr s:140 25 save;
+		call Ints: addr d.ar_coeffs_cr_plus_128:0 addr s:165 25 save;
+	[end]
+
+	[Ints: ptr<int> field: 0; ptr<int> saved: 0; int n: 0; bln save: false;]
+		if save
+			call Mem.Copy: saved as ptr<u8> field as ptr<u8> (n * 4) as u32;
+		;;
+		else
+			call Mem.Copy: field as ptr<u8> saved as ptr<u8> (n * 4) as u32;
+		;;
+	[end]
+
+	# ---------------------------------------------------------------- the picture shown
+
+	# The film grain synthesis process (7.18.3) on picture src (OutY, OutU, OutV, w = src.w:0 by
+	# h = src.h:0): a new picture, src with the grain added, held once (for the output queue).
+	[film_grain: ptr<MdAv1> d: 0; ptr<MdAv1Pic> src: 0; : ptr<MdAv1Pic>]
+		if src.bit_depth is not 8
+			throw 'AV1: film grain on more than 8 bits isn\'t done yet';
+		;;
+		ptr<MdAv1Pic> shown: (OutPic: d src);
+		if call Synthesis: d src shown throws err
+			call Done: d;
+			call MdAv1Frame.Release: d shown;
+			throw err.text;
+		;;
+		call Done: d;
+	[end: shown]
+
+	[Done: ptr<MdAv1> d: 0;]
+		if d.grain_buf is not 0
+			free d.grain_buf;
+			d.grain_buf is 0;
+		;;
+		d.grain_src is 0;
+		d.grain_dst is 0;
+	[end]
+
+	[Synthesis: ptr<MdAv1> d: 0; ptr<MdAv1Pic> src: 0; ptr<MdAv1Pic> shown: 0;]
+		d.grain_buf is new i16[G_SIZE];
+		if d.grain_buf is 0
+			throw 'AV1: no memory for film grain';
+		;;
+		d.grain_src is src;
+		d.grain_dst is shown;
+		call generate_grain: d src.subsampling_x src.subsampling_y;
+		call scaling_lookup_init: d;
+		# the add noise synthesis process (7.18.3.5), by bands of stripes
+		int w: src.w:0;
+		int h: src.h:0;
+		d.grain_nw is w + 40;
+		d.grain_stripes is ((h + 1) / 2 + 15) / 16;
+		int bands: (MdAv1M.Min: d.grain_stripes BANDS);
+		if bands <= 0 return;
+		d.grain_per is (d.grain_stripes + bands - 1) / bands;
+		bands is (d.grain_stripes + d.grain_per - 1) / d.grain_per;
+		if d.run_jobs is 0 or bands < 2
+			while int b: 0; b < bands; b++;
+				call Band: d b;
+			;;
+			return;
+		;;
+		d.jobs_kind is MdAv1Dec.JOB_GRAIN;
+		d.job_failed is false;
+		call d.run_jobs: d as ptr<u8> bands;
+		if d.job_failed
+			throw d.job_error;
+		;;
+	[end]
+
+	# band i of the stripes being grained at once (MdAv1Dec.Job, for jobs_kind JOB_GRAIN)
+	[Job: ptr<MdAv1> d: 0; int i: 0;]
+		if call Band: d i throws err
+			call MdAv1Dec.Failed: d err.text;
+		;;
+	[end]
+
+	# A picture for src grained: one let go earlier with planes of the same size, or a new one
+	[OutPic: ptr<MdAv1> d: 0; ptr<MdAv1Pic> src: 0; : ptr<MdAv1Pic>]
+		ptr<MdAv1Pic> q: 0;
+		while int k: 0; k < d.spare_n; k++;
+			ptr<MdAv1Pic> c: d.spare:k;
+			if c.stride:0 is src.stride:0 and c.stride:1 is src.stride:1 and c.alloc_h is src.alloc_h and c.subsampling_x is src.subsampling_x and c.subsampling_y is src.subsampling_y
+				d.spare_n--;
+				d.spare:k is d.spare:(d.spare_n);
+				q is c;
+				break;
+			;;
+		;;
+		if q is 0
+			q is new MdAv1Pic;
+			if q is 0
+				throw 'AV1: no memory for a picture';
+			;;
+			q.alloc_h is src.alloc_h;
+			q.subsampling_x is src.subsampling_x;
+			q.subsampling_y is src.subsampling_y;
+			while int k: 0; k < 3; k++;
+				int sy: 0;
+				if k > 0
+					sy is src.subsampling_y;
+				;;
+				q.stride:k is src.stride:k;
+				q.plane:k is new u8[src.stride:k * (src.alloc_h >> sy)];
+				if q.plane:k is 0
+					call MdAv1Frame.FreePic: q;
+					throw 'AV1: no memory for a picture';
+				;;
+			;;
+		;;
+		q.refs is 1;
+		q.us is src.us;
+		q.bit_depth is src.bit_depth;
+		while int k: 0; k < 3; k++;
+			q.w:k is src.w:k;
+			q.h:k is src.h:k;
+		;;
+	[end: q]
+
+	# ---------------------------------------------------------------- the grain templates
+
+	# get_random_number( bits ) (7.18.3.2), on the RandomRegister at reg
+	[Random: ptr<int> reg: 0; int bits: 0; : int]
+		int r: reg:0;
+		int bit: (r ^ (r >> 1) ^ (r >> 3) ^ (r >> 12)) & 1;
+		r is (r >> 1) | (bit << 15);
+		reg:0 is r;
+	[end: (r >> (16 - bits)) & ((1 << bits) - 1)]
+
+	# The generate grain process (7.18.3.3): LumaGrain, and CbGrain and CrGrain unless mono_chrome
+	[generate_grain: ptr<MdAv1> d: 0; int subX: 0; int subY: 0;]
+		ptr<i16> lumaGrain: d.grain_buf;
+		ptr<i16> cbGrain: d.grain_buf + G_PLANE * 2;
+		ptr<i16> crGrain: d.grain_buf + G_PLANE * 4;
+		int RandomRegister: d.grain_seed;
+		int shift: 12 - 8 + d.grain_scale_shift;
+		int GrainMin: -128;
+		int GrainMax: 127;
+		ptr<int> reg: addr RandomRegister;
+		bln lumaWanted: d.num_y_points > 0;
+		call White: lumaGrain 73 82 lumaWanted reg shift;
+		# the auto-regressive filter: its coefficients, and where each is from (as an offset in the template)
+		int coeffs[25];
+		int offs[25];
+		int n: 0;
+		int lag: d.ar_coeff_lag & 3;
+		int arShift: d.ar_coeff_shift_minus_6 + 6;
+		while int deltaRow: 0 - lag; deltaRow <= 0; deltaRow++;
+			while int deltaCol: 0 - lag; deltaCol <= lag; deltaCol++;
+				if deltaRow is 0 and deltaCol is 0
+					break;
+				;;
+				coeffs:n is d.ar_coeffs_y_plus_128:n - 128;
+				offs:n is deltaRow * G_STRIDE + deltaCol;
+				n++;
+			;;
+		;;
+		unsafe
+			while int y: 3; y < 73; y++;
+				while int x: 3; x < 82 - 3; x++;
+					ptr<i16> g: lumaGrain + (y * G_STRIDE + x) * 2;
+					int s: 0;
+					while int k: 0; k < n; k++;
+						s is s + g:(offs:k) * coeffs:k;
+					;;
+					g:0 is (MdAv1M.Clip3: GrainMin GrainMax g:0 + (MdAv1M.Round2: s arShift)) as i16;
+				;;
+			;;
+		;;
+		if d.mono_chrome is not 0 return;
+		int chromaW: 82;
+		int chromaH: 73;
+		if subX is not 0
+			chromaW is 44;
+		;;
+		if subY is not 0
+			chromaH is 38;
+		;;
+		RandomRegister is d.grain_seed ^ 0xB524;
+		bln cbWanted: d.num_cb_points > 0 or d.chroma_scaling_from_luma is not 0;
+		bln crWanted: d.num_cr_points > 0 or d.chroma_scaling_from_luma is not 0;
+		call White: cbGrain chromaH chromaW cbWanted reg shift;
+		RandomRegister is d.grain_seed ^ 0x49D8;
+		call White: crGrain chromaH chromaW crWanted reg shift;
+		int cb[25];
+		int cr[25];
+		while int k: 0; k <= n; k++;
+			cb:k is d.ar_coeffs_cb_plus_128:k - 128;
+			cr:k is d.ar_coeffs_cr_plus_128:k - 128;
+		;;
+		bln withLuma: d.num_y_points > 0;
+		int lumaShift: subX + subY;
+		unsafe
+			while int y: 3; y < chromaH; y++;
+				while int x: 3; x < chromaW - 3; x++;
+					int at_: y * G_STRIDE + x;
+					ptr<i16> g0: cbGrain + at_ * 2;
+					ptr<i16> g1: crGrain + at_ * 2;
+					int s0: 0;
+					int s1: 0;
+					while int k: 0; k < n; k++;
+						s0 is s0 + g0:(offs:k) * cb:k;
+						s1 is s1 + g1:(offs:k) * cr:k;
+					;;
+					if withLuma
+						int luma: 0;
+						int lumaX: ((x - 3) << subX) + 3;
+						int lumaY: ((y - 3) << subY) + 3;
+						while int i: 0; i <= subY; i++;
+							while int j: 0; j <= subX; j++;
+								luma is luma + lumaGrain:((lumaY + i) * G_STRIDE + lumaX + j);
+							;;
+						;;
+						luma is (MdAv1M.Round2: luma lumaShift);
+						s0 is s0 + luma * cb:n;
+						s1 is s1 + luma * cr:n;
+					;;
+					g0:0 is (MdAv1M.Clip3: GrainMin GrainMax g0:0 + (MdAv1M.Round2: s0 arShift)) as i16;
+					g1:0 is (MdAv1M.Clip3: GrainMin GrainMax g1:0 + (MdAv1M.Round2: s1 arShift)) as i16;
+				;;
+			;;
+		;;
+	[end]
+
+	# white noise: rows by cols of Gaussian_Sequence's numbers (when some is wanted, else 0), Round2 by shift
+	[White: ptr<i16> grain: 0; int rows: 0; int cols: 0; bln wanted: false; ptr<int> reg: 0; int shift: 0;]
+		while int y: 0; y < rows; y++;
+			while int x: 0; x < cols; x++;
+				int g: 0;
+				if wanted
+					g is MdAv1Tables.Gaussian_Sequence:(Random: reg 11);
+				;;
+				grain:(y * G_STRIDE + x) is (MdAv1M.Round2: g shift) as i16;
+			;;
+		;;
+	[end]
+
+	# The scaling lookup initialization process (7.18.3.4): ScalingLut[ plane ] for each plane
+	[scaling_lookup_init: ptr<MdAv1> d: 0;]
+		while int plane: 0; plane < 3; plane++;
+			ptr<i16> lut: d.grain_buf + (G_LUT + plane * 256) * 2;
+			ptr<int> xs: addr d.point_y_value:0;
+			ptr<int> ys: addr d.point_y_scaling:0;
+			int numPoints: d.num_y_points;
+			if plane is 1 and d.chroma_scaling_from_luma is 0
+				xs is addr d.point_cb_value:0;
+				ys is addr d.point_cb_scaling:0;
+				numPoints is d.num_cb_points;
+			;;
+			elif plane is 2 and d.chroma_scaling_from_luma is 0
+				xs is addr d.point_cr_value:0;
+				ys is addr d.point_cr_scaling:0;
+				numPoints is d.num_cr_points;
+			;;
+			numPoints is (MdAv1M.Min: numPoints 16);
+			if numPoints <= 0
+				while int x: 0; x < 256; x++;
+					lut:x is 0;
+				;;
+				continue;
+			;;
+			# (each x below 256; points out of order, which a conforming stream hasn't, leave what's
+			# between them as it was set before)
+			while int x: 0; x < 256; x++;
+				lut:x is ys:0 as i16;
+			;;
+			while int i: 0; i < numPoints - 1; i++;
+				int deltaY: ys:(i + 1) - ys:i;
+				int deltaX: xs:(i + 1) - xs:i;
+				if deltaX <= 0
+					continue;
+				;;
+				int delta: deltaY * ((65536 + (deltaX >> 1)) / deltaX);
+				while int x: 0; x < deltaX; x++;
+					int v: ys:i + ((x * delta + 32768) >> 16);
+					lut:((xs:i + x) & 255) is v as i16;
+				;;
+			;;
+			while int x: xs:(numPoints - 1) & 255; x < 256; x++;
+				lut:x is ys:(numPoints - 1) as i16;
+			;;
+		;;
+	[end]
+
+	# ---------------------------------------------------------------- the noise, by bands of stripes
+
+	# stripes d.grain_per * band on (each 32 rows of luma): each plane's noise made and added
+	[Band: ptr<MdAv1> d: 0; int band: 0;]
+		int s0: band * d.grain_per;
+		int s1: (MdAv1M.Min: d.grain_stripes s0 + d.grain_per);
+		if s0 >= s1 return;
+		ptr<i16> bufs: new i16[2 * 34 * d.grain_nw];
+		if bufs is 0
+			throw 'AV1: no memory for film grain';
+		;;
+		while int plane: 0; plane < 3; plane++;
+			call Plane: d plane s0 s1 bufs;
+		;;
+		free bufs;
+	[end]
+
+	# a plane's rows of stripes s0 to s1 - 1: grained, or copied when it takes no grain
+	[Plane: ptr<MdAv1> d: 0; int plane: 0; int s0: 0; int s1: 0; ptr<i16> bufs: 0;]
+		ptr<MdAv1Pic> src: d.grain_src;
+		ptr<MdAv1Pic> dst: d.grain_dst;
+		int w: src.w:0;
+		int subX: 0;
+		int subY: 0;
+		bln grained: d.num_y_points > 0;
+		if plane > 0
+			subX is src.subsampling_x;
+			subY is src.subsampling_y;
+			if plane is 1
+				grained is d.num_cb_points > 0 or d.chroma_scaling_from_luma is not 0;
+			;;
+			else
+				grained is d.num_cr_points > 0 or d.chroma_scaling_from_luma is not 0;
+			;;
+			if plane >= d.NumPlanes or d.mono_chrome is not 0
+				grained is false;
+			;;
+		;;
+		int pw: src.w:plane;
+		int ph: src.h:plane;
+		int rows: 32 >> subY;
+		int y0: s0 * rows;
+		int y1: (MdAv1M.Min: ph s1 * rows);
+		ptr<u8> sp: src.plane:plane;
+		ptr<u8> dp: dst.plane:plane;
+		int ss: src.stride:plane;
+		int ds: dst.stride:plane;
+		if not grained
+			while int y: y0; y < y1; y++;
+				call Mem.Copy: dp + y * ds sp + y * ss pw as u32;
+			;;
+			return;
+		;;
+		int nw: d.grain_nw;
+		int nrows: 34 >> subY;
+		ptr<i16> cur: bufs;
+		ptr<i16> prev: bufs + 34 * nw * 2;
+		bln overlap: d.overlap_flag is not 0;
+		# the stripe above's last rows, which its overlap with the first stripe here reads
+		if s0 > 0 and overlap
+			call noise_stripe: d s0 - 1 plane prev rows nrows w subX subY;
+		;;
+		# the blend of the noise and the picture (7.18.3.5's last part)
+		int minValue: 0;
+		int maxValue: 255;
+		if d.clip_to_restricted_range is not 0
+			minValue is 16;
+			maxValue is 235;
+			if plane > 0 and d.matrix_coefficients is not MdAv1Tables.MC_IDENTITY
+				maxValue is 240;
+			;;
+		;;
+		int ScalingShift: d.grain_scaling_minus_8 + 8;
+		int rnd: 1 << (ScalingShift - 1);
+		ptr<i16> lut: d.grain_buf + (G_LUT + plane * 256) * 2;
+		int lumaMult: 0;
+		int mult: 0;
+		int offset: 0;
+		if plane is 1
+			lumaMult is d.cb_luma_mult - 128;
+			mult is d.cb_mult - 128;
+			offset is d.cb_offset - 256;
+		;;
+		elif plane is 2
+			lumaMult is d.cr_luma_mult - 128;
+			mult is d.cr_mult - 128;
+			offset is d.cr_offset - 256;
+		;;
+		bln fromLuma: d.chroma_scaling_from_luma is not 0;
+		int overlapRows: 2 >> subY;
+		ptr<u8> lumaPlane: src.plane:0;
+		int lumaStride: src.stride:0;
+		while int s: s0; s < s1; s++;
+			call noise_stripe: d s plane cur 0 nrows w subX subY;
+			int ya: s * rows;
+			int yb: (MdAv1M.Min: ph ya + rows);
+			while int y: ya; y < yb; y++;
+				int i: y - ya;
+				ptr<i16> noise: cur + i * nw * 2;
+				unsafe
+					# noiseImage's row: the stripe's, blended with the stripe above's last rows
+					if i < overlapRows and s > 0 and overlap
+						ptr<i16> old: prev + (i + rows) * nw * 2;
+						int a: 27;
+						int b: 17;
+						if subY is not 0
+							a is 23;
+							b is 22;
+						;;
+						elif i is 1
+							a is 17;
+							b is 27;
+						;;
+						while int x: 0; x < pw; x++;
+							int g: (old:x * a + noise:x * b + 16) >> 5;
+							if g < -128
+								g is -128;
+							;;
+							elif g > 127
+								g is 127;
+							;;
+							noise:x is g as i16;
+						;;
+					;;
+					ptr<u8> from: sp + y * ss;
+					ptr<u8> to: dp + y * ds;
+					if plane is 0
+						while int x: 0; x < pw; x++;
+							int orig: from:x;
+							int v: orig + ((lut:orig * noise:x + rnd) >> ScalingShift);
+							if v < minValue
+								v is minValue;
+							;;
+							elif v > maxValue
+								v is maxValue;
+							;;
+							to:x is v as u8;
+						;;
+					;;
+					else
+						ptr<u8> luma: lumaPlane + (y << subY) * lumaStride;
+						while int x: 0; x < pw; x++;
+							int lumaX: x << subX;
+							int averageLuma: luma:lumaX;
+							if subX is not 0
+								int lumaNextX: lumaX + 1;
+								if lumaNextX > w - 1
+									lumaNextX is w - 1;
+								;;
+								averageLuma is (averageLuma + luma:lumaNextX + 1) >> 1;
+							;;
+							int orig: from:x;
+							int merged: averageLuma;
+							if not fromLuma
+								merged is ((averageLuma * lumaMult + orig * mult) >> 6) + offset;
+								if merged < 0
+									merged is 0;
+								;;
+								elif merged > 255
+									merged is 255;
+								;;
+							;;
+							int v: orig + ((lut:merged * noise:x + rnd) >> ScalingShift);
+							if v < minValue
+								v is minValue;
+							;;
+							elif v > maxValue
+								v is maxValue;
+							;;
+							to:x is v as u8;
+						;;
+					;;
+				;;
+			;;
+			ptr<i16> t: prev;
+			prev is cur;
+			cur is t;
+		;;
+	[end]
+
+	# noiseStripe[ lumaNum ][ plane ]'s rows i0 to i1 - 1 into buf (rows of d.grain_nw): the grain
+	# template's blocks at the stripe's random offsets, each blended with the one to its left
+	[noise_stripe: ptr<MdAv1> d: 0; int lumaNum: 0; int plane: 0; ptr<i16> buf: 0; int i0: 0; int i1: 0; int w: 0; int subX: 0; int subY: 0;]
+		int RandomRegister: d.grain_seed;
+		RandomRegister is RandomRegister ^ (((lumaNum * 37 + 178) & 255) << 8);
+		RandomRegister is RandomRegister ^ ((lumaNum * 173 + 105) & 255);
+		ptr<i16> grain: d.grain_buf + plane * G_PLANE * 2;
+		int nw: d.grain_nw;
+		int cols: 34 >> subX;
+		bln overlap: d.overlap_flag is not 0;
+		int lo: -128;
+		int hi: 127;
+		ptr<int> reg: addr RandomRegister;
+		int half: (w + 1) / 2;
+		unsafe
+			while int x: 0; x < half; x++ 16;
+				int rand: (Random: reg 8);
+				int offsetX: rand >> 4;
+				int offsetY: rand & 15;
+				int planeOffsetX: 9 + offsetX * 2;
+				int planeOffsetY: 9 + offsetY * 2;
+				int bx: x * 2;
+				if subX is not 0
+					planeOffsetX is 6 + offsetX;
+					bx is x;
+				;;
+				if subY is not 0
+					planeOffsetY is 6 + offsetY;
+				;;
+				while int i: i0; i < i1; i++;
+					ptr<i16> from: grain + ((planeOffsetY + i) * G_STRIDE + planeOffsetX) * 2;
+					ptr<i16> to: buf + (i * nw + bx) * 2;
+					int j0: 0;
+					if overlap and x > 0
+						if subX is 0
+							int g0: (to:0 * 27 + from:0 * 17 + 16) >> 5;
+							int g1: (to:1 * 17 + from:1 * 27 + 16) >> 5;
+							to:0 is (MdAv1M.Clip3: lo hi g0) as i16;
+							to:1 is (MdAv1M.Clip3: lo hi g1) as i16;
+							j0 is 2;
+						;;
+						else
+							int g2: (to:0 * 23 + from:0 * 22 + 16) >> 5;
+							to:0 is (MdAv1M.Clip3: lo hi g2) as i16;
+							j0 is 1;
+						;;
+					;;
+					while int j: j0; j < cols; j++;
+						to:j is from:j;
+					;;
+				;;
+			;;
+		;;
+	[end]
+}
