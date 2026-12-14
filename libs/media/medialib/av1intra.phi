@@ -1,21 +1,832 @@
 # MdAv1: intra prediction (7.11.2): every mode, edges, palette, chroma from luma.
+#
+# The specification's AboveRow and LeftCol are local arrays here, reached through pointers at their
+# element 0 so that the spec's indices -1 and -2 (the corner, and what upsampling puts before it) are
+# used as written; EDGE_PAD elements of room before 0 keep any index the geometry gives inside them.
+# The prediction (pred) is written straight into CurrFrame: nothing reads the edges after that, and
+# the recursive (filter intra) prediction reads its earlier output back from there, which holds the
+# same values.
 
 use medialib.av1tables;
 use medialib.av1state;
+use memory.mem;
 
 phi.MdAv1Intra:Library
 {
-	[predict_chroma_from_luma: ptr<MdAv1> d: 0; int a0: 0; int a1: 0; int a2: 0; int a3: 0; : int]
-		throw 'AV1: predict_chroma_from_luma isn\'t done yet';
+	const int EDGE_PAD: 16;
+
+	# 7.11.2: the intra prediction process, for one transform block (or a whole interintra block)
+	[predict_intra: ptr<MdAv1> d: 0; int plane: 0; int x: 0; int y: 0; int haveLeft: 0; int haveAbove: 0; int haveAboveRt: 0; int haveBelowLft: 0; int mode: 0; int log2W: 0; int log2H: 0; : int]
+		int aboveRow[288];
+		int leftCol[288];
+		ptr<MdAv1Pic> pic: d.cur;
+		if pic is 0
+			throw 'AV1: intra prediction without a picture';
+		;;
+		if (plane < 0) or (plane > 2)
+			throw 'AV1: intra prediction of a plane that isn\'t there';
+		;;
+		if (log2W < 2) or (log2W > 6)
+			throw 'AV1: an intra block of a size that isn\'t there';
+		;;
+		if (log2H < 2) or (log2H > 6)
+			throw 'AV1: an intra block of a size that isn\'t there';
+		;;
+		if (mode < DC_PRED) or (mode > PAETH_PRED)
+			throw 'AV1: an intra mode that isn\'t there';
+		;;
+		if (x < 0) or (y < 0)
+			throw 'AV1: an intra block outside the picture';
+		;;
+		if (haveAbove is not 0) and (y < 1)
+			throw 'AV1: an intra block\'s edge outside the picture';
+		;;
+		if (haveLeft is not 0) and (x < 1)
+			throw 'AV1: an intra block\'s edge outside the picture';
+		;;
+		int w: 1 << log2W;
+		int h: 1 << log2H;
+		int maxX: (d.MiCols * MI_SIZE) - 1;
+		int maxY: (d.MiRows * MI_SIZE) - 1;
+		if plane > 0
+			maxX is ((d.MiCols * MI_SIZE) >> d.subsampling_x) - 1;
+			maxY is ((d.MiRows * MI_SIZE) >> d.subsampling_y) - 1;
+		;;
+		if (x > maxX) or (y > maxY)
+			throw 'AV1: an intra block outside the picture';
+		;;
+		int stride: pic.stride:plane;
+		ptr<u8> pix: pic.plane:plane;
+		ptr<int> A: addr aboveRow:EDGE_PAD;
+		ptr<int> L: addr leftCol:EDGE_PAD;
+		int n: w + h;
+		int i: 0;
+		int v: 0;
+		int lim: 0;
+		ptr<u8> row: 0;
+
+		# AboveRow[ 0 .. w + h - 1 ]
+		if (haveAbove is 0) and (haveLeft is not 0)
+			v is pix:(y * stride + x - 1);
+			while i < n
+				A:i is v;
+				i++;
+			;;
+		;;
+		elif (haveAbove is 0) and (haveLeft is 0)
+			v is (1 << (d.BitDepth - 1)) - 1;
+			while i < n
+				A:i is v;
+				i++;
+			;;
+		;;
+		else
+			lim is w;
+			if haveAboveRt is not 0
+				lim is 2 * w;
+			;;
+			lim is (MdAv1M.Min: maxX (x + lim - 1));
+			row is pix + (y - 1) * stride;
+			while i < n
+				v is x + i;
+				if v > lim
+					v is lim;
+				;;
+				A:i is row:v;
+				i++;
+			;;
+		;;
+
+		# LeftCol[ 0 .. w + h - 1 ]
+		i is 0;
+		if (haveLeft is 0) and (haveAbove is not 0)
+			v is pix:((y - 1) * stride + x);
+			while i < n
+				L:i is v;
+				i++;
+			;;
+		;;
+		elif (haveLeft is 0) and (haveAbove is 0)
+			v is (1 << (d.BitDepth - 1)) + 1;
+			while i < n
+				L:i is v;
+				i++;
+			;;
+		;;
+		else
+			lim is h;
+			if haveBelowLft is not 0
+				lim is 2 * h;
+			;;
+			lim is (MdAv1M.Min: maxY (y + lim - 1));
+			row is pix + x - 1;
+			while i < n
+				v is y + i;
+				if v > lim
+					v is lim;
+				;;
+				L:i is row:(v * stride);
+				i++;
+			;;
+		;;
+
+		# the corner, AboveRow[ -1 ] and LeftCol[ -1 ]
+		if (haveAbove is not 0) and (haveLeft is not 0)
+			v is pix:((y - 1) * stride + x - 1);
+		;;
+		elif haveAbove is not 0
+			v is pix:((y - 1) * stride + x);
+		;;
+		elif haveLeft is not 0
+			v is pix:(y * stride + x - 1);
+		;;
+		else
+			v is 1 << (d.BitDepth - 1);
+		;;
+		A:(-1) is v;
+		L:(-1) is v;
+
+		ptr<u8> dst: pix + y * stride + x;
+		if (plane is 0) and (d.use_filter_intra is not 0)
+			call MdAv1Intra.recursive_pred: d dst stride A L w h;
+		;;
+		elif (mode >= V_PRED) and (mode <= D67_PRED)
+			call MdAv1Intra.directional_pred: d plane x y haveLeft haveAbove mode w h maxX maxY A L dst stride;
+		;;
+		elif (mode is SMOOTH_PRED) or (mode is SMOOTH_V_PRED) or (mode is SMOOTH_H_PRED)
+			call MdAv1Intra.smooth_pred: mode log2W log2H w h A L dst stride;
+		;;
+		elif mode is DC_PRED
+			call MdAv1Intra.dc_pred: d haveLeft haveAbove log2W log2H w h A L dst stride;
+		;;
+		else
+			call MdAv1Intra.paeth_pred: w h A L dst stride;
+		;;
 	[end: 0]
 
-	[predict_intra: ptr<MdAv1> d: 0; int a0: 0; int a1: 0; int a2: 0; int a3: 0; int a4: 0; int a5: 0; int a6: 0; int a7: 0; int a8: 0; int a9: 0; : int]
-		throw 'AV1: predict_intra isn\'t done yet';
+	# 7.11.2.2: the basic intra prediction process (Paeth)
+	[paeth_pred: int w: 0; int h: 0; ptr<int> A: 0; ptr<int> L: 0; ptr<u8> dst: 0; int stride: 0;]
+		int tl: A:(-1);
+		while int i: 0; i < h; i++;
+			int left: L:i;
+			ptr<u8> po: dst + i * stride;
+			while int j: 0; j < w; j++;
+				int top: A:j;
+				int base: top + left - tl;
+				int pLeft: base - left;
+				if pLeft < 0
+					pLeft is 0 - pLeft;
+				;;
+				int pTop: base - top;
+				if pTop < 0
+					pTop is 0 - pTop;
+				;;
+				int pTopLeft: base - tl;
+				if pTopLeft < 0
+					pTopLeft is 0 - pTopLeft;
+				;;
+				if (pLeft <= pTop) and (pLeft <= pTopLeft)
+					po:j is left as u8;
+				;;
+				elif pTop <= pTopLeft
+					po:j is top as u8;
+				;;
+				else
+					po:j is tl as u8;
+				;;
+			;;
+		;;
+	[end]
+
+	# 7.11.2.3: the recursive intra prediction process (filter intra), 4x2 samples at a time; pred's
+	# earlier samples are read back from CurrFrame
+	[recursive_pred: ptr<MdAv1> d: 0; ptr<u8> dst: 0; int stride: 0; ptr<int> A: 0; ptr<int> L: 0; int w: 0; int h: 0;]
+		int p[7];
+		int fm: d.filter_intra_mode;
+		if (fm < 0) or (fm > 4)
+			throw 'AV1: a filter intra mode that isn\'t there';
+		;;
+		if (w > 32) or (h > 32)
+			throw 'AV1: filter intra on a block too big for it';
+		;;
+		int top: (1 << d.BitDepth) - 1;
+		int w4: w >> 2;
+		int h2: h >> 1;
+		while int i2: 0; i2 < h2; i2++;
+			int r0: (i2 << 1) - 1;
+			while int j4: 0; j4 < w4; j4++;
+				int c0: (j4 << 2) - 1;
+				while int i: 0; i < 7; i++;
+					if i < 5
+						if i2 is 0
+							p:i is A:(c0 + i);
+						;;
+						elif (j4 is 0) and (i is 0)
+							p:i is L:r0;
+						;;
+						else
+							p:i is dst:(r0 * stride + c0 + i);
+						;;
+					;;
+					else
+						if j4 is 0
+							p:i is L:(r0 + i - 4);
+						;;
+						else
+							p:i is dst:((r0 + i - 4) * stride + c0);
+						;;
+					;;
+				;;
+				while int i1: 0; i1 < 2; i1++;
+					ptr<u8> po: dst + ((i2 << 1) + i1) * stride + (j4 << 2);
+					while int j1: 0; j1 < 4; j1++;
+						int t: (fm * 8 + (i1 << 2) + j1) * 7;
+						int pr: 0;
+						while int k: 0; k < 7; k++;
+							pr is pr + MdAv1Tables.Intra_Filter_Taps:(t + k) * p:k;
+						;;
+						if pr >= 0
+							pr is (pr + 8) >> INTRA_FILTER_SCALE_BITS;
+						;;
+						else
+							pr is 0 - ((8 - pr) >> INTRA_FILTER_SCALE_BITS);
+						;;
+						if pr < 0
+							pr is 0;
+						;;
+						if pr > top
+							pr is top;
+						;;
+						po:j1 is pr as u8;
+					;;
+				;;
+			;;
+		;;
+	[end]
+
+	# 7.11.2.4: the directional intra prediction process, with the edges' filtering and upsampling
+	[directional_pred: ptr<MdAv1> d: 0; int plane: 0; int x: 0; int y: 0; int haveLeft: 0; int haveAbove: 0; int mode: 0; int w: 0; int h: 0; int maxX: 0; int maxY: 0; ptr<int> A: 0; ptr<int> L: 0; ptr<u8> dst: 0; int stride: 0;]
+		int angleDelta: d.AngleDeltaY;
+		if plane > 0
+			angleDelta is d.AngleDeltaUV;
+		;;
+		int pAngle: MdAv1Tables.Mode_To_Angle:mode + angleDelta * ANGLE_STEP;
+		if (pAngle <= 0) or (pAngle >= 270)
+			throw 'AV1: an intra angle that isn\'t there';
+		;;
+		int upsampleAbove: 0;
+		int upsampleLeft: 0;
+		int filterType: 0;
+		int strength: 0;
+		int numPx: 0;
+		if d.enable_intra_edge_filter is 1
+			if (pAngle is not 90) and (pAngle is not 180)
+				if (pAngle > 90) and (pAngle < 180) and ((w + h) >= 24)
+					int s: L:0 * 5 + A:(-1) * 6 + A:0 * 5;
+					s is (s + 8) >> 4;
+					L:(-1) is s;
+					A:(-1) is s;
+				;;
+				filterType is (MdAv1Intra.get_filter_type: d plane);
+				if haveAbove is not 0
+					strength is (MdAv1Intra.edge_strength: w h filterType (pAngle - 90));
+					numPx is (MdAv1M.Min: w (maxX - x + 1)) + 1;
+					if pAngle < 90
+						numPx is numPx + h;
+					;;
+					call MdAv1Intra.edge_filter: A numPx strength;
+				;;
+				if haveLeft is not 0
+					strength is (MdAv1Intra.edge_strength: w h filterType (pAngle - 180));
+					numPx is (MdAv1M.Min: h (maxY - y + 1)) + 1;
+					if pAngle > 180
+						numPx is numPx + w;
+					;;
+					call MdAv1Intra.edge_filter: L numPx strength;
+				;;
+			;;
+			upsampleAbove is (MdAv1Intra.use_upsample: w h filterType (pAngle - 90));
+			numPx is w;
+			if pAngle < 90
+				numPx is numPx + h;
+			;;
+			if upsampleAbove is not 0
+				call MdAv1Intra.edge_upsample: d A numPx;
+			;;
+			upsampleLeft is (MdAv1Intra.use_upsample: w h filterType (pAngle - 180));
+			numPx is h;
+			if pAngle > 180
+				numPx is numPx + w;
+			;;
+			if upsampleLeft is not 0
+				call MdAv1Intra.edge_upsample: d L numPx;
+			;;
+		;;
+
+		int dx: 0;
+		int dy: 0;
+		if pAngle < 90
+			dx is MdAv1Tables.Dr_Intra_Derivative:pAngle;
+		;;
+		elif (pAngle > 90) and (pAngle < 180)
+			dx is MdAv1Tables.Dr_Intra_Derivative:(180 - pAngle);
+		;;
+		if (pAngle > 90) and (pAngle < 180)
+			dy is MdAv1Tables.Dr_Intra_Derivative:(pAngle - 90);
+		;;
+		elif pAngle > 180
+			dy is MdAv1Tables.Dr_Intra_Derivative:(270 - pAngle);
+		;;
+
+		int idx: 0;
+		int base: 0;
+		int shift: 0;
+		int v: 0;
+		ptr<u8> po: 0;
+		if pAngle < 90
+			int maxBaseX: (w + h - 1) << upsampleAbove;
+			while int i: 0; i < h; i++;
+				idx is (i + 1) * dx;
+				shift is ((idx << upsampleAbove) >> 1) & 0x1F;
+				int base0: idx >> (6 - upsampleAbove);
+				po is dst + i * stride;
+				while int j: 0; j < w; j++;
+					base is base0 + (j << upsampleAbove);
+					if base < maxBaseX
+						v is (A:base * (32 - shift) + A:(base + 1) * shift + 16) >> 5;
+					;;
+					else
+						v is A:maxBaseX;
+					;;
+					po:j is v as u8;
+				;;
+			;;
+		;;
+		elif (pAngle > 90) and (pAngle < 180)
+			int lowest: 0 - (1 << upsampleAbove);
+			while int i2: 0; i2 < h; i2++;
+				po is dst + i2 * stride;
+				while int j2: 0; j2 < w; j2++;
+					idx is (j2 << 6) - (i2 + 1) * dx;
+					base is idx >> (6 - upsampleAbove);
+					if base >= lowest
+						shift is ((idx << upsampleAbove) >> 1) & 0x1F;
+						v is (A:base * (32 - shift) + A:(base + 1) * shift + 16) >> 5;
+					;;
+					else
+						idx is (i2 << 6) - (j2 + 1) * dy;
+						base is idx >> (6 - upsampleLeft);
+						if base < 1 - EDGE_PAD
+							throw 'AV1: an intra angle past its edge';
+						;;
+						shift is ((idx << upsampleLeft) >> 1) & 0x1F;
+						v is (L:base * (32 - shift) + L:(base + 1) * shift + 16) >> 5;
+					;;
+					po:j2 is v as u8;
+				;;
+			;;
+		;;
+		elif pAngle > 180
+			while int j3: 0; j3 < w; j3++;
+				idx is (j3 + 1) * dy;
+				int base1: idx >> (6 - upsampleLeft);
+				shift is ((idx << upsampleLeft) >> 1) & 0x1F;
+				po is dst + j3;
+				while int i3: 0; i3 < h; i3++;
+					base is base1 + (i3 << upsampleLeft);
+					v is (L:base * (32 - shift) + L:(base + 1) * shift + 16) >> 5;
+					po:(i3 * stride) is v as u8;
+				;;
+			;;
+		;;
+		elif pAngle is 90
+			while int i4: 0; i4 < h; i4++;
+				po is dst + i4 * stride;
+				while int j4: 0; j4 < w; j4++;
+					po:j4 is A:j4 as u8;
+				;;
+			;;
+		;;
+		else
+			while int i5: 0; i5 < h; i5++;
+				call Mem.Fill: dst + i5 * stride (L:i5 as u8) w as u32;
+			;;
+		;;
+	[end]
+
+	# 7.11.2.5: the DC intra prediction process
+	[dc_pred: ptr<MdAv1> d: 0; int haveLeft: 0; int haveAbove: 0; int log2W: 0; int log2H: 0; int w: 0; int h: 0; ptr<int> A: 0; ptr<int> L: 0; ptr<u8> dst: 0; int stride: 0;]
+		int sum: 0;
+		int avg: 0;
+		if (haveLeft is not 0) and (haveAbove is not 0)
+			while int k: 0; k < h; k++;
+				sum is sum + L:k;
+			;;
+			while int k2: 0; k2 < w; k2++;
+				sum is sum + A:k2;
+			;;
+			sum is sum + ((w + h) >> 1);
+			avg is sum / (w + h);
+		;;
+		elif haveLeft is not 0
+			while int k3: 0; k3 < h; k3++;
+				sum is sum + L:k3;
+			;;
+			avg is (MdAv1M.Clip1: d ((sum + (h >> 1)) >> log2H));
+		;;
+		elif haveAbove is not 0
+			while int k4: 0; k4 < w; k4++;
+				sum is sum + A:k4;
+			;;
+			avg is (MdAv1M.Clip1: d ((sum + (w >> 1)) >> log2W));
+		;;
+		else
+			avg is 1 << (d.BitDepth - 1);
+		;;
+		while int i: 0; i < h; i++;
+			call Mem.Fill: dst + i * stride (avg as u8) w as u32;
+		;;
+	[end]
+
+	# 7.11.2.6: the smooth intra prediction process (SMOOTH_PRED, SMOOTH_V_PRED, SMOOTH_H_PRED)
+	[smooth_pred: int mode: 0; int log2W: 0; int log2H: 0; int w: 0; int h: 0; ptr<int> A: 0; ptr<int> L: 0; ptr<u8> dst: 0; int stride: 0;]
+		int smWeightsX[64];
+		int smWeightsY[64];
+		call MdAv1Intra.sm_weights: log2W addr smWeightsX:0;
+		call MdAv1Intra.sm_weights: log2H addr smWeightsY:0;
+		int bottom: L:(h - 1);
+		int right: A:(w - 1);
+		while int i: 0; i < h; i++;
+			ptr<u8> po: dst + i * stride;
+			int wy: smWeightsY:i;
+			int left: L:i;
+			if mode is SMOOTH_PRED
+				while int j: 0; j < w; j++;
+					int wx: smWeightsX:j;
+					int s: wy * A:j + (256 - wy) * bottom + wx * left + (256 - wx) * right;
+					po:j is ((s + 256) >> 9) as u8;
+				;;
+			;;
+			elif mode is SMOOTH_V_PRED
+				while int j2: 0; j2 < w; j2++;
+					int s2: wy * A:j2 + (256 - wy) * bottom;
+					po:j2 is ((s2 + 128) >> 8) as u8;
+				;;
+			;;
+			else
+				while int j3: 0; j3 < w; j3++;
+					int wx3: smWeightsX:j3;
+					int s3: wx3 * left + (256 - wx3) * right;
+					po:j3 is ((s3 + 128) >> 8) as u8;
+				;;
+			;;
+		;;
+	[end]
+
+	# the smooth weights for a side of 1 << log2 samples
+	[sm_weights: int log2: 0; ptr<int> po: 0;]
+		int n: 1 << log2;
+		while int i: 0; i < n; i++;
+			when log2
+				is 2
+					po:i is MdAv1Tables.Sm_Weights_Tx_4x4:i;
+				;;
+				is 3
+					po:i is MdAv1Tables.Sm_Weights_Tx_8x8:i;
+				;;
+				is 4
+					po:i is MdAv1Tables.Sm_Weights_Tx_16x16:i;
+				;;
+				is 5
+					po:i is MdAv1Tables.Sm_Weights_Tx_32x32:i;
+				;;
+				else
+					po:i is MdAv1Tables.Sm_Weights_Tx_64x64:i;
+				;;
+			;;
+		;;
+	[end]
+
+	# 7.11.2.8: the intra filter type process: 1 when the block above or to the left is smooth
+	[get_filter_type: ptr<MdAv1> d: 0; int plane: 0; : int]
+		int r: 0;
+		int c: 0;
+		int availU: d.AvailU;
+		int availL: d.AvailL;
+		if plane > 0
+			availU is d.AvailUChroma;
+			availL is d.AvailLChroma;
+		;;
+		if availU is not 0
+			r is d.MiRow - 1;
+			c is d.MiCol;
+			if plane > 0
+				if (d.subsampling_x is not 0) and ((d.MiCol & 1) is 0)
+					c++;
+				;;
+				if (d.subsampling_y is not 0) and ((d.MiRow & 1) is not 0)
+					r--;
+				;;
+			;;
+			if (MdAv1Intra.is_smooth: d r c plane) is not 0 return 1;
+		;;
+		if availL is not 0
+			r is d.MiRow;
+			c is d.MiCol - 1;
+			if plane > 0
+				if (d.subsampling_x is not 0) and ((d.MiCol & 1) is not 0)
+					c--;
+				;;
+				if (d.subsampling_y is not 0) and ((d.MiRow & 1) is 0)
+					r++;
+				;;
+			;;
+			if (MdAv1Intra.is_smooth: d r c plane) is not 0 return 1;
+		;;
 	[end: 0]
 
-	[predict_palette: ptr<MdAv1> d: 0; int a0: 0; int a1: 0; int a2: 0; int a3: 0; int a4: 0; int a5: 0; : int]
-		throw 'AV1: predict_palette isn\'t done yet';
+	# is_smooth( row, col, plane ), of 7.11.2.8
+	[is_smooth: ptr<MdAv1> d: 0; int row: 0; int col: 0; int plane: 0; : int]
+		if (row < 0) or (row >= d.MiRows) or (col < 0) or (col >= d.MiCols) return 0;
+		int k: row * d.MiStride + col;
+		int mode: 0;
+		if plane is 0
+			mode is d.YModes:k;
+		;;
+		else
+			if d.RefFrames:(k * 2) > INTRA_FRAME return 0;
+			mode is d.UVModes:k;
+		;;
+		if (mode is SMOOTH_PRED) or (mode is SMOOTH_V_PRED) or (mode is SMOOTH_H_PRED) return 1;
 	[end: 0]
 
+	# 7.11.2.9: the intra edge filter strength selection process
+	[edge_strength: int w: 0; int h: 0; int filterType: 0; int delta: 0; : int]
+		int ad: (MdAv1M.Abs: delta);
+		int blkWh: w + h;
+		int strength: 0;
+		if filterType is 0
+			if blkWh <= 8
+				if ad >= 56
+					strength is 1;
+				;;
+			;;
+			elif blkWh <= 12
+				if ad >= 40
+					strength is 1;
+				;;
+			;;
+			elif blkWh <= 16
+				if ad >= 40
+					strength is 1;
+				;;
+			;;
+			elif blkWh <= 24
+				if ad >= 8
+					strength is 1;
+				;;
+				if ad >= 16
+					strength is 2;
+				;;
+				if ad >= 32
+					strength is 3;
+				;;
+			;;
+			elif blkWh <= 32
+				strength is 1;
+				if ad >= 4
+					strength is 2;
+				;;
+				if ad >= 32
+					strength is 3;
+				;;
+			;;
+			else
+				strength is 3;
+			;;
+		;;
+		else
+			if blkWh <= 8
+				if ad >= 40
+					strength is 1;
+				;;
+				if ad >= 64
+					strength is 2;
+				;;
+			;;
+			elif blkWh <= 16
+				if ad >= 20
+					strength is 1;
+				;;
+				if ad >= 48
+					strength is 2;
+				;;
+			;;
+			elif blkWh <= 24
+				if ad >= 4
+					strength is 3;
+				;;
+			;;
+			else
+				strength is 3;
+			;;
+		;;
+	[end: strength]
+
+	# 7.11.2.10: the intra edge upsample selection process
+	[use_upsample: int w: 0; int h: 0; int filterType: 0; int delta: 0; : int]
+		int ad: (MdAv1M.Abs: delta);
+		int blkWh: w + h;
+		if (ad <= 0) or (ad >= 40) return 0;
+		if filterType is 0 return ((blkWh <= 16) as int);
+	[end: ((blkWh <= 8) as int)]
+
+	# 7.11.2.11: the intra edge upsample process, on buf (AboveRow or LeftCol): entries -1 .. numPx - 1
+	# in, -2 .. 2 * numPx - 2 out
+	[edge_upsample: ptr<MdAv1> d: 0; ptr<int> buf: 0; int numPx: 0;]
+		int dup[24];
+		if (numPx < 1) or (numPx > 16)
+			throw 'AV1: an intra edge too long to upsample';
+		;;
+		int top: (1 << d.BitDepth) - 1;
+		dup:0 is buf:(-1);
+		while int i: -1; i < numPx; i++;
+			dup:(i + 2) is buf:i;
+		;;
+		dup:(numPx + 2) is buf:(numPx - 1);
+		buf:(-2) is dup:0;
+		while int k: 0; k < numPx; k++;
+			int s: 0 - dup:k + 9 * dup:(k + 1) + 9 * dup:(k + 2) - dup:(k + 3);
+			s is (s + 8) >> 4;
+			if s < 0
+				s is 0;
+			;;
+			if s > top
+				s is top;
+			;;
+			buf:(2 * k - 1) is s;
+			buf:(2 * k) is dup:(k + 2);
+		;;
+	[end]
+
+	# 7.11.2.12: the intra edge filter process, on buf (AboveRow or LeftCol): edge[ i ] is buf[ i - 1 ]
+	[edge_filter: ptr<int> buf: 0; int sz: 0; int strength: 0;]
+		int edge[130];
+		if (strength < 1) or (strength > 3) return;
+		if sz > 129
+			throw 'AV1: an intra edge too long to filter';
+		;;
+		if sz < 2 return;
+		while int i: 0; i < sz; i++;
+			edge:i is buf:(i - 1);
+		;;
+		int k0: (strength - 1) * INTRA_EDGE_TAPS;
+		while int i2: 1; i2 < sz; i2++;
+			int s: 0;
+			while int j: 0; j < INTRA_EDGE_TAPS; j++;
+				int k: i2 - 2 + j;
+				if k < 0
+					k is 0;
+				;;
+				if k > sz - 1
+					k is sz - 1;
+				;;
+				s is s + MdAv1Tables.Intra_Edge_Kernel:(k0 + j) * edge:k;
+			;;
+			buf:(i2 - 1) is (s + 8) >> 4;
+		;;
+	[end]
+
+	# 7.11.4: the palette prediction process
+	[predict_palette: ptr<MdAv1> d: 0; int plane: 0; int startX: 0; int startY: 0; int x: 0; int y: 0; int txSz: 0; : int]
+		int palette[8];
+		ptr<MdAv1Pic> pic: d.cur;
+		if pic is 0
+			throw 'AV1: palette prediction without a picture';
+		;;
+		if (plane < 0) or (plane > 2)
+			throw 'AV1: palette prediction of a plane that isn\'t there';
+		;;
+		if (txSz < 0) or (txSz >= TX_SIZES_ALL)
+			throw 'AV1: a transform size that isn\'t there';
+		;;
+		if (startX < 0) or (startY < 0) or (x < 0) or (y < 0)
+			throw 'AV1: a palette block outside the picture';
+		;;
+		int w: MdAv1Tables.Tx_Width:txSz;
+		int h: MdAv1Tables.Tx_Height:txSz;
+		if ((x * 4 + w) > 64) or ((y * 4 + h) > 64)
+			throw 'AV1: a palette block past its color map';
+		;;
+		while int k: 0; k < 8; k++;
+			if plane is 0
+				palette:k is d.palette_colors_y:k;
+			;;
+			elif plane is 1
+				palette:k is d.palette_colors_u:k;
+			;;
+			else
+				palette:k is d.palette_colors_v:k;
+			;;
+		;;
+		int stride: pic.stride:plane;
+		ptr<u8> dst: pic.plane:plane + startY * stride + startX;
+		while int i: 0; i < h; i++;
+			int m: (y * 4 + i) * 64 + x * 4;
+			ptr<u8> po: dst + i * stride;
+			if plane is 0
+				while int j: 0; j < w; j++;
+					po:j is palette:(d.ColorMapY:(m + j) & 7) as u8;
+				;;
+			;;
+			else
+				while int j2: 0; j2 < w; j2++;
+					po:j2 is palette:(d.ColorMapUV:(m + j2) & 7) as u8;
+				;;
+			;;
+		;;
+	[end: 0]
+
+	# 7.11.5: the predict chroma from luma process, on the DC prediction already in CurrFrame
+	[predict_chroma_from_luma: ptr<MdAv1> d: 0; int plane: 0; int startX: 0; int startY: 0; int txSz: 0; : int]
+		i16 lum[1024];
+		ptr<MdAv1Pic> pic: d.cur;
+		if pic is 0
+			throw 'AV1: chroma from luma without a picture';
+		;;
+		if (plane < 1) or (plane > 2)
+			throw 'AV1: chroma from luma for a plane that isn\'t chroma';
+		;;
+		if (txSz < 0) or (txSz >= TX_SIZES_ALL)
+			throw 'AV1: a transform size that isn\'t there';
+		;;
+		if (startX < 0) or (startY < 0)
+			throw 'AV1: a chroma from luma block outside the picture';
+		;;
+		int w: MdAv1Tables.Tx_Width:txSz;
+		int h: MdAv1Tables.Tx_Height:txSz;
+		if (w > 32) or (h > 32)
+			throw 'AV1: chroma from luma on a block too big for it';
+		;;
+		int subX: d.subsampling_x;
+		int subY: d.subsampling_y;
+		int alpha: d.CflAlphaU;
+		if plane is 2
+			alpha is d.CflAlphaV;
+		;;
+		ptr<u8> luma: pic.plane:0;
+		int ls: pic.stride:0;
+		int up: 3 - subX - subY;
+		int lumaAvg: 0;
+		while int i: 0; i < h; i++;
+			int lumaY: (MdAv1M.Min: ((startY + i) << subY) (d.MaxLumaH - (1 << subY)));
+			if lumaY < 0
+				lumaY is 0;
+			;;
+			ptr<u8> lr: luma + lumaY * ls;
+			while int j: 0; j < w; j++;
+				int lumaX: (MdAv1M.Min: ((startX + j) << subX) (d.MaxLumaW - (1 << subX)));
+				if lumaX < 0
+					lumaX is 0;
+				;;
+				int t: lr:lumaX;
+				if subX is not 0
+					t is t + lr:(lumaX + 1);
+				;;
+				if subY is not 0
+					t is t + lr:(lumaX + ls);
+					if subX is not 0
+						t is t + lr:(lumaX + ls + 1);
+					;;
+				;;
+				int v: t << up;
+				lum:(i * 32 + j) is v as i16;
+				lumaAvg is lumaAvg + v;
+			;;
+		;;
+		lumaAvg is (MdAv1M.Round2: lumaAvg (MdAv1Tables.Tx_Width_Log2:txSz + MdAv1Tables.Tx_Height_Log2:txSz));
+		int top: (1 << d.BitDepth) - 1;
+		int stride: pic.stride:plane;
+		ptr<u8> dst: pic.plane:plane + startY * stride + startX;
+		while int i2: 0; i2 < h; i2++;
+			ptr<u8> po: dst + i2 * stride;
+			while int j2: 0; j2 < w; j2++;
+				int sl: alpha * (lum:(i2 * 32 + j2) - lumaAvg);
+				if sl >= 0
+					sl is (sl + 32) >> 6;
+				;;
+				else
+					sl is 0 - ((32 - sl) >> 6);
+				;;
+				int c: po:j2 + sl;
+				if c < 0
+					c is 0;
+				;;
+				if c > top
+					c is top;
+				;;
+				po:j2 is c as u8;
+			;;
+		;;
+	[end: 0]
 }
-
