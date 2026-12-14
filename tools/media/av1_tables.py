@@ -329,6 +329,19 @@ def main():
             lines.append('\t\tcall CopyCdf: ctx + CDF_%s * 2 (addr %s) + idx * %d %d;' % (live, default, n * 2, n))
     lines.append('\t[end]')
     lines.append('')
+    lines.append('\t# load_cdfs\'s last step: each CDF\'s count (the last of each row) set to 0')
+    lines.append('\t[ClearCdfCounts: ptr<u16> ctx: 0;]')
+    lines.append('\t\tunsafe')
+    for live, default, by_q, dims, rep in layout:
+        rows = 1
+        for x in dims[:-1]:
+            rows *= x
+        lines.append('\t\t\twhile int i: 0; i < %d; i++;' % rows)
+        lines.append('\t\t\t\tctx:(CDF_%s + i * %d + %d) is 0;' % (live, dims[-1], dims[-1] - 1))
+        lines.append('\t\t\t;;')
+    lines.append('\t\t;;')
+    lines.append('\t[end]')
+    lines.append('')
     lines.append('\t[CopyCdf: ptr<u8> to: 0; ptr<u8> from: 0; int n: 0;]')
     lines.append('\t\tcall Mem.Copy: to from (n * 2) as u32;')
     lines.append('\t[end]')
