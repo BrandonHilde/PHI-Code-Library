@@ -532,10 +532,37 @@ phi.MdAv1Filter:Library
 			d.flt_pre_rows:plane is rows;
 		;;
 		d.flt_pre_ok is true;
+		# each 8x8 reads only CurrFrame and writes only its own samples: a row of 64x64s at a time,
+		# at once when the program gives threads
+		int sbRows: (d.MiRows + 15) >> 4;
+		if d.run_jobs is 0
+			while int sb: 0; sb < sbRows; sb++;
+				call cdef_row: d sb;
+			;;
+		;;
+		else
+			d.jobs_kind is MdAv1Dec.JOB_CDEF;
+			d.job_failed is false;
+			call d.run_jobs: d as ptr<u8> sbRows;
+			if d.job_failed
+				throw d.job_error;
+			;;
+		;;
+	[end]
+
+	# row sb of 64x64s (MdAv1Dec.Job, for jobs_kind JOB_CDEF)
+	[CdefJob: ptr<MdAv1> d: 0; int i: 0;]
+		if call cdef_row: d i throws err
+			call MdAv1Dec.Failed: d err.text;
+		;;
+	[end]
+
+	[cdef_row: ptr<MdAv1> d: 0; int sb: 0;]
 		int step4: MdAv1Tables.Num_4x4_Blocks_Wide:MdAv1Tables.BLOCK_8X8;
 		int cdefSize4: MdAv1Tables.Num_4x4_Blocks_Wide:MdAv1Tables.BLOCK_64X64;
 		int cdefMask4: ~(cdefSize4 - 1);
-		while int r: 0; r < d.MiRows; r++ step4;
+		int r1: (MdAv1M.Min: d.MiRows (sb + 1) * cdefSize4);
+		while int r: sb * cdefSize4; r < r1; r++ step4;
 			while int c: 0; c < d.MiCols; c++ step4;
 				int baseR: r & cdefMask4;
 				int baseC: c & cdefMask4;
@@ -713,6 +740,12 @@ phi.MdAv1Filter:Library
 			oy:(k * 3 + 2) is MdAv1Tables.Cdef_Directions:((d2 * 2 + k) * 2);
 			ox:(k * 3 + 2) is MdAv1Tables.Cdef_Directions:((d2 * 2 + k) * 2 + 1);
 		;;
+		# every tap inside the frame (they reach 2 samples out): the same sums, with no tests of
+		# where a tap is and constrain worked out in place
+		if y0 >= 2 and y0 + h + 2 <= rows and x0 >= 2 and x0 + w + 2 <= cols
+			call cdef_inside: src + y0 * stride + x0 dst + y0 * stride + x0 stride w h priStr secStr priAdj secAdj priTap:0 priTap:1 secTap:0 secTap:1 addr oy addr ox;
+			return;
+		;;
 		while int i: 0; i < h; i++;
 			while int j: 0; j < w; j++;
 				int x: src:((y0 + i) * stride + x0 + j);
@@ -747,6 +780,110 @@ phi.MdAv1Filter:Library
 					neg is 1;
 				;;
 				dst:((y0 + i) * stride + x0 + j) is (MdAv1M.Clip3: least most x + ((8 + sum - neg) >> 4)) as u8;
+			;;
+		;;
+	[end]
+
+	# cdef_filter for a block whose every tap is inside the frame: src and dst at its top left
+	[cdef_inside: ptr<u8> src: 0; ptr<u8> dst: 0; int stride: 0; int w: 0; int h: 0; int priStr: 0; int secStr: 0; int priAdj: 0; int secAdj: 0; int pt0: 0; int pt1: 0; int st0: 0; int st1: 0; ptr<int> oy: 0; ptr<int> ox: 0;]
+		int off[6];
+		int tap[6];
+		int thr[6];
+		int adj[6];
+		unsafe
+			while int n: 0; n < 6; n++;
+				off:n is oy:n * stride + ox:n;
+			;;
+			tap:0 is pt0;
+			tap:1 is st0;
+			tap:2 is st0;
+			tap:3 is pt1;
+			tap:4 is st1;
+			tap:5 is st1;
+			while int n: 0; n < 6; n++;
+				thr:n is secStr;
+				adj:n is secAdj;
+			;;
+			thr:0 is priStr;
+			thr:3 is priStr;
+			adj:0 is priAdj;
+			adj:3 is priAdj;
+			while int i: 0; i < h; i++;
+				ptr<u8> s: src + i * stride;
+				ptr<u8> o: dst + i * stride;
+				while int j: 0; j < w; j++;
+					ptr<u8> at_: s + j;
+					int x: at_:0;
+					int sum: 0;
+					int most: x;
+					int least: x;
+					while int n: 0; n < 6; n++;
+						int on: off:n;
+						int th: thr:n;
+						int ad: adj:n;
+						int tp: tap:n;
+						int p: at_:on;
+						int q: at_:(0 - on);
+						if p > most
+							most is p;
+						;;
+						if p < least
+							least is p;
+						;;
+						if q > most
+							most is q;
+						;;
+						if q < least
+							least is q;
+						;;
+						if th is not 0
+							# constrain(p - x) and constrain(q - x)
+							int dp: p - x;
+							int a: dp;
+							if a < 0
+								a is 0 - a;
+							;;
+							int v: th - (a >> ad);
+							if v < 0
+								v is 0;
+							;;
+							if v > a
+								v is a;
+							;;
+							if dp < 0
+								v is 0 - v;
+							;;
+							int dq: q - x;
+							int b: dq;
+							if b < 0
+								b is 0 - b;
+							;;
+							int u: th - (b >> ad);
+							if u < 0
+								u is 0;
+							;;
+							if u > b
+								u is b;
+							;;
+							if dq < 0
+								u is 0 - u;
+							;;
+							sum is sum + tp * (v + u);
+						;;
+					;;
+					int neg: 0;
+					if sum < 0
+						neg is 1;
+					;;
+					int y: x + ((8 + sum - neg) >> 4);
+					if y < least
+						y is least;
+					;;
+					if y > most
+						y is most;
+					;;
+					o:j is y as u8;
+				;;
 			;;
 		;;
 	[end]
