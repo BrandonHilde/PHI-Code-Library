@@ -67,6 +67,26 @@ struct.MdAv1
 	bln seen_sequence;          # a sequence header has been read
 	bln frame_decoding;         # a frame's header has been read, and its tiles are coming
 
+	# work done at once: the program's hook, if it gave one (run_jobs: call MdAv1Dec.Job: ctx i for
+	# i = 0 .. n - 1, on threads of its own, and return once all are done), and what the jobs are.
+	# Each tile is decoded by a copy of the decoder (a worker), from a pool, as tiles are independent.
+	method<ptr<u8> int> run_jobs;
+	int jobs_kind;              # MdAv1Dec.JOB_TILES ...
+	int job_n;
+	ptr<int> job_tile;          # a tile's number, where its bytes start (bits), and how many bytes
+	ptr<int> job_pos;
+	ptr<int> job_size;
+	lock pool_lock;
+	ptr<MdAv1> pool[64];        # workers not in use
+	int pool_n;
+	ptr<MdAv1> workers[64];     # every worker made
+	int workers_n;
+	ptr<MdAv1> main;            # a worker's: the decoder it's a copy of
+	int ctx_rows;               # a worker's: the room its own contexts have (MiRowsAlloc, MiStride)
+	int ctx_stride;
+	bln job_failed;
+	str job_error: [120];
+
 	# the per-4x4 arrays' room: MiRowsAlloc rows of MiStride; restoration units' likewise
 	int MiRowsAlloc;
 	int MiStride;
@@ -584,6 +604,10 @@ struct.MdAv1
 	int StripeEndY;
 	int PlaneEndX;
 	int PlaneEndY;
+	# the loop filter run in bands at once (MdAv1Filter.Job): which plane and pass, and how many bands
+	int flt_plane;
+	int flt_pass;
+	int flt_bands;
 	# ---- CDF's own ----
 	# the contexts find_mv_stack (7.10.2) leaves for new_mv, zero_mv, ref_mv, compound_mode and drl_mode
 	int NewMvContext;

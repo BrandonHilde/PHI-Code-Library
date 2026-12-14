@@ -20,6 +20,9 @@ use medialib.av1bits;
 phi.MdAv1Dec:Library
 {
 	const int MOST_PIXELS: 35389440;     # 8192 x 4320: past it, a stream is refused
+	const int MOST_TILES: 4096;          # MAX_TILE_COLS by MAX_TILE_ROWS
+	const int JOB_TILES: 1;
+	const int JOB_FILTER: 2;             # (a filter's bands: MdAv1Filter's)
 
 	str error: [120];
 
@@ -39,6 +42,12 @@ phi.MdAv1Dec:Library
 		if d is 0 return;
 		call Reset: d;
 		call MdAv1Frame.FreeArrays: d;
+		while int i: 0; i < d.workers_n; i++;
+			call FreeWorker: d.workers:i;
+		;;
+		call Let: d.job_tile as ptr<u8>;
+		call Let: d.job_pos as ptr<u8>;
+		call Let: d.job_size as ptr<u8>;
 		if d.tile_cdf is not 0
 			free d.tile_cdf;
 		;;
@@ -188,5 +197,212 @@ phi.MdAv1Dec:Library
 			d.cur is 0;
 		;;
 		d.SeenFrameHeader is 0;
+	[end]
+
+	# ---------------------------------------------------------------- tiles, at once
+
+	[Let: ptr<u8> p: 0;]
+		if p is not 0
+			free p;
+		;;
+	[end]
+
+	# A tile group's tiles: each recorded as its bytes are found, then all decoded.
+	[StartTiles: ptr<MdAv1> d: 0;]
+		if d.job_tile is 0
+			d.job_tile is new int[MOST_TILES];
+			d.job_pos is new int[MOST_TILES];
+			d.job_size is new int[MOST_TILES];
+			if d.job_tile is 0 or d.job_pos is 0 or d.job_size is 0
+				throw 'AV1: no memory for the tiles\' places';
+			;;
+		;;
+		d.job_n is 0;
+	[end]
+
+	[AddTile: ptr<MdAv1> d: 0; int tileNum: 0; int size: 0;]
+		if size <= 0 or d.bitpos + size * 8 > d.buf_bits or d.job_n >= MOST_TILES
+			throw 'AV1: a tile runs past the end of its tile group';
+		;;
+		d.job_tile:(d.job_n) is tileNum;
+		d.job_pos:(d.job_n) is d.bitpos;
+		d.job_size:(d.job_n) is size;
+		d.job_n++;
+		d.bitpos is d.bitpos + size * 8;
+	[end]
+
+	# The tiles recorded, each decoded as the specification's tile loop does: by the decoder itself,
+	# one after another, or by copies of it at once on the program's threads (run_jobs).
+	[DecodeTiles: ptr<MdAv1> d: 0;]
+		int after: d.bitpos;
+		int limit: d.buf_bits;
+		if d.run_jobs is 0 or d.job_n < 2
+			while int i: 0; i < d.job_n; i++;
+				call Tile: d d i;
+			;;
+		;;
+		else
+			# what's made on first use, made now, before the copies share it
+			if d.using_qmatrix is 1
+				while int level: 0; level < 15; level++;
+					ptr<u8> m0: (MdAv1Tables.QmFor: level 0);
+					ptr<u8> m1: (MdAv1Tables.QmFor: level 1);
+				;;
+			;;
+			if d.FrameIsIntra is 0
+				call MdAv1Inter.initialise_wedge_mask_table: d;
+			;;
+			d.jobs_kind is JOB_TILES;
+			d.job_failed is false;
+			call d.run_jobs: d as ptr<u8> d.job_n;
+			if d.job_failed
+				throw d.job_error;
+			;;
+		;;
+		d.bitpos is after;
+		d.buf_bits is limit;
+	[end]
+
+	# Tile i of those recorded, decoded by t (the decoder, or a copy of it)
+	[Tile: ptr<MdAv1> d: 0; ptr<MdAv1> t: 0; int i: 0;]
+		int tileNum: d.job_tile:i;
+		int tileRow: tileNum / d.TileCols;
+		int tileCol: tileNum % d.TileCols;
+		t.TileNum is tileNum;
+		t.MiRowStart is d.MiRowStarts:tileRow;
+		t.MiRowEnd is d.MiRowStarts:(tileRow + 1);
+		t.MiColStart is d.MiColStarts:tileCol;
+		t.MiColEnd is d.MiColStarts:(tileCol + 1);
+		t.CurrentQIndex is d.base_q_idx;
+		t.bitpos is d.job_pos:i;
+		t.buf_bits is d.job_pos:i + d.job_size:i * 8;
+		call MdAv1Sym.init_symbol: t d.job_size:i;
+		call MdAv1Syn.decode_tile: t;
+		call MdAv1Sym.exit_symbol: t;
+		if t.overrun
+			throw 'AV1: a tile is shorter than its blocks';
+		;;
+	[end]
+
+	# Job i of the decoder at ctx: called by the program's run_jobs, on any of its threads.
+	[Job: ptr<u8> ctx: 0; int i: 0;]
+		ptr<MdAv1> d: ctx as ptr<MdAv1>;
+		if d.jobs_kind is JOB_FILTER
+			call MdAv1Filter.Job: d i;
+			return;
+		;;
+		ptr<MdAv1> t: 0;
+		if call t is Worker: d throws err
+			call Failed: d err.text;
+			return;
+		;;
+		if call Tile: d t i throws err2
+			call Failed: d err2.text;
+		;;
+		locked d.pool_lock
+			d.pool:(d.pool_n) is t;
+			d.pool_n++;
+		;;
+	[end]
+
+	[Failed: ptr<MdAv1> d: 0; ptr<u8> why: 0;]
+		locked d.pool_lock
+			if not d.job_failed
+				d.job_failed is true;
+				d.job_error is why;
+			;;
+		;;
+	[end]
+
+	# A worker from the pool (or a new one), made a copy of the decoder as it is now: its own symbol
+	# decoder, CDFs, contexts and working arrays; the frame's arrays and pictures shared
+	[Worker: ptr<MdAv1> d: 0; : ptr<MdAv1>]
+		ptr<MdAv1> t: 0;
+		locked d.pool_lock
+			if d.pool_n > 0
+				d.pool_n--;
+				t is d.pool:(d.pool_n);
+			;;
+			elif d.workers_n < 64
+				t is new MdAv1;
+				if t is not 0
+					d.workers:(d.workers_n) is t;
+					d.workers_n++;
+				;;
+			;;
+		;;
+		if t is 0
+			throw 'AV1: no worker for a tile';
+		;;
+		# what's the worker's own, kept through the copy
+		ptr<u16> cdf: t.tile_cdf;
+		ptr<u8> alc: t.AboveLevelContext;
+		ptr<u8> adc: t.AboveDcContext;
+		ptr<u8> llc: t.LeftLevelContext;
+		ptr<u8> ldc: t.LeftDcContext;
+		ptr<u8> asp: t.AboveSegPredContext;
+		ptr<u8> lsp: t.LeftSegPredContext;
+		ptr<int> preds: t.inter_preds;
+		ptr<u8> mask: t.Mask;
+		ptr<int> tmp: t.inter_tmp;
+		int rows: t.ctx_rows;
+		int stride: t.ctx_stride;
+		unsafe
+			call Mem.Copy: t as ptr<u8> d as ptr<u8> sizeof MdAv1;
+		;;
+		t.main is d;
+		t.run_jobs is 0;
+		t.pool_n is 0;
+		t.workers_n is 0;
+		t.tile_cdf is cdf;
+		t.inter_preds is preds;
+		t.Mask is mask;
+		t.inter_tmp is tmp;
+		if rows is not d.MiRowsAlloc or stride is not d.MiStride or alc is 0
+			call Let: alc;
+			call Let: adc;
+			call Let: llc;
+			call Let: ldc;
+			call Let: asp;
+			call Let: lsp;
+			alc is new u8[3 * d.MiStride];
+			adc is new u8[3 * d.MiStride];
+			llc is new u8[3 * d.MiRowsAlloc];
+			ldc is new u8[3 * d.MiRowsAlloc];
+			asp is new u8[d.MiStride];
+			lsp is new u8[d.MiRowsAlloc];
+			rows is d.MiRowsAlloc;
+			stride is d.MiStride;
+		;;
+		t.AboveLevelContext is alc;
+		t.AboveDcContext is adc;
+		t.LeftLevelContext is llc;
+		t.LeftDcContext is ldc;
+		t.AboveSegPredContext is asp;
+		t.LeftSegPredContext is lsp;
+		t.ctx_rows is rows;
+		t.ctx_stride is stride;
+		if t.tile_cdf is 0
+			t.tile_cdf is new u16[MdAv1Tables.CDF_SIZE];
+		;;
+		if t.tile_cdf is 0 or alc is 0 or adc is 0 or llc is 0 or ldc is 0 or asp is 0 or lsp is 0
+			throw 'AV1: no memory for a tile\'s worker';
+		;;
+	[end: t]
+
+	# A worker's own memory let go (what it shares with the decoder isn't its to free)
+	[FreeWorker: ptr<MdAv1> t: 0;]
+		if t is 0 return;
+		call Let: t.tile_cdf as ptr<u8>;
+		call Let: t.AboveLevelContext;
+		call Let: t.AboveDcContext;
+		call Let: t.LeftLevelContext;
+		call Let: t.LeftDcContext;
+		call Let: t.AboveSegPredContext;
+		call Let: t.LeftSegPredContext;
+		call Let: t.inter_preds as ptr<u8>;
+		call Let: t.Mask;
+		call Let: t.inter_tmp as ptr<u8>;
+		free t;
 	[end]
 }

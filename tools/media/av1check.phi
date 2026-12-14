@@ -2,9 +2,11 @@
 # saying the first that differs and how many are right. For working on MdAv1: build it beside a copy of
 # medialib's source (medialib.phi and medialib/), as a 64-bit Linux program, and run it:
 #   NASMENV=-O1 phi build av1check.phi --target linux64 -o out
-#   out/av1check FILE CRCS
+#   out/av1check FILE CRCS [THREADS]
+# With THREADS, the decoder's tiles (and other work it can split) run on that many threads more.
 use medialib;
 use data.crc32;
+use user.threads;
 
 phi.Av1Check:Program
 {
@@ -20,7 +22,19 @@ phi.Av1Check:Program
 		file++ args:i as chr;
 	;;
 	ptr<u8> rest: args;
-	crcs_path is rest + sp + 1;
+	int sp2: sp + 1;
+	while rest:sp2 is not 0 and rest:sp2 is not ' '
+		crcs_path++ rest:sp2 as chr;
+		sp2++;
+	;;
+	int threads: 0;
+	if rest:sp2 is ' '
+		sp2++;
+		while rest:sp2 >= '0' and rest:sp2 <= '9'
+			threads is threads * 10 + (rest:sp2 - '0');
+			sp2++;
+		;;
+	;;
 	ptr<u8> bytes: (Load: file);
 	int file_len: loaded;
 	ptr<u8> refs: (Load: crcs_path);
@@ -36,6 +50,13 @@ phi.Av1Check:Program
 		exit 1;
 	;;
 	log m.width 'x' m.height ', ' m.vcount ' packets\n';
+	if threads > 0 and v.av1 is not 0
+		while int i: 0; i < threads; i++;
+			int th: (Threads.Start: addr PoolThread i StackSize.HUGE);
+		;;
+		v.av1.run_jobs is addr RunJobs;
+		log threads ' more threads\n';
+	;;
 	int pic: 0;
 	int good: 0;
 	int ref_at: 0;
@@ -77,6 +98,79 @@ phi.Av1Check:Program
 	;;
 	log good ' of ' pic ' pictures as dav1d makes them, in ' (OS.GetTicks) - t0 ' ms\n';
 	exit 0;
+
+	# ---------------------------------------------------------------- the decoder's jobs, on threads
+
+	lock jobs_lock;
+	ptr<u8> job_ctx: 0;
+	int job_total: 0;
+	int job_next: 0;
+	int job_done: 0;
+
+	# the decoder's run_jobs: MdAv1Dec.Job: ctx i for every i below n, on the pool's threads and this one
+	[RunJobs: ptr<u8> ctx: 0; int n: 0;]
+		locked jobs_lock
+			job_ctx is ctx;
+			job_next is 0;
+			job_done is 0;
+			job_total is n;
+		;;
+		while true
+			int i: (TakeJob);
+			if i < 0
+				break;
+			;;
+			call MdAv1Dec.Job: ctx i;
+			locked jobs_lock
+				job_done++;
+			;;
+		;;
+		while true
+			bln all: false;
+			locked jobs_lock
+				all is job_done >= job_total;
+			;;
+			if all
+				break;
+			;;
+			call OS.Yield;
+		;;
+		locked jobs_lock
+			job_total is 0;
+		;;
+	[end]
+
+	[TakeJob: : int]
+		int i: -1;
+		locked jobs_lock
+			if job_next < job_total
+				i is job_next;
+				job_next++;
+			;;
+		;;
+	[end: i]
+
+	[PoolThread: int id: 0;]
+		while true
+			int i: -1;
+			ptr<u8> ctx: 0;
+			locked jobs_lock
+				if job_next < job_total
+					i is job_next;
+					job_next++;
+					ctx is job_ctx;
+				;;
+			;;
+			if i < 0
+				call OS.Sleep: 1;
+				continue;
+			;;
+			call MdAv1Dec.Job: ctx i;
+			locked jobs_lock
+				job_done++;
+			;;
+		;;
+	[end]
 
 	int loaded: 0;
 
