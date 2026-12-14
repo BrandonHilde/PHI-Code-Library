@@ -641,3 +641,20 @@ phi.T:Program
 
 **Here:** a program that calls C builds the libraries from source for now (PHI Media's `build.sh`
 does). **For PHI:** a fix, or an error when such a program uses a `.philib`.
+
+## Writing medialib's Opus decoder (2026-12-14)
+
+No compiler bugs; these cost time porting some 6,000 lines of libopus's C:
+
+- **`ind` is a reserved word** that the language reference's list of them doesn't name (`in`, `out`,
+  `below` and the rest are named). A parameter called `out`, a natural name for a decoder's output,
+  is refused, with a good message.
+- **An index that's itself an indexed name doesn't parse:** `xc:best:0` is an error; write
+  `xc:(best:0)`.
+- **A 32-bit shift whose answer goes into an i64 sum** is warned about ("what goes past bit 31 is
+  lost"), as the reference says for `u64 big: 1 << n;`. Shift into an int first, or shift a 64-bit
+  value, whichever the C meant.
+- What worked as hoped: structs held by value inside structs (`MdOpusRange rd;`, an array of
+  `MdOpusSilkChannel ch[2];`), `addr` of their elements, recursion (libopus's `opus_decode_frame`
+  calls itself for concealment), and arithmetic shifts and truncating division matching C's, so
+  fixed-point macros such as `MULT16_32_Q15` are `((a as i64) * b) >> 15`.

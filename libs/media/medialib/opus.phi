@@ -1,0 +1,981 @@
+# Opus (RFC 6716), as Ogg (RFC 7845), WebM and MP4 keep it: a packet at a time to 16-bit stereo at
+# 48 kHz.
+#
+# A packet is a TOC byte (its mode, bandwidth, frame length and whether it's stereo) and one to 48
+# frames (RFC 6716 3.2's codes 0 to 3: one frame, two the same size, two of different sizes, or a
+# count of frames with sizes and padding). Each frame is SILK (speech, 8 to 16 kHz inside, made
+# 48 kHz by its resampler), CELT (an MDCT codec, at 48 kHz) or both (hybrid: SILK below 8 kHz, CELT
+# above), its symbols read by the range decoder they share. Moving between modes, the encoder may send
+# a short CELT frame of the same sound (redundancy) that's faded in or out; without one the decoder
+# fades from what concealment gives. This is libopus's opus_decoder.c, in whole numbers (its
+# fixed-point build, with 24-bit samples inside: a 16-bit sample << 8).
+#
+# The header (OpusHead, or MP4's dOps) says the channels, how many samples to drop at the start
+# (pre-skip), a gain, and how channels are made of streams: family 0 is one stream of one or two
+# channels; family 1 is up to 8 channels (Vorbis's order) from several streams, each mono or a
+# stereo pair, which medialib mixes down to two.
+#
+#   ptr<MdOpus> d: (MdOpus.New);
+#   if not (d.Head: opushead length) ...       # MdOpus.error says why
+#   int n: (d.Decode: packet length);          # frames in d.pcm (left, right), or -1
+#   call MdOpus.Free: d;
+
+use memory.mem;
+use medialib.opusrange;
+use medialib.opussilk;
+use medialib.opuscelt;
+
+# one Opus stream's decoder (libopus's OpusDecoder): SILK's and CELT's, and what the last frame was
+struct.MdOpusStream
+{
+	int channels;               # what it gives: 1 or 2
+	int stream_channels;        # what the packet has
+	int bandwidth;              # MdOpus.BW_*, 0 before the first
+	int mode;                   # MdOpus.MODE_*
+	int prev_mode;              # 0 before the first frame
+	int frame_size;
+	bln prev_redundancy;
+	u32 range_final;
+	ptr<MdOpusSilk> silk;
+	ptr<MdOpusCelt> celt;
+	ptr<int> trans;             # 5 ms (240 frames) of concealment, to fade from on a change of mode
+	ptr<int> redundant;         # 5 ms of a redundant CELT frame
+	ptr<int> silk_out;          # 10 ms, for SILK when a frame is shorter
+	MdOpusRange rd;
+	int sizes[48];
+
+	[Init: int ch: 1; : bln]
+		channels is ch;
+		stream_channels is ch;
+		silk is new MdOpusSilk;
+		celt is new MdOpusCelt;
+		trans is new int[240 * 2];
+		redundant is new int[240 * 2];
+		silk_out is new int[480 * 2];
+		if silk is 0 or celt is 0 or trans is 0 or redundant is 0 or silk_out is 0 return false;
+		call Mem.Fill: silk as ptr<u8> 0 sizeof MdOpusSilk;
+		call Mem.Fill: celt as ptr<u8> 0 sizeof MdOpusCelt;
+		if not (silk.Init) return false;
+		if not (celt.Init: ch) return false;
+		call Reset;
+	[end: true]
+
+	[Release]
+		if silk is not 0
+			call silk.Release;
+			free silk;
+			silk is 0;
+		;;
+		if celt is not 0
+			call celt.Release;
+			free celt;
+			celt is 0;
+		;;
+		call MdOpus.FreeIf: trans as ptr<u8>;
+		call MdOpus.FreeIf: redundant as ptr<u8>;
+		call MdOpus.FreeIf: silk_out as ptr<u8>;
+		trans is 0;
+		redundant is 0;
+		silk_out is 0;
+	[end]
+
+	# back to how it was made (a seek): opus_decoder_ctl's OPUS_RESET_STATE
+	[Reset]
+		call silk.Reset;
+		call celt.Reset;
+		stream_channels is channels;
+		bandwidth is 0;
+		mode is 0;
+		prev_mode is 0;
+		frame_size is 120;
+		prev_redundancy is false;
+		range_final is 0;
+	[end]
+
+	# a packet (self_delimited in a multistream packet, all but its last stream's): frames into pcm
+	# (channels interleaved, 24-bit), at most max_frames; how many, and in used the bytes it took. Throws
+	# if it's damaged.
+	[DecodePacket: ptr<u8> data: 0; int len: 0; ptr<int> pcm: 0; int max_frames: 0; bln self_delimited: false; ptr<int> used: 0; : int]
+		if len <= 0
+			throw 'an empty Opus packet';
+		;;
+		int count: (MdOpus.Parse: data len self_delimited addr sizes);
+		if count < 0
+			throw 'a damaged Opus packet';
+		;;
+		used:0 is MdOpus.parse_used;
+		int offset: MdOpus.parse_offset;
+		int toc: data:0;
+		int packet_frame: (MdOpus.FrameSamples: toc);
+		if count * packet_frame > max_frames
+			throw 'an Opus packet longer than 120 ms';
+		;;
+		mode is (MdOpus.ModeOf: toc);
+		bandwidth is (MdOpus.BandwidthOf: toc);
+		frame_size is packet_frame;
+		stream_channels is 1;
+		if (toc & 4) is not 0
+			stream_channels is 2;
+		;;
+		int done: 0;
+		ptr<u8> p: data + offset;
+		while int i: 0; i < count; i++;
+			int n: (DecodeFrame: p sizes:i pcm + done * channels * 4 max_frames - done);
+			done++ n;
+			p is p + sizes:i;
+		;;
+	[end: done]
+
+	# opus_decode_frame: one frame of a packet, or (data 0) concealment for frame_size
+	[DecodeFrame: ptr<u8> data: 0; int len: 0; ptr<int> pcm: 0; int frame_max: 0; : int]
+		int f20: 960;
+		int f10: 480;
+		int f5: 240;
+		int f2_5: 120;
+		int audiosize: 0;
+		int fmode: 0;
+		int fbandwidth: 0;
+		bln transition: false;
+		bln redundancy: false;
+		int redundancy_bytes: 0;
+		bln celt_to_silk: false;
+		u32 redundant_rng: 0;
+		if frame_max < f2_5
+			throw 'an Opus frame too short';
+		;;
+		if frame_max > 2880
+			frame_max is 2880;
+		;;
+		if len <= 1
+			data is 0;
+			if frame_max > frame_size
+				frame_max is frame_size;
+			;;
+		;;
+		if data is not 0
+			audiosize is frame_size;
+			fmode is mode;
+			fbandwidth is bandwidth;
+			call rd.Init: data len as u32;
+		;;
+		else
+			audiosize is frame_max;
+			fmode is prev_mode;
+			if prev_redundancy
+				fmode is MdOpus.MODE_CELT;
+			;;
+			if fmode is 0
+				call Mem.Fill: pcm as ptr<u8> 0 (audiosize * channels * 4) as u32;
+				return audiosize;
+			;;
+			if audiosize > f20
+				# (in 20 ms pieces)
+				int left: audiosize;
+				ptr<int> o: pcm;
+				int guard: 0;
+				while left > 0 and guard < 8
+					guard++;
+					int piece: left;
+					if piece > f20
+						piece is f20;
+					;;
+					int got: (DecodeFrame: 0 0 o piece);
+					o is o + got * channels * 4;
+					left is left - got;
+				;;
+				return frame_max;
+			;;
+			if audiosize < f20
+				if audiosize > f10
+					audiosize is f10;
+				;;
+				elif fmode is not MdOpus.MODE_SILK and audiosize > f5 and audiosize < f10
+					audiosize is f5;
+				;;
+			;;
+		;;
+		bln accum: (fmode is not MdOpus.MODE_CELT);
+		if data is not 0 and prev_mode > 0
+			if fmode is MdOpus.MODE_CELT and prev_mode is not MdOpus.MODE_CELT and not prev_redundancy
+				transition is true;
+			;;
+			if fmode is not MdOpus.MODE_CELT and prev_mode is MdOpus.MODE_CELT
+				transition is true;
+			;;
+		;;
+		int short_size: audiosize;
+		if short_size > f5
+			short_size is f5;
+		;;
+		if transition and fmode is MdOpus.MODE_CELT
+			call DecodeFrame: 0 0 trans short_size;
+		;;
+		if audiosize > frame_max
+			throw 'an Opus frame longer than its room';
+		;;
+		int fsize: audiosize;
+
+		# SILK
+		if fmode is not MdOpus.MODE_CELT
+			bln too_small: (fsize < f10);
+			ptr<int> o_silk: pcm;
+			if too_small
+				o_silk is silk_out;
+			;;
+			if prev_mode is MdOpus.MODE_CELT
+				call silk.Reset;
+			;;
+			int payload_ms: 1000 * audiosize / 48000;
+			if payload_ms < 10
+				payload_ms is 10;
+			;;
+			if data is not 0
+				int rate: 16000;
+				if fmode is MdOpus.MODE_SILK
+					if fbandwidth is MdOpus.BW_NB
+						rate is 8000;
+					;;
+					elif fbandwidth is MdOpus.BW_MB
+						rate is 12000;
+					;;
+				;;
+				int decoded: 0;
+				int guard: 0;
+				while decoded < fsize and guard < 6
+					guard++;
+					int got: (silk.Decode: addr rd (decoded is 0) channels stream_channels rate payload_ms o_silk + decoded * channels * 4);
+					if got <= 0
+						throw 'a damaged SILK frame';
+					;;
+					decoded++ got;
+				;;
+				if decoded < fsize
+					throw 'a damaged SILK frame';
+				;;
+			;;
+			else
+				# (SILK's concealment isn't here: silence, which the fade to what comes next hides)
+				call Mem.Fill: o_silk as ptr<u8> 0 (fsize * channels * 4) as u32;
+			;;
+			if too_small
+				call Mem.Copy: pcm as ptr<u8> silk_out as ptr<u8> (fsize * channels * 4) as u32;
+			;;
+		;;
+
+		int start_band: 0;
+		if data is not 0 and fmode is not MdOpus.MODE_CELT
+			int need: 17;
+			if fmode is MdOpus.MODE_HYBRID
+				need is 37;
+			;;
+			if (rd.Tell) + need <= 8 * len
+				# a redundant CELT frame of 0 to 8 kHz?
+				if fmode is MdOpus.MODE_HYBRID
+					redundancy is ((rd.BitLogp: 12) is 1);
+				;;
+				else
+					redundancy is true;
+				;;
+				if redundancy
+					celt_to_silk is ((rd.BitLogp: 1) is 1);
+					if fmode is MdOpus.MODE_HYBRID
+						redundancy_bytes is (rd.Uint: 256) as int + 2;
+					;;
+					else
+						redundancy_bytes is len - (((rd.Tell) + 7) >> 3);
+					;;
+					len is len - redundancy_bytes;
+					if len * 8 < (rd.Tell) or len < 0 or redundancy_bytes < 0
+						len is 0;
+						redundancy_bytes is 0;
+						redundancy is false;
+					;;
+					rd.storage is rd.storage - redundancy_bytes as u32;
+				;;
+			;;
+		;;
+		if fmode is not MdOpus.MODE_CELT
+			start_band is 17;
+		;;
+		if redundancy
+			transition is false;
+		;;
+		if transition and fmode is not MdOpus.MODE_CELT
+			call DecodeFrame: 0 0 trans short_size;
+		;;
+		if fbandwidth is not 0
+			int last_band: 21;
+			if fbandwidth is MdOpus.BW_NB
+				last_band is 13;
+			;;
+			elif fbandwidth is MdOpus.BW_MB or fbandwidth is MdOpus.BW_WB
+				last_band is 17;
+			;;
+			elif fbandwidth is MdOpus.BW_SWB
+				last_band is 19;
+			;;
+			celt.end_band is last_band;
+		;;
+		celt.stream_channels is stream_channels;
+
+		# a 5 ms redundant frame before SILK (from CELT)
+		if redundancy and celt_to_silk
+			celt.start_band is 0;
+			call celt.Decode: data + len redundancy_bytes redundant f5 0 false;
+			redundant_rng is celt.rng;
+		;;
+		celt.start_band is start_band;
+
+		if fmode is not MdOpus.MODE_SILK
+			int celt_size: fsize;
+			if celt_size > f20
+				celt_size is f20;
+			;;
+			if fmode is not prev_mode and prev_mode > 0 and not prev_redundancy
+				call celt.Reset;
+			;;
+			if data is not 0
+				call celt.Decode: data len pcm celt_size addr rd accum;
+			;;
+			else
+				call celt.Decode: 0 0 pcm celt_size 0 accum;
+			;;
+			range_final is celt.rng;
+		;;
+		else
+			if not accum
+				call Mem.Fill: pcm as ptr<u8> 0 (fsize * channels * 4) as u32;
+			;;
+			# from hybrid to SILK: CELT's MDCT fades out, decoding a frame of silence
+			if prev_mode is MdOpus.MODE_HYBRID and not (redundancy and celt_to_silk and prev_redundancy)
+				celt.start_band is 0;
+				call celt.Decode: addr MdOpus.silence 2 pcm f2_5 0 accum;
+			;;
+			range_final is 0;
+			if data is not 0
+				range_final is rd.rng;
+			;;
+		;;
+
+		# a 5 ms redundant frame after SILK (to CELT)
+		if redundancy and not celt_to_silk
+			call celt.Reset;
+			celt.start_band is 0;
+			call celt.Decode: data + len redundancy_bytes redundant f5 0 false;
+			redundant_rng is celt.rng;
+			call Fade: pcm + channels * (fsize - f2_5) * 4 redundant + channels * f2_5 * 4 pcm + channels * (fsize - f2_5) * 4 f2_5;
+		;;
+		if redundancy and celt_to_silk and (prev_mode is not MdOpus.MODE_SILK or prev_redundancy)
+			call Mem.Copy: pcm as ptr<u8> redundant as ptr<u8> (f2_5 * channels * 4) as u32;
+			call Fade: redundant + channels * f2_5 * 4 pcm + channels * f2_5 * 4 pcm + channels * f2_5 * 4 f2_5;
+		;;
+		if transition
+			if audiosize >= f5
+				call Mem.Copy: pcm as ptr<u8> trans as ptr<u8> (f2_5 * channels * 4) as u32;
+				call Fade: trans + channels * f2_5 * 4 pcm + channels * f2_5 * 4 pcm + channels * f2_5 * 4 f2_5;
+			;;
+			else
+				call Fade: trans pcm pcm f2_5;
+			;;
+		;;
+		if len <= 1
+			range_final is 0;
+		;;
+		else
+			range_final is range_final ^ redundant_rng;
+		;;
+		prev_mode is fmode;
+		prev_redundancy is redundancy and not celt_to_silk;
+	[end: audiosize]
+
+	# smooth_fade: from in1 to in2 over n frames, by the square of CELT's window
+	[Fade: ptr<int> in1: 0; ptr<int> in2: 0; ptr<int> o: 0; int n: 0;]
+		while int c: 0; c < channels; c++;
+			while int i: 0; i < n; i++;
+				int w0: (celt.WindowAt: i);
+				int w: (w0 * w0) >> 15;
+				int k: i * channels + c;
+				i64 a: ((w as i64) * in2:k) >> 15;
+				i64 b: (((32767 - w) as i64) * in1:k) >> 15;
+				o:k is (a + b) as int;
+			;;
+		;;
+	[end]
+}
+
+struct.MdOpus
+{
+	int channels;               # in the stream (the header's)
+	int pre_skip;               # samples to drop from the start
+	int gain;                   # the header's, in 1/256 dB
+	int gain_q16;               # as a factor, 65536 for none
+	int family;                 # channel mapping family: 0 or 1
+	int streams;
+	int coupled;
+	u8 mapping[8];
+	int mix_l[8];               # each channel's share of left and right, Q14
+	int mix_r[8];
+	ptr<MdOpusStream> dec;      # streams of them
+	ptr<int> buf;               # a stream's frames (5760 of two channels)
+	ptr<int> acc;               # left and right, summed from the channels (5760 of each)
+	bln ready;
+	# what Decode gave: frames of left and right
+	i16 pcm[11520];
+	int frames;
+
+	[Release]
+		if dec is not 0
+			while int s: 0; s < streams; s++;
+				ptr<MdOpusStream> st: dec + s * sizeof MdOpusStream;
+				call st.Release;
+			;;
+			free dec;
+			dec is 0;
+		;;
+		call MdOpus.FreeIf: buf as ptr<u8>;
+		call MdOpus.FreeIf: acc as ptr<u8>;
+		buf is 0;
+		acc is 0;
+		ready is false;
+	[end]
+
+	# OpusHead (RFC 7845 5.1: Ogg's first packet, Matroska's CodecPrivate): false if it isn't one
+	[Head: ptr<u8> p: 0; int length: 0; : bln]
+		if length < 19 or p:0 is not 'O' or p:1 is not 'p' or p:2 is not 'u' or p:3 is not 's' or p:4 is not 'H' or p:5 is not 'e' or p:6 is not 'a' or p:7 is not 'd'
+			MdOpus.error is 'not an OpusHead';
+			return false;
+		;;
+		if (p:8 >> 4) is not 0
+			MdOpus.error is 'an Opus header of a version I don\'t know';
+			return false;
+		;;
+		int gain_v: ((p:17 as int) << 8) | (p:16 as int);
+		if gain_v >= 32768
+			gain_v is gain_v - 65536;
+		;;
+		u8 map[8];
+		int fam: p:18;
+		if fam > 1
+			MdOpus.error is 'an Opus channel mapping family I can\'t play (only 0 and 1)';
+			return false;
+		;;
+		int st: 1;
+		int cp: 0;
+		int ch: p:9;
+		if fam is not 0
+			if length < 21 + ch or ch > 8
+				MdOpus.error is 'an OpusHead too short for its channels';
+				return false;
+			;;
+			st is p:19;
+			cp is p:20;
+			while int i: 0; i < ch; i++;
+				map:i is p:(21 + i);
+			;;
+		;;
+		int skip: ((p:11 as int) << 8) | (p:10 as int);
+	[end: (Setup: ch skip gain_v fam st cp map)]
+
+	# MP4's dOps (Opus in ISOBMFF, 4.3.2): OpusHead's fields, big-endian, without its name
+	[Dops: ptr<u8> p: 0; int length: 0; : bln]
+		if length < 11 or p:0 is not 0
+			MdOpus.error is 'not a dOps of a version I know';
+			return false;
+		;;
+		int gain_v: ((p:8 as int) << 8) | (p:9 as int);
+		if gain_v >= 32768
+			gain_v is gain_v - 65536;
+		;;
+		u8 map[8];
+		int fam: p:10;
+		if fam > 1
+			MdOpus.error is 'an Opus channel mapping family I can\'t play (only 0 and 1)';
+			return false;
+		;;
+		int st: 1;
+		int cp: 0;
+		int ch: p:1;
+		if fam is not 0
+			if length < 13 + ch or ch > 8
+				MdOpus.error is 'a dOps too short for its channels';
+				return false;
+			;;
+			st is p:11;
+			cp is p:12;
+			while int i: 0; i < ch; i++;
+				map:i is p:(13 + i);
+			;;
+		;;
+		int skip: ((p:2 as int) << 8) | (p:3 as int);
+	[end: (Setup: ch skip gain_v fam st cp map)]
+
+	[Setup: int ch: 0; int skip: 0; int gain_v: 0; int fam: 0; int st: 0; int cp: 0; ptr<u8> map: 0; : bln]
+		call Release;
+		if ch < 1
+			MdOpus.error is 'an Opus stream of no channels';
+			return false;
+		;;
+		if fam is 0
+			if ch > 2
+				MdOpus.error is 'an Opus stream of more than two channels without a mapping';
+				return false;
+			;;
+			st is 1;
+			cp is ch - 1;
+			map:0 is 0;
+			map:1 is 1;
+		;;
+		elif fam is 1
+			if ch > 8 or st < 1 or cp > st or st + cp > ch
+				MdOpus.error is 'an Opus channel mapping that doesn\'t add up';
+				return false;
+			;;
+			while int i: 0; i < ch; i++;
+				if map:i is not 255 and map:i >= st + cp
+					MdOpus.error is 'an Opus channel mapping to a stream that isn\'t there';
+					return false;
+				;;
+			;;
+		;;
+		else
+			MdOpus.error is 'an Opus channel mapping family I can\'t play (only 0 and 1)';
+			return false;
+		;;
+		channels is ch;
+		pre_skip is skip;
+		gain is gain_v;
+		family is fam;
+		streams is st;
+		coupled is cp;
+		while int i: 0; i < 8; i++;
+			mapping:i is 255;
+			mix_l:i is 0;
+			mix_r:i is 0;
+		;;
+		while int i: 0; i < ch; i++;
+			mapping:i is map:i;
+		;;
+		call Downmix;
+		gain_q16 is 65536;
+		if gain is not 0
+			# (once, at setup: 10^(gain / (20 * 256)) as Q16)
+			f64 g: (Float.Pow: 10.0 (gain as f64) / 5120.0) * 65536.0;
+			if g > 2000000000.0
+				g is 2000000000.0;
+			;;
+			gain_q16 is (Float.Round: g) as int;
+		;;
+		dec is new MdOpusStream[st];
+		buf is new int[5760 * 2];
+		acc is new int[5760 * 2];
+		if dec is 0 or buf is 0 or acc is 0
+			MdOpus.error is 'out of memory';
+			call MdOpus.FreeIf: dec as ptr<u8>;
+			dec is 0;
+			call Release;
+			return false;
+		;;
+		call Mem.Fill: dec as ptr<u8> 0 (st * sizeof MdOpusStream) as u32;
+		while int s: 0; s < st; s++;
+			ptr<MdOpusStream> one: dec + s * sizeof MdOpusStream;
+			int sc: 1;
+			if s < cp
+				sc is 2;
+			;;
+			if not (one.Init: sc)
+				MdOpus.error is 'out of memory';
+				call Release;
+				return false;
+			;;
+		;;
+		ready is true;
+	[end: true]
+
+	# each channel's share of left and right (Q14): one or two as they are; more (Vorbis's order,
+	# RFC 7845 5.1.1.2) with the centre and surrounds at -3 dB and the LFE left out, each side scaled
+	# so its shares add to 1 (nothing played at full scale everywhere can clip)
+	[Downmix]
+		int h: 11585;           # (1/sqrt(2), Q14)
+		int one: 16384;
+		if channels is 1
+			mix_l:0 is one;
+			mix_r:0 is one;
+			return;
+		;;
+		if channels is 2
+			mix_l:0 is one;
+			mix_r:1 is one;
+			return;
+		;;
+		if channels is 3
+			# L C R
+			call Shares: 0 one 0;
+			call Shares: 1 h h;
+			call Shares: 2 0 one;
+		;;
+		elif channels is 4
+			# FL FR RL RR
+			call Shares: 0 one 0;
+			call Shares: 1 0 one;
+			call Shares: 2 h 0;
+			call Shares: 3 0 h;
+		;;
+		elif channels is 5 or channels is 6
+			# FL C FR RL RR (LFE)
+			call Shares: 0 one 0;
+			call Shares: 1 h h;
+			call Shares: 2 0 one;
+			call Shares: 3 h 0;
+			call Shares: 4 0 h;
+		;;
+		elif channels is 7
+			# FL C FR SL SR RC LFE
+			call Shares: 0 one 0;
+			call Shares: 1 h h;
+			call Shares: 2 0 one;
+			call Shares: 3 h 0;
+			call Shares: 4 0 h;
+			call Shares: 5 8192 8192;
+		;;
+		else
+			# FL C FR SL SR RL RR LFE
+			call Shares: 0 one 0;
+			call Shares: 1 h h;
+			call Shares: 2 0 one;
+			call Shares: 3 h 0;
+			call Shares: 4 0 h;
+			call Shares: 5 h 0;
+			call Shares: 6 0 h;
+		;;
+		int sum_l: 0;
+		int sum_r: 0;
+		while int i: 0; i < channels; i++;
+			sum_l++ mix_l:i;
+			sum_r++ mix_r:i;
+		;;
+		while int i: 0; i < channels; i++;
+			mix_l:i is ((mix_l:i as i64) * one / sum_l) as int;
+			mix_r:i is ((mix_r:i as i64) * one / sum_r) as int;
+		;;
+	[end]
+
+	[Shares: int c: 0; int l: 0; int r: 0;]
+		mix_l:c is l;
+		mix_r:c is r;
+	[end]
+
+	# back to the start of a stream (after a seek)
+	[Reset]
+		if not ready return;
+		while int s: 0; s < streams; s++;
+			ptr<MdOpusStream> st: dec + s * sizeof MdOpusStream;
+			call st.Reset;
+		;;
+	[end]
+
+	# A packet: frames (to 5760) of left and right into pcm, or -1 (MdOpus.error says why).
+	[Decode: ptr<u8> packet: 0; int length: 0; : int]
+		frames is 0;
+		int n: 0;
+		if call n is DecodeInner: packet length throws err
+			MdOpus.error is err.text;
+			return -1;
+		;;
+		frames is n;
+	[end: n]
+
+	[DecodeInner: ptr<u8> packet: 0; int length: 0; : int]
+		if not ready
+			throw 'Opus without its header';
+		;;
+		if length < 1
+			throw 'an empty Opus packet';
+		;;
+		if streams is 1 and channels <= 2
+			ptr<MdOpusStream> st: dec;
+			int used: 0;
+			int n: (st.DecodePacket: packet length buf 5760 false addr used);
+			int k: 0;
+			while int i: 0; i < n; i++;
+				int l: buf:k;
+				int r: l;
+				if channels is 2
+					r is buf:(k + 1);
+					k++ 2;
+				;;
+				else
+					k++;
+				;;
+				pcm:(i * 2) is (MdOpus.ToI16: l gain_q16) as i16;
+				pcm:(i * 2 + 1) is (MdOpus.ToI16: r gain_q16) as i16;
+			;;
+			return n;
+		;;
+		# several streams, one after another (all but the last self-delimited), mixed to two
+		ptr<u8> p: packet;
+		int left: length;
+		int frames_all: 5760;
+		call Mem.Fill: acc as ptr<u8> 0 5760 * 2 * 4;
+		while int s: 0; s < streams; s++;
+			ptr<MdOpusStream> st: dec + s * sizeof MdOpusStream;
+			int used: 0;
+			if left <= 0
+				throw 'an Opus multistream packet cut short';
+			;;
+			int n: (st.DecodePacket: p left buf frames_all s < streams - 1 addr used);
+			if s is 0
+				frames_all is n;
+			;;
+			elif n is not frames_all
+				throw 'an Opus multistream packet whose streams aren\'t the same length';
+			;;
+			p is p + used;
+			left is left - used;
+			# which channels this stream's are
+			int sc: st.channels;
+			while int c: 0; c < channels; c++;
+				int m: mapping:c;
+				if m is 255
+					continue;
+				;;
+				int from_s: 0;
+				int side: 0;
+				if m < 2 * coupled
+					from_s is m / 2;
+					side is m % 2;
+				;;
+				else
+					from_s is m - coupled;
+				;;
+				if from_s is not s
+					continue;
+				;;
+				int wl: mix_l:c;
+				int wr: mix_r:c;
+				while int i: 0; i < n; i++;
+					i64 v: buf:(i * sc + side);
+					acc:(i * 2) is acc:(i * 2) + ((v * wl) >> 14) as int;
+					acc:(i * 2 + 1) is acc:(i * 2 + 1) + ((v * wr) >> 14) as int;
+				;;
+			;;
+		;;
+		while int i: 0; i < frames_all * 2; i++;
+			pcm:i is (MdOpus.ToI16: acc:i gain_q16) as i16;
+		;;
+	[end: frames_all]
+}
+
+phi.MdOpus:Library
+{
+	const int MODE_SILK: 1000;
+	const int MODE_HYBRID: 1001;
+	const int MODE_CELT: 1002;
+	const int BW_NB: 1101;
+	const int BW_MB: 1102;
+	const int BW_WB: 1103;
+	const int BW_SWB: 1104;
+	const int BW_FB: 1105;
+
+	str error: [80];
+	u8 silence: 0xFF 0xFF;
+
+	# what Parse found besides the frames' sizes: where the first frame begins, and the bytes taken
+	int parse_offset: 0;
+	int parse_used: 0;
+
+	[New: : ptr<MdOpus>]
+		ptr<MdOpus> d: new MdOpus;
+		if d is 0 return 0 as ptr<MdOpus>;
+		call Mem.Fill: d as ptr<u8> 0 sizeof MdOpus;
+	[end: d]
+
+	[Free: ptr<MdOpus> d: 0;]
+		if d is not 0
+			call d.Release;
+			free d;
+		;;
+	[end]
+
+	[FreeIf: ptr<u8> p: 0;]
+		if p is not 0
+			free p;
+		;;
+	[end]
+
+	# a 24-bit sample to 16 bits, with the header's gain
+	[ToI16: int v: 0; int g: 65536; : int]
+		if g is not 65536
+			i64 x: ((v as i64) * g) >> 16;
+			if x > 33554431
+				x is 33554431;
+			;;
+			elif x < -33554431
+				x is -33554431;
+			;;
+			v is x as int;
+		;;
+		int s: (v + 128) >> 8;
+		if s > 32767 return 32767;
+		if s < -32768 return -32768;
+	[end: s]
+
+	[ModeOf: int toc: 0; : int]
+		if (toc & 0x80) is not 0 return MODE_CELT;
+		if (toc & 0x60) is 0x60 return MODE_HYBRID;
+	[end: MODE_SILK]
+
+	[BandwidthOf: int toc: 0; : int]
+		if (toc & 0x80) is not 0
+			int bw: BW_MB + ((toc >> 5) & 3);
+			if bw is BW_MB return BW_NB;
+			return bw;
+		;;
+		if (toc & 0x60) is 0x60
+			if (toc & 0x10) is not 0 return BW_FB;
+			return BW_SWB;
+		;;
+	[end: BW_NB + ((toc >> 5) & 3)]
+
+	# a frame's samples at 48 kHz, by the TOC byte
+	[FrameSamples: int toc: 0; : int]
+		if (toc & 0x80) is not 0 return (48000 << ((toc >> 3) & 3)) / 400;
+		if (toc & 0x60) is 0x60
+			if (toc & 8) is not 0 return 960;
+			return 480;
+		;;
+		int s: (toc >> 3) & 3;
+		if s is 3 return 2880;
+	[end: (48000 << s) / 100]
+
+	# a packet's samples at 48 kHz (0 if it's damaged)
+	[Samples: ptr<u8> p: 0; u32 n: 0; : int]
+		if n < 1 return 0;
+		int count: 1;
+		int code: p:0 & 3;
+		if code is 1 or code is 2
+			count is 2;
+		;;
+		elif code is 3
+			if n < 2 return 0;
+			count is p:1 & 63;
+		;;
+		int s: count * (FrameSamples: p:0);
+		if s > 5760 return 0;
+	[end: s]
+
+	# opus_packet_parse_impl: the frames' sizes into sizes (48), their count, or -1
+	[Parse: ptr<u8> data: 0; int len: 0; bln self_delimited: false; ptr<int> sizes: 0; : int]
+		if len < 1 return -1;
+		int framesize: (FrameSamples: data:0);
+		int toc: data:0;
+		int pos: 1;
+		len--;
+		int last_size: len;
+		int count: 1;
+		bln cbr: false;
+		int pad: 0;
+		int code: toc & 3;
+		if code is 1
+			count is 2;
+			cbr is true;
+			if not self_delimited
+				if (len & 1) is not 0 return -1;
+				last_size is len / 2;
+				sizes:0 is last_size;
+			;;
+		;;
+		elif code is 2
+			count is 2;
+			int bytes: (Size: data + pos len sizes);
+			len is len - bytes;
+			if bytes < 0 or sizes:0 < 0 or sizes:0 > len return -1;
+			pos++ bytes;
+			last_size is len - sizes:0;
+		;;
+		elif code is 3
+			if len < 1 return -1;
+			int ch: data:pos;
+			pos++;
+			count is ch & 0x3F;
+			if count <= 0 or framesize * count > 5760 return -1;
+			len--;
+			if (ch & 0x40) is not 0
+				int p: 255;
+				while p is 255
+					if len <= 0 return -1;
+					p is data:pos;
+					pos++;
+					len--;
+					int tmp: p;
+					if p is 255
+						tmp is 254;
+					;;
+					len is len - tmp;
+					pad++ tmp;
+				;;
+			;;
+			if len < 0 return -1;
+			cbr is ((ch & 0x80) is 0);
+			if not cbr
+				last_size is len;
+				while int i: 0; i < count - 1; i++;
+					int bytes: (Size: data + pos len sizes + i * 4);
+					len is len - bytes;
+					if bytes < 0 or sizes:i < 0 or sizes:i > len return -1;
+					pos++ bytes;
+					last_size is last_size - bytes - sizes:i;
+				;;
+				if last_size < 0 return -1;
+			;;
+			elif not self_delimited
+				last_size is len / count;
+				if last_size * count is not len return -1;
+				while int i: 0; i < count - 1; i++;
+					sizes:i is last_size;
+				;;
+			;;
+		;;
+		if self_delimited
+			int bytes: (Size: data + pos len sizes + (count - 1) * 4);
+			len is len - bytes;
+			if bytes < 0 or sizes:(count - 1) < 0 or sizes:(count - 1) > len return -1;
+			pos++ bytes;
+			if cbr
+				if sizes:(count - 1) * count > len return -1;
+				while int i: 0; i < count - 1; i++;
+					sizes:i is sizes:(count - 1);
+				;;
+			;;
+			elif bytes + sizes:(count - 1) > last_size
+				return -1;
+			;;
+		;;
+		else
+			if last_size > 1275 return -1;
+			sizes:(count - 1) is last_size;
+		;;
+		parse_offset is pos;
+		int total: pos;
+		while int i: 0; i < count; i++;
+			total++ sizes:i;
+		;;
+		parse_used is total + pad;
+	[end: count]
+
+	# a frame's size (one byte, or two from 252 up); the bytes it took, or -1
+	[Size: ptr<u8> p: 0; int len: 0; ptr<int> size: 0; : int]
+		if len < 1
+			size:0 is -1;
+			return -1;
+		;;
+		if p:0 < 252
+			size:0 is p:0;
+			return 1;
+		;;
+		if len < 2
+			size:0 is -1;
+			return -1;
+		;;
+		size:0 is 4 * (p:1 as int) + (p:0 as int);
+	[end: 2]
+}

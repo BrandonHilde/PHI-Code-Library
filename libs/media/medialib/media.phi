@@ -54,6 +54,7 @@ struct.MdMedia
 	ptr<u8> a_priv;         # the sound's codec data from the container (Vorbis's headers, say), in data
 	u32 a_priv_len;
 	i64 a_delay_us;         # (Opus: what to drop from the start)
+	i64 a_trim_ns;          # (Opus in WebM: what to drop from the end, its last block's DiscardPadding)
 	# video
 	bln has_video;
 	int vcodec;             # MdMedia.CODEC_VP8 ...
@@ -69,6 +70,7 @@ struct.MdMedia
 	ptr<MdMp3> mp3;
 	ptr<MdVorbis> vorbis;
 	ptr<MdAac> aac;
+	ptr<MdOpus> opus;
 	ptr<u8> own;            # bytes the MdMedia made itself (Ogg's packets, put together), or 0
 	int wav_bits;           # WAV: bits a sample, 32 being float if wav_float
 	bln wav_float;
@@ -115,6 +117,9 @@ struct.MdMedia
 			;;
 			elif codec is MdMedia.CODEC_AAC
 				call n is DecodeAac: p;
+			;;
+			elif codec is MdMedia.CODEC_OPUS
+				call n is DecodeOpus: p;
 			;;
 			# what's dropped at the start, and past the end
 			int drop: 0;
@@ -184,6 +189,18 @@ struct.MdMedia
 		call Mem.Copy: addr pcm as ptr<u8> (addr aac.pcm) as ptr<u8> (n * 4) as u32;
 	[end: n]
 
+	[DecodeOpus: ptr<MdPacket> p: 0;]
+		if opus is 0 return 0;
+		int n: (opus.Decode: data + p.pos p.size as int);
+		if n <= 0
+			# (a damaged packet: silence as long as it says it is, so what's after it stays in time)
+			n is (MdOpus.Samples: data + p.pos p.size);
+			call Mem.Fill: addr pcm as ptr<u8> 0 (n * 4) as u32;
+			return n;
+		;;
+		call Mem.Copy: addr pcm as ptr<u8> (addr opus.pcm) as ptr<u8> (n * 4) as u32;
+	[end: n]
+
 	[DecodePcm: ptr<MdPacket> p: 0;]
 		int n: (p.size / wav_block as u32) as int;
 		if n > 2304
@@ -204,7 +221,8 @@ struct.MdMedia
 	[end: n]
 
 	# To (about) the given time: the next ReadAudio starts at the packet that holds it. (MP3 decodes two
-	# frames before it and drops them, so its reservoir and filters are as they'd have been.)
+	# frames before it and drops them, so its reservoir and filters are as they'd have been; Opus,
+	# from a clean start, the 80 ms before it, as RFC 7845 4.6 says.)
 	[SeekAudio: i64 us: 0;]
 		if packet_count is 0 or rate < 1 return;
 		u32 k: 0;
@@ -216,6 +234,17 @@ struct.MdMedia
 			k++;
 		;;
 		u32 from: k;
+		if codec is MdMedia.CODEC_OPUS and opus is not 0
+			call opus.Reset;
+			ptr<MdPacket> pt: packets + k * sizeof MdPacket;
+			while from > 0
+				ptr<MdPacket> pp: packets + from * sizeof MdPacket;
+				if pt.us - pp.us >= 80000
+					break;
+				;;
+				from--;
+			;;
+		;;
 		if codec is MdMedia.CODEC_MP3 and mp3 is not 0
 			call mp3.Reset;
 			if from >= 2
@@ -321,7 +350,7 @@ phi.MdMedia:Library
 	# whether medialib decodes a codec (a container's track of one it doesn't is passed over)
 	[Decodes: int codec: 0;]
 		if any_codec return codec is not CODEC_NONE;
-	[end: codec is CODEC_MP3 or codec is CODEC_PCM or codec is CODEC_VP8 or codec is CODEC_VORBIS or codec is CODEC_AAC or codec is CODEC_H264 or codec is CODEC_AV1]
+	[end: codec is CODEC_MP3 or codec is CODEC_PCM or codec is CODEC_VP8 or codec is CODEC_VORBIS or codec is CODEC_AAC or codec is CODEC_H264 or codec is CODEC_OPUS or codec is CODEC_AV1]
 
 	# Vorbis's three headers, Xiph-laced as Matroska and MP4 keep them (a count less one, then all
 	# but the last's sizes as runs of 255 and the rest): a decoder set up from them, or 0
@@ -388,7 +417,62 @@ phi.MdMedia:Library
 				m.channels is m.vorbis.channels;
 			;;
 		;;
+		if m.has_audio and m.codec is CODEC_OPUS
+			if not (OpenOpus: m)
+				error is MdOpus.error;
+				m.has_audio is false;
+				call MdOpus.Free: m.opus;
+				m.opus is 0;
+			;;
+		;;
 	[end: m]
+
+	# Opus's decoder, from the header the container keeps (WebM's OpusHead, MP4's dOps; Ogg's made
+	# it already), and its packets' times worked out from their lengths: from the start of what's
+	# decoded, pre-skip and all, as MP3's are. What's dropped from the start is the container's (MP4's
+	# edit, WebM's CodecDelay) or else the header's pre-skip; how long it plays, the container's
+	# (Ogg's last granule position, MP4's edit) or else every packet less the pre-skip and WebM's
+	# DiscardPadding at the end.
+	[OpenOpus: ptr<MdMedia> m: 0; : bln]
+		if m.opus is 0
+			m.opus is (MdOpus.New);
+			if m.opus is 0
+				MdOpus.error is 'out of memory';
+				return false;
+			;;
+			bln ok: false;
+			if m.format is MP4
+				ok is (m.opus.Dops: m.a_priv m.a_priv_len as int);
+			;;
+			else
+				ok is (m.opus.Head: m.a_priv m.a_priv_len as int);
+			;;
+			if not ok return false;
+		;;
+		m.rate is 48000;
+		m.channels is m.opus.channels;
+		i64 raw: 0;
+		while u32 k: 0; k < m.packet_count; k++;
+			ptr<MdPacket> p: m.packets + k * sizeof MdPacket;
+			# (rounded up, so the time back in samples is the same number)
+			p.us is (raw * 1000000 + 47999) / 48000;
+			raw++ (MdOpus.Samples: m.data + p.pos p.size) as i64;
+		;;
+		if m.skip <= 0
+			m.skip is m.opus.pre_skip as i64;
+			if m.a_delay_us > 0
+				m.skip is m.a_delay_us * 48000 / 1000000;
+			;;
+			m.lead is m.skip;
+		;;
+		if m.total < 0
+			m.total is raw - m.skip - m.a_trim_ns * 48 / 1000000;
+			if m.total < 0
+				m.total is 0;
+			;;
+		;;
+		m.duration_us is m.total * 1000000 / 48000;
+	[end: true]
 
 	[OpenInner: ptr<u8> data: 0; u32 length: 0;]
 		call MdMp3Math.Start;
@@ -451,6 +535,9 @@ phi.MdMedia:Library
 		;;
 		if m.aac is not 0
 			call MdAac.Free: m.aac;
+		;;
+		if m.opus is not 0
+			call MdOpus.Free: m.opus;
 		;;
 		if m.own is not 0
 			free m.own;
