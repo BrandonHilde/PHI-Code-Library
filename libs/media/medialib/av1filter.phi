@@ -161,9 +161,22 @@ phi.MdAv1Filter:Library
 		int prevCol: col - (dx << subX);
 		int ms: d.MiStride;
 		int mi: row * ms + col;
-		int MiSize: d.MiSizes:mi;
 		int txSz: d.LoopfilterTxSizes:((plane * d.MiRowsAlloc + (row >> subY)) * ms + (col >> subX));
-		if MiSize >= MdAv1Tables.BLOCK_SIZES or txSz >= MdAv1Tables.TX_SIZES_ALL
+		if txSz >= MdAv1Tables.TX_SIZES_ALL
+			throw 'AV1: a block the loop filter meets is damaged';
+		;;
+		# applyFilter needs a transform's edge first (sizes are powers of two: x % size is x & (size - 1));
+		# most places aren't one, and nothing else here has an effect then
+		bln isTxEdge: false;
+		if pass is 0
+			isTxEdge is ((xP & (MdAv1Tables.Tx_Width:txSz - 1)) is 0);
+		;;
+		else
+			isTxEdge is ((yP & (MdAv1Tables.Tx_Height:txSz - 1)) is 0);
+		;;
+		if not isTxEdge return;
+		int MiSize: d.MiSizes:mi;
+		if MiSize >= MdAv1Tables.BLOCK_SIZES
 			throw 'AV1: a block the loop filter meets is damaged';
 		;;
 		int planeSize: MdAv1Tables.Subsampled_Size:((MiSize * 2 + subX) * 2 + subY);
@@ -176,22 +189,16 @@ phi.MdAv1Filter:Library
 		if prevTxSz >= MdAv1Tables.TX_SIZES_ALL
 			throw 'AV1: a block the loop filter meets is damaged';
 		;;
-		# (sizes are powers of two: x % size is x & (size - 1))
 		bln isBlockEdge: false;
-		bln isTxEdge: false;
 		int baseSize: 0;
 		if pass is 0
 			isBlockEdge is ((xP & (MdAv1Tables.Block_Width:planeSize - 1)) is 0);
-			isTxEdge is ((xP & (MdAv1Tables.Tx_Width:txSz - 1)) is 0);
 			baseSize is (MdAv1M.Min: MdAv1Tables.Tx_Width:prevTxSz MdAv1Tables.Tx_Width:txSz);
 		;;
 		else
 			isBlockEdge is ((yP & (MdAv1Tables.Block_Height:planeSize - 1)) is 0);
-			isTxEdge is ((yP & (MdAv1Tables.Tx_Height:txSz - 1)) is 0);
 			baseSize is (MdAv1M.Min: MdAv1Tables.Tx_Height:prevTxSz MdAv1Tables.Tx_Height:txSz);
 		;;
-		# applyFilter: nothing else here has an effect when it's 0
-		if not isTxEdge return;
 		if not isBlockEdge and skip is not 0 and not isIntra return;
 		# the filter size process (7.14.3)
 		int filterSize: (MdAv1M.Min: 16 baseSize);
