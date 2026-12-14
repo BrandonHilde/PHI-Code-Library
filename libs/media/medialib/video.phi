@@ -179,6 +179,14 @@ struct.MdVideo
 			call vp8.ToArgb: pixels;
 			return;
 		;;
+		call ArgbReady;
+		call ArgbRows: pixels 0 h;
+	[end]
+
+	# ToArgb in parts, for a program that converts a big picture on several threads: ArgbReady once
+	# (the tables for the stream's colours), then ArgbRows for any rows row0 to row1 - 1, at once on any
+	# threads (each writes only its own rows of pixels). Not for VP8 (ToArgb does that whole).
+	[ArgbReady]
 		# BT.709 when the stream says so, or for HD when it doesn't say; else BT.601
 		int matrix: 2;
 		bln full: false;
@@ -202,6 +210,9 @@ struct.MdVideo
 			call MakeTables: hd full;
 			table_kind is kind;
 		;;
+	[end]
+
+	[ArgbRows: ptr<u32> pixels: 0; int row0: 0; int row1: 0;]
 		# Each pair of pixels across shares a U and a V, so what those add to red, green and blue
 		# is worked out once for the two; and a sum is kept to 0..255 by a table, not by tests.
 		ptr<int> py: addr ty;
@@ -211,8 +222,14 @@ struct.MdVideo
 		ptr<int> pbu: addr tbu;
 		ptr<u8> cl: (addr clip) + 384;
 		int pairs: w >> 1;
+		if row0 < 0
+			row0 is 0;
+		;;
+		if row1 > h
+			row1 is h;
+		;;
 		unsafe
-			while int y: 0; y < h; y++;
+			while int y: row0; y < row1; y++;
 				ptr<u8> yr: out_y + y * ys;
 				ptr<u8> ur: out_u + (y >> 1) * uvs;
 				ptr<u8> vr: out_v + (y >> 1) * uvs;
