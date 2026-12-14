@@ -38,6 +38,7 @@ call MdMedia.Close: m;
 | WAV | PCM 8, 16, 24, 32 bits, float | made by the test | as made |
 | WebM (Matroska) | VP8 video | libvpx, through Brave's WebCodecs, `tools/media/vp8_reference.py` | MDN's `flower.webm` (960x540, 150 frames): every frame's Y, U and V the same to the bit |
 | MP4 | H.264 video (High profile and below: 8-bit 4:2:0 frames, CABAC and CAVLC, I, P and B with B pyramids, direct prediction spatial and temporal, weighted prediction explicit and implicit, 8x8 transforms, scaling matrices, long-term references) | Brave's WebCodecs, `tools/media/h264_reference.py` | MDN's `flower.mp4` (960x540, 150 frames, High 3.1, 8 references): every frame's Y, U and V the same to the bit, in the order shown (2026-11-23) |
+| WebM, MP4 | AV1 video (Main profile: 8-bit 4:2:0 and monochrome; every tool of the specification's decoding process: all intra modes with palettes, filter intra and chroma from luma; every transform; inter frames with compound, wedge and difference masks, inter-intra, OBMC, warped and global motion, scaled references, reference motion vectors; segmentation; deblocking, CDEF, loop restoration and superres; tiles; 64x64 and 128x128 superblocks) | dav1d (VideoLAN's), through ffmpeg, `tools/media/av1_reference.py`, which can check libaom (AOM's own) agrees | Streams made by libaom, SVT-AV1 and rav1e from `flower.mp4` (2026-12-14): every picture the same to the bit (`test_av1`'s nine, and six of 30 to 60 pictures while developing); a 3840x2160 YouTube stream (23.976 frames a second, 32 tiles), 79 pictures at two places in it, every one dav1d's |
 | WebM, Ogg | Vorbis | Brave's WebCodecs (`tools/media/audio_reference.py`) | Commons recordings: every sample within 1 (11025 and 22050 Hz mono; 44100 Hz stereo piano, 45 s: 80.6 dB) or 4 (48000 Hz stereo, 74 dB) |
 | MP4, M4A | AAC Low Complexity | Apple's decoder | Apple-encoded music (128 kbit/s stereo and 32 kbit/s mono): 79 and 81 dB, within 6 and 3, gapless (iTunes's iTunSMPB); a made clip of attacks and hiss (64 kbit/s, short windows, TNS): 76 dB, within 18 in one frame of attacks |
 | Ogg, WebM, MP4 | Opus: SILK, CELT and hybrid, every bandwidth, frame length (2.5 to 60 ms) and packet code (0 to 3), mono and stereo, changes of mode (with their redundant CELT frames); channel mapping family 1 (up to 8 channels, several streams) mixed to two | libopus 1.5.2 (ffmpeg's `-c:a libopus`), `tools/media/make_opus_test.py` | Files made by libopus's encoder (2026-12-14): SILK (narrow, medium and wide band; 10 to 60 ms; mono and stereo; in-band FEC data; a stream switching between all of them) the same to the bit; hybrid 97 to 98 dB, within 1; CELT 80 to 83 dB, within 2 (libopus's float build is the reference: against its float output before rounding, 87 to 89 dB); streams changing between hybrid and CELT 84 and 88 dB; 5.1 mixed to two 79 dB; every length the reference's (pre-skip, and the end by Ogg's granule position, WebM's DiscardPadding or MP4's edit) |
@@ -62,7 +63,16 @@ hardware encoder at 320x240, 1280x720 and 250x150, and at a low bitrate. Not che
 transforms, scaling matrices, long-term references, several slices to a picture (the encoders at hand
 make none of these).
 
-Not yet: VP9, AV1, FLAC; H.264's interlacing (fields, MBAFF), 4:2:2, 4:4:4 and more than 8 bits,
+AV1 is the specification's decoding process written in PHI: its syntax drafted from the
+specification's syntax tables by a script (`av1syntax.phi`), its tables read from its source by
+`tools/media/av1_tables.py`. A decoder does its work on one thread, or, when the program gives it
+threads (`run_jobs`, below), a frame's tiles at once (each by a copy of the decoder) and the loop
+filter and motion field in bands: the target stream's 4K pictures take 37 ms each with 15 threads
+of a Core Ultra 9 185H (2026-12-14: 23.976 frames a second needs 41.7), 227 ms on one. PHI Media
+plays it in real time so, making each picture BGRA on the same threads (`ArgbRows`).
+
+Not yet: VP9, FLAC; AV1's High and Professional profiles (10 and 12 bits, 4:2:2 and 4:4:4), film
+grain, and its large scale tiles and spatial layers; H.264's interlacing (fields, MBAFF), 4:2:2, 4:4:4 and more than 8 bits,
 and Baseline's slice groups (FMO); HE-AAC's SBR and PS (it plays its core, at half its rate).
 
 Fragmented MP4 (`MdSource`, for Media Source Extensions): `test_media` appends `flower.mp4` made
@@ -93,12 +103,13 @@ after a `Reset`. A fragmented MP4 kept as one file opens with `MdSource.OpenFile
 | `MdVp8.New` → / `MdVp8.Free: d` | A VP8 decoder, which keeps the frames a stream's next frames are made from |
 | `d.Decode: frame length` → | 1: a picture (`d.out_y`, `out_u`, `out_v`, rows `d.ys` and `d.uvs` apart, `d.w` by `d.h`); 0: a frame not to show; -1: `MdVp8.error` says why |
 | `d.ToArgb: pixels` | The picture as `0xAARRGGBB` (BT.601, as libwebp converts) |
-| `MdVideo.Open: m` → / `MdVideo.Free: v` | A decoder for `m`'s video, whatever its codec (VP8, H.264), or 0 (`MdMedia.error`) |
+| `MdVideo.Open: m` → / `MdVideo.Free: v` | A decoder for `m`'s video, whatever its codec (VP8, H.264, AV1), or 0 (`MdMedia.error`) |
 | `v.Decode: packet` → | A packet of `m.vpackets`, in order: how many pictures are ready, or -1, or `MdVideo.AGAIN`: the packet's of another setup than the last (a Media Source that changed quality) and pictures of the one before are still to take; take them and give it again |
 | `v.Setup: avcc n` → | Another setup for the packets from now on, for a caller that has no `m.v_setups` (a decoder fed copies of packets on another thread): false while pictures of the one before are still to take |
 | `v.Peek` → / `v.Take` → | Whether a picture is ready (shown at `v.ahead_us`); taking it: `v.out_y`, `out_u`, `out_v`, rows `v.ys` and `v.uvs` apart, `v.w` by `v.h`, shown at `v.us`, good until the next `Decode`. Pictures come in the order they're shown |
 | `v.Flush` / `v.Reset` | After the last packet (what the decoder holds back is ready) / before a seek (it goes on from a key frame; a stream that stopped at a packet it couldn't decode starts again too) |
 | `v.ToArgb: pixels` | The picture taken as `0xAARRGGBB`, by the stream's colours (BT.709 or BT.601, video or full range) |
+| `v.ArgbReady` / `v.ArgbRows: pixels row0 row1` | `ToArgb` in parts, for a big picture made BGRA on several threads: `ArgbReady` once, then `ArgbRows` for any band of rows, at once on any threads (each writes only its rows). Not for VP8 |
 | `MdSource.Media` → | An `MdMedia` for Media Source: nothing in it until its sources have had bytes. Its packets are in a store that grows (`m.data` moves: keep places, not pointers); `m.achanged` and `m.vchanged` are the first sound and video packets put in or taken out since a player last set them to `0xFFFFFFFF`, and `m.vsetup` goes up when the video's setup changes |
 | `MdSource.New: m` → / `MdSource.Free: s` | One source of `m`'s bytes (a SourceBuffer): fragmented MP4 |
 | `MdSource.OpenFile: bytes length` → | A media file opened whichever way it's laid out: `MdMedia.Open`, or for a fragmented MP4 (what a Media Source was given, kept as one file; a DASH download) an `MdMedia` the whole file was appended to (its bytes copied) |
@@ -111,6 +122,10 @@ after a `Reset`. A fragmented MP4 kept as one file opens with `MdSource.OpenFile
 
 | `MdVorbis.New` → / `d.Header: packet length` → / `d.Decode: packet length` → | A Vorbis decoder by itself: its three headers, then audio packets into `d.pcm` |
 | `MdAac.New` → / `d.Config: asc length` → / `d.Decode: block length` → | An AAC decoder by itself: its AudioSpecificConfig, then raw data blocks into `d.pcm` (1024 frames) |
+| `MdAv1Dec.New` → / `MdAv1Dec.Free: d` | An AV1 decoder by itself (a `ptr<MdAv1>`) |
+| `MdAv1Dec.Configure: d av1c length` → / `MdAv1Dec.Decode: d sample length us` → | Its setup (an av1C's, from MP4 or WebM: the sequence header), then a temporal unit's OBUs: the pictures ready, or -1 (`MdAv1Dec.error`) |
+| `MdAv1Dec.Take: d` → / `MdAv1Dec.Reset: d` | The next picture shown: `d.out_y`, `out_u`, `out_v`, rows `d.ys` and `d.uvs` apart, `d.w` by `d.h`, at `d.out_us` (good until the next `Take` or `Decode`) / before a seek (decoding goes on from a key frame) |
+| `d.run_jobs` | The program's threads, if it gives them: a `method<ptr<u8> int>` that calls `MdAv1Dec.Job: ctx i` for every `i` below `n`, on any threads at once, and returns when all are done. With it, tiles, the loop filter and the motion field are done at once; without it (0), all on the caller's thread. `MdVideo`'s decoder is `v.av1` |
 | `MdOpus.New` → / `MdOpus.Free: d` | An Opus decoder by itself (every stream of a file: SILK's, CELT's and the state between packets) |
 | `d.Head: opushead length` → / `d.Dops: dops length` → | Its setup, from an OpusHead (RFC 7845: Ogg's first packet, Matroska's CodecPrivate) or an MP4's `dOps`: false, with `MdOpus.error`, for one it can't play (channel mapping families other than 0 and 1). Then `d.channels`, `d.pre_skip` (48 kHz samples to drop from the start), `d.gain`, `d.family`, `d.streams` |
 | `d.Decode: packet length` → | A packet: frames (to 5760, 120 ms) of left and right into `d.pcm`, at 48 kHz, or -1 (`MdOpus.error`). Mono is given as both sides; more than two channels are mixed to two |
@@ -119,7 +134,7 @@ after a `Reset`. A fragmented MP4 kept as one file opens with `MdSource.OpenFile
 Everything else (`MdMp3Math`, `MdMp3Tables`, `MdMp3Bands`, `MdWebm`, `MdOgg`, `MdMp4`, `MdMdct`,
 `MdVp8Tables`, `MdVp8Bool`, `MdVp8Frame`, `MdVp8Mb`, `MdVorbisTables`, `MdVorbisBook`, `MdVorbisFloor`,
 `MdVorbisResidue`, `MdVorbisMapping`, `MdAacTables`, `MdOpusStream`, `MdOpusRange`, `MdOpusSilk`,
-`MdOpusCelt` and the rest of `MdOpus*`, `MdH264Tables`, `MdH264Bits`, `MdH264Cabac`,
+`MdOpusCelt` and the rest of `MdOpus*`, `MdAv1` (the decoder's state) and the rest of `MdAv1*`, `MdH264Tables`, `MdH264Bits`, `MdH264Cabac`,
 `MdH264Sps`, `MdH264Pps`, `MdH264Pic`, `MdH264Rec`, `MdH264Loop`, `MdH264Cavlc`) is how it works, and
 may change.
 
@@ -139,6 +154,12 @@ may change.
   contexts, ranges and states, the scans, normAdjust, the loop filter's alpha, beta and tc0, the
   default scaling lists) from openh264 (Cisco, BSD 2-clause) by `tools/media/h264_tables.py`, which
   checks each against values the standard gives.
+- AV1: the AV1 Bitstream & Decoding Process Specification (AOMedia, its source at
+  github.com/AOMediaCodec/av1-spec): the syntax drafted from its syntax tables by a script and then
+  finished by hand, the processes written from its text, its tables read by
+  `tools/media/av1_tables.py` (each checked against its dimensions; the default CDFs against
+  dav1d's, nothing taken from dav1d). The test streams are made here from `flower.mp4`, their
+  pictures by dav1d (`tools/media/av1_reference.py`).
 - Opus: libopus's decoder (github.com/xiph/opus, BSD 3-clause), its fixed-point build ported to
   PHI: `opussilk.phi` from `silk/` (the same code libopus's float build decodes SILK with, so its
   samples are libopus's to the bit), `opuscelt.phi` from `celt/` (its 24-bit build, ENABLE_RES24,
