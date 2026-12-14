@@ -1,0 +1,1526 @@
+# Opus's SILK decoder (RFC 6716, 4.2): the linear-prediction speech layer, a 10 or 20 ms frame at a
+# time, at 8, 12 or 16 kHz, resampled to 48 kHz. Ported from libopus's fixed-point decoder (silk/,
+# BSD 3-clause; THIRD_PARTY.md), which every libopus build uses, so its samples are libopus's to the bit.
+#
+# A frame is side information (signal type, gains, the LPC filter as quantized NLSFs, for voiced
+# frames pitch lags and long-term prediction filters, a seed) and an excitation coded as pulses in
+# blocks of 16 (shell coded, with extra low bits and signs). The decoder rebuilds the excitation,
+# runs it through the long-term (pitch) and short-term (LPC) filters, and scales it by the gains.
+# Stereo is coded as mid and side with a predictor from mid to side, turned back into left and right.
+#
+#   MdOpusSilk s;                      # (zeroed, as `new` gives it)
+#   call s.Init;
+#   int n: (s.Decode: rd true 2 1 16000 20 pcm);   # the frame's samples at 48 kHz, 16-bit << 8
+#
+# Only what normal decoding needs: lost-packet concealment (PLC), comfort noise and decoding the
+# redundant (LBRR) copies aren't here; the LBRR data in a packet is read past.
+
+use memory.mem;
+use medialib.opusrange;
+use medialib.opussilktables;
+
+# silk_resampler, from the frame's rate to 48 kHz: 2x upsampling by allpass filters, then an 8-tap
+# FIR interpolator (its IIR_FIR method, the only one 8, 12 and 16 kHz to 48 kHz use). No pointers in
+# it, so it can be copied whole (a channel taking another's state).
+struct.MdOpusSilkResampler
+{
+	int sIIR[6];
+	i16 sFIR[8];
+	i16 delayBuf[16];
+	i16 buf[336];
+	int batchSize;
+	int invRatio_Q16;
+	int Fs_in_kHz;
+	int Fs_out_kHz;
+	int inputDelay;
+
+	[Init: int fs_in: 16000; int fs_out: 48000;]
+		call Mem.Fill: self as ptr<u8> 0 sizeof MdOpusSilkResampler;
+		# (delay_matrix_dec's, to 48 kHz)
+		inputDelay is 7;
+		if fs_in is 8000
+			inputDelay is 0;
+		;;
+		elif fs_in is 12000
+			inputDelay is 4;
+		;;
+		Fs_in_kHz is fs_in / 1000;
+		Fs_out_kHz is fs_out / 1000;
+		batchSize is Fs_in_kHz * 10;
+		invRatio_Q16 is ((fs_in << 15) / fs_out) << 2;
+		int guard: 0;
+		while guard < 1000
+			guard++;
+			int got: (((invRatio_Q16 as i64) * fs_out) >> 16) as int;
+			if got >= fs_in << 1
+				break;
+			;;
+			invRatio_Q16++;
+		;;
+	[end]
+
+	# inLen samples (at least 1 ms of them) to inLen * 48 / Fs_in_kHz
+	[Run: ptr<i16> dst: 0; ptr<i16> src: 0; int inLen: 0;]
+		int nSamples: Fs_in_kHz - inputDelay;
+		ptr<i16> db: addr delayBuf;
+		call Mem.Copy: (db + inputDelay * 2) as ptr<u8> src as ptr<u8> (nSamples * 2) as u32;
+		call IirFir: dst db Fs_in_kHz;
+		call IirFir: dst + Fs_out_kHz * 2 src + nSamples * 2 inLen - Fs_in_kHz;
+		call Mem.Copy: db as ptr<u8> (src + (inLen - inputDelay) * 2) as ptr<u8> (inputDelay * 2) as u32;
+	[end]
+
+	[IirFir: ptr<i16> dst: 0; ptr<i16> src: 0; int len: 0;]
+		ptr<i16> b: addr buf;
+		ptr<i16> fir: MdOpusSilkTables.resampler_frac_FIR_12;
+		call Mem.Copy: b as ptr<u8> (addr sFIR) as ptr<u8> 16;
+		int incr: invRatio_Q16;
+		int n: 0;
+		int guard: 0;
+		while guard < 1000
+			guard++;
+			n is len;
+			if n > batchSize
+				n is batchSize;
+			;;
+			call Up2: b + 16 src n;
+			int max_index: n << 17;
+			int index: 0;
+			while index < max_index
+				int ti: ((index & 0xFFFF) * 12) >> 16;
+				ptr<i16> bp: b + (index >> 16) * 2;
+				ptr<i16> f1: fir + ti * 8;
+				ptr<i16> f2: fir + (11 - ti) * 8;
+				int r: bp:0 * f1:0 + bp:1 * f1:1 + bp:2 * f1:2 + bp:3 * f1:3 + bp:4 * f2:3 + bp:5 * f2:2 + bp:6 * f2:1 + bp:7 * f2:0;
+				r is ((r >> 14) + 1) >> 1;
+				if r > 32767
+					r is 32767;
+				;;
+				elif r < -32768
+					r is -32768;
+				;;
+				dst:0 is r as i16;
+				dst is dst + 2;
+				index++ incr;
+			;;
+			src is src + n * 2;
+			len is len - n;
+			if len <= 0
+				break;
+			;;
+			call Mem.Copy: b as ptr<u8> (b + n * 4) as ptr<u8> 16;
+		;;
+		call Mem.Copy: (addr sFIR) as ptr<u8> (b + n * 4) as ptr<u8> 16;
+	[end]
+
+	# silk_resampler_private_up2_HQ: len samples to 2 * len
+	[Up2: ptr<i16> dst: 0; ptr<i16> src: 0; int len: 0;]
+		ptr<int> s: addr sIIR;
+		int a0: MdOpusSilkTables.resampler_up2_hq_0:0;
+		int a1: MdOpusSilkTables.resampler_up2_hq_0:1;
+		int a2: MdOpusSilkTables.resampler_up2_hq_0:2;
+		int b0: MdOpusSilkTables.resampler_up2_hq_1:0;
+		int b1: MdOpusSilkTables.resampler_up2_hq_1:1;
+		int b2: MdOpusSilkTables.resampler_up2_hq_1:2;
+		while int k: 0; k < len; k++;
+			int in32: (src:k as int) << 10;
+			int y: in32 - s:0;
+			int x: (((y as i64) * a0) >> 16) as int;
+			int o1: s:0 + x;
+			s:0 is in32 + x;
+			y is o1 - s:1;
+			x is (((y as i64) * a1) >> 16) as int;
+			int o2: s:1 + x;
+			s:1 is o1 + x;
+			y is o2 - s:2;
+			x is y + ((((y as i64) * a2) >> 16) as int);
+			o1 is s:2 + x;
+			s:2 is o2 + x;
+			int v: ((o1 >> 9) + 1) >> 1;
+			if v > 32767
+				v is 32767;
+			;;
+			elif v < -32768
+				v is -32768;
+			;;
+			dst:(2 * k) is v as i16;
+			y is in32 - s:3;
+			x is (((y as i64) * b0) >> 16) as int;
+			o1 is s:3 + x;
+			s:3 is in32 + x;
+			y is o1 - s:4;
+			x is (((y as i64) * b1) >> 16) as int;
+			o2 is s:4 + x;
+			s:4 is o1 + x;
+			y is o2 - s:5;
+			x is y + ((((y as i64) * b2) >> 16) as int);
+			o1 is s:5 + x;
+			s:5 is o2 + x;
+			v is ((o1 >> 9) + 1) >> 1;
+			if v > 32767
+				v is 32767;
+			;;
+			elif v < -32768
+				v is -32768;
+			;;
+			dst:(2 * k + 1) is v as i16;
+		;;
+	[end]
+}
+
+# One channel's decoder (silk_decoder_state, with its frame's silk_decoder_control and the scratch
+# buffers libopus keeps on its stack).
+struct.MdOpusSilkChannel
+{
+	int prev_gain_Q16;
+	int exc_Q14[320];
+	int sLPC_Q14_buf[16];
+	i16 outBuf[480];
+	int lagPrev;
+	int LastGainIndex;
+	int fs_kHz;
+	int fs_API_hz;
+	int nb_subfr;
+	int frame_length;
+	int subfr_length;
+	int ltp_mem_length;
+	int LPC_order;
+	i16 prevNLSF_Q15[16];
+	int first_frame_after_reset;
+	ptr<u8> pitch_lag_low_bits_iCDF;
+	ptr<u8> pitch_contour_iCDF;
+	bln wb;                     # the NLSF codebook: wideband's (16 kHz) or narrow and medium band's
+	int nFramesDecoded;
+	int nFramesPerPacket;
+	int ec_prevSignalType;
+	int ec_prevLagIndex;
+	int VAD_flags[3];
+	int LBRR_flag;
+	int LBRR_flags[3];
+	MdOpusSilkResampler resampler;
+	int prevSignalType;
+	# the frame's indices (SideInfoIndices)
+	int GainsIndices[4];
+	int LTPIndex[4];
+	int NLSFIndices[17];
+	int lagIndex;
+	int contourIndex;
+	int signalType;
+	int quantOffsetType;
+	int NLSFInterpCoef_Q2;
+	int PERIndex;
+	int LTP_scaleIndex;
+	int Seed;
+	# the frame's parameters (silk_decoder_control)
+	int pitchL[4];
+	int Gains_Q16[4];
+	i16 PredCoef_Q12[32];       # two filters of 16: the first half's and the second's
+	i16 LTPCoef_Q14[20];
+	int LTP_scale_Q14;
+	# scratch
+	i16 pulses[336];
+	i16 sLTP[320];
+	int sLTP_Q15[640];
+	int res_Q14[80];
+	int sLPC_Q14[96];
+
+	# silk_init_decoder and silk_reset_decoder (everything but the PLC's and CNG's state, which aren't kept)
+	[Reset]
+		call Mem.Fill: self as ptr<u8> 0 sizeof MdOpusSilkChannel;
+		first_frame_after_reset is 1;
+		prev_gain_Q16 is 65536;
+	[end]
+
+	# silk_decoder_set_fs (the API rate is always 48 kHz)
+	[SetFs: int fs: 16;]
+		subfr_length is 5 * fs;
+		int flen: nb_subfr * subfr_length;
+		if fs_kHz is not fs or fs_API_hz is not 48000
+			call resampler.Init: fs * 1000 48000;
+			fs_API_hz is 48000;
+		;;
+		if fs_kHz is not fs or flen is not frame_length
+			if fs is 8
+				if nb_subfr is 4
+					pitch_contour_iCDF is MdOpusSilkTables.pitch_contour_NB_iCDF;
+				;;
+				else
+					pitch_contour_iCDF is MdOpusSilkTables.pitch_contour_10_ms_NB_iCDF;
+				;;
+			;;
+			else
+				if nb_subfr is 4
+					pitch_contour_iCDF is MdOpusSilkTables.pitch_contour_iCDF;
+				;;
+				else
+					pitch_contour_iCDF is MdOpusSilkTables.pitch_contour_10_ms_iCDF;
+				;;
+			;;
+			if fs_kHz is not fs
+				ltp_mem_length is 20 * fs;
+				if fs is 16
+					LPC_order is 16;
+					wb is true;
+					pitch_lag_low_bits_iCDF is MdOpusSilkTables.uniform8_iCDF;
+				;;
+				else
+					LPC_order is 10;
+					wb is false;
+					pitch_lag_low_bits_iCDF is MdOpusSilkTables.uniform4_iCDF;
+					if fs is 12
+						pitch_lag_low_bits_iCDF is MdOpusSilkTables.uniform6_iCDF;
+					;;
+				;;
+				first_frame_after_reset is 1;
+				lagPrev is 100;
+				LastGainIndex is 10;
+				prevSignalType is 0;
+				call Mem.Fill: (addr outBuf) as ptr<u8> 0 sizeof outBuf;
+				call Mem.Fill: (addr sLPC_Q14_buf) as ptr<u8> 0 sizeof sLPC_Q14_buf;
+			;;
+			fs_kHz is fs;
+			frame_length is flen;
+		;;
+	[end]
+
+	# silk_decode_frame (no loss): the frame's samples at fs_kHz into pout; how many
+	[DecodeFrame: ptr<MdOpusRange> rd: 0; ptr<i16> pout: 0; int cond: 0;]
+		call DecodeIndices: rd nFramesDecoded false cond;
+		call DecodePulses: rd addr pulses;
+		call DecodeParameters: cond;
+		call DecodeCore: pout;
+		int mv_len: ltp_mem_length - frame_length;
+		ptr<i16> ob: addr outBuf;
+		call Mem.Move: ob as ptr<u8> (ob + frame_length * 2) as ptr<u8> (mv_len * 2) as u32;
+		call Mem.Copy: (ob + mv_len * 2) as ptr<u8> pout as ptr<u8> (frame_length * 2) as u32;
+		prevSignalType is signalType;
+		first_frame_after_reset is 0;
+		lagPrev is pitchL:(nb_subfr - 1);
+	[end: frame_length]
+
+	# silk_decode_indices
+	[DecodeIndices: ptr<MdOpusRange> rd: 0; int frame_index: 0; bln lbrr: false; int cond: 0;]
+		int ix: 0;
+		if lbrr or VAD_flags:frame_index is not 0
+			ix is (rd.Icdf: MdOpusSilkTables.type_offset_VAD_iCDF 8) + 2;
+		;;
+		else
+			ix is (rd.Icdf: MdOpusSilkTables.type_offset_no_VAD_iCDF 8);
+		;;
+		signalType is ix >> 1;
+		quantOffsetType is ix & 1;
+		# gains
+		if cond is 2
+			GainsIndices:0 is (rd.Icdf: MdOpusSilkTables.delta_gain_iCDF 8);
+		;;
+		else
+			ptr<u8> gt: MdOpusSilkTables.gain_iCDF;
+			GainsIndices:0 is (rd.Icdf: gt + signalType * 8 8) << 3;
+			GainsIndices:0 is GainsIndices:0 + (rd.Icdf: MdOpusSilkTables.uniform8_iCDF 8);
+		;;
+		while int i: 1; i < nb_subfr; i++;
+			GainsIndices:i is (rd.Icdf: MdOpusSilkTables.delta_gain_iCDF 8);
+		;;
+		# the NLSFs
+		ptr<u8> cb1: MdOpusSilkTables.NLSF_CB1_iCDF_NB_MB;
+		ptr<u8> ec_icdf: MdOpusSilkTables.NLSF_CB2_iCDF_NB_MB;
+		if wb
+			cb1 is MdOpusSilkTables.NLSF_CB1_iCDF_WB;
+			ec_icdf is MdOpusSilkTables.NLSF_CB2_iCDF_WB;
+		;;
+		NLSFIndices:0 is (rd.Icdf: cb1 + (signalType >> 1) * 32 8);
+		int ec_ix[16];
+		int pred_Q8[16];
+		call Unpack: addr ec_ix addr pred_Q8 NLSFIndices:0;
+		while int i: 0; i < LPC_order; i++;
+			int v: (rd.Icdf: ec_icdf + ec_ix:i 8);
+			if v is 0
+				v is v - (rd.Icdf: MdOpusSilkTables.NLSF_EXT_iCDF 8);
+			;;
+			elif v is 8
+				v is v + (rd.Icdf: MdOpusSilkTables.NLSF_EXT_iCDF 8);
+			;;
+			NLSFIndices:(i + 1) is v - 4;
+		;;
+		if nb_subfr is 4
+			NLSFInterpCoef_Q2 is (rd.Icdf: MdOpusSilkTables.NLSF_interpolation_factor_iCDF 8);
+		;;
+		else
+			NLSFInterpCoef_Q2 is 4;
+		;;
+		if signalType is 2
+			# pitch lags
+			bln absolute: true;
+			if cond is 2 and ec_prevSignalType is 2
+				int delta: (rd.Icdf: MdOpusSilkTables.pitch_delta_iCDF 8);
+				if delta > 0
+					lagIndex is ec_prevLagIndex + delta - 9;
+					absolute is false;
+				;;
+			;;
+			if absolute
+				lagIndex is (rd.Icdf: MdOpusSilkTables.pitch_lag_iCDF 8) * (fs_kHz >> 1);
+				lagIndex is lagIndex + (rd.Icdf: pitch_lag_low_bits_iCDF 8);
+			;;
+			ec_prevLagIndex is lagIndex;
+			contourIndex is (rd.Icdf: pitch_contour_iCDF 8);
+			# long-term prediction gains
+			PERIndex is (rd.Icdf: MdOpusSilkTables.LTP_per_index_iCDF 8);
+			ptr<u8> lt: MdOpusSilkTables.LTP_gain_iCDF_0;
+			if PERIndex is 1
+				lt is MdOpusSilkTables.LTP_gain_iCDF_1;
+			;;
+			elif PERIndex is 2
+				lt is MdOpusSilkTables.LTP_gain_iCDF_2;
+			;;
+			while int k: 0; k < nb_subfr; k++;
+				LTPIndex:k is (rd.Icdf: lt 8);
+			;;
+			if cond is 0
+				LTP_scaleIndex is (rd.Icdf: MdOpusSilkTables.LTPscale_iCDF 8);
+			;;
+			else
+				LTP_scaleIndex is 0;
+			;;
+		;;
+		ec_prevSignalType is signalType;
+		Seed is (rd.Icdf: MdOpusSilkTables.uniform4_iCDF 8);
+	[end]
+
+	# silk_NLSF_unpack: each coefficient's entropy table (an offset into the CB2 iCDFs) and predictor
+	[Unpack: ptr<int> ec_ix: 0; ptr<int> pred: 0; int index: 0;]
+		ptr<u8> sel: MdOpusSilkTables.NLSF_CB2_SELECT_NB_MB;
+		ptr<u8> pt: MdOpusSilkTables.NLSF_PRED_NB_MB_Q8;
+		if wb
+			sel is MdOpusSilkTables.NLSF_CB2_SELECT_WB;
+			pt is MdOpusSilkTables.NLSF_PRED_WB_Q8;
+		;;
+		int order: LPC_order;
+		sel is sel + index * order / 2;
+		int i: 0;
+		while i < order
+			int entry: sel:(i / 2);
+			ec_ix:i is ((entry >> 1) & 7) * 9;
+			pred:i is pt:(i + (entry & 1) * (order - 1));
+			ec_ix:(i + 1) is ((entry >> 5) & 7) * 9;
+			pred:(i + 1) is pt:(i + ((entry >> 4) & 1) * (order - 1) + 1);
+			i++ 2;
+		;;
+	[end]
+
+	# silk_decode_pulses (with silk_shell_decoder and silk_decode_signs)
+	[DecodePulses: ptr<MdOpusRange> rd: 0; ptr<i16> pulses_out: 0;]
+		int sum_pulses[20];
+		int nLshifts[20];
+		int flen: frame_length;
+		ptr<u8> rl: MdOpusSilkTables.rate_levels_iCDF;
+		int rli: (rd.Icdf: rl + (signalType >> 1) * 9 8);
+		int iter: flen >> 4;
+		if iter * 16 < flen
+			iter++;
+		;;
+		ptr<u8> ppb: MdOpusSilkTables.pulses_per_block_iCDF;
+		ptr<u8> cdf: ppb + rli * 18;
+		while int i: 0; i < iter; i++;
+			nLshifts:i is 0;
+			sum_pulses:i is (rd.Icdf: cdf 8);
+			# (at 10 low bits the table moves on one, so 17 can't come again)
+			while sum_pulses:i is 17 and nLshifts:i < 10
+				nLshifts:i is nLshifts:i + 1;
+				int shift: 0;
+				if nLshifts:i is 10
+					shift is 1;
+				;;
+				sum_pulses:i is (rd.Icdf: ppb + 9 * 18 + shift 8);
+			;;
+		;;
+		while int i: 0; i < iter; i++;
+			ptr<i16> q: pulses_out + i * 32;
+			if sum_pulses:i > 0
+				call Shell: rd q sum_pulses:i;
+			;;
+			else
+				call Mem.Fill: q as ptr<u8> 0 32;
+			;;
+		;;
+		while int i: 0; i < iter; i++;
+			if nLshifts:i > 0
+				int nls: nLshifts:i;
+				ptr<i16> q: pulses_out + i * 32;
+				while int k: 0; k < 16; k++;
+					int abs_q: q:k;
+					while int j: 0; j < nls; j++;
+						abs_q is (abs_q << 1) + (rd.Icdf: MdOpusSilkTables.lsb_iCDF 8);
+					;;
+					q:k is abs_q as i16;
+				;;
+				sum_pulses:i is sum_pulses:i | (nls << 5);
+			;;
+		;;
+		# signs
+		ptr<u8> st: MdOpusSilkTables.sign_iCDF;
+		ptr<u8> sicdf: st + 7 * (quantOffsetType + (signalType << 1));
+		u8 icdf[2];
+		icdf:1 is 0;
+		int blocks: (flen + 8) >> 4;
+		while int i: 0; i < blocks; i++;
+			int p: sum_pulses:i;
+			if p > 0
+				int c: p & 0x1F;
+				if c > 6
+					c is 6;
+				;;
+				icdf:0 is sicdf:c;
+				ptr<i16> q: pulses_out + i * 32;
+				while int j: 0; j < 16; j++;
+					if q:j > 0
+						int sgn: ((rd.Icdf: addr icdf 8) << 1) - 1;
+						q:j is (q:j * sgn) as i16;
+					;;
+				;;
+			;;
+		;;
+	[end]
+
+	# silk_shell_decoder: 16 pulse counts from their total, splitting in halves
+	[Shell: ptr<MdOpusRange> rd: 0; ptr<i16> p0: 0; int p4: 0;]
+		ptr<u8> t0: MdOpusSilkTables.shell_code_table0;
+		ptr<u8> t1: MdOpusSilkTables.shell_code_table1;
+		ptr<u8> t2: MdOpusSilkTables.shell_code_table2;
+		ptr<u8> t3: MdOpusSilkTables.shell_code_table3;
+		int p3[2];
+		int p2[4];
+		int p1[8];
+		p3:0 is (Split: rd p4 t3);
+		p3:1 is p4 - p3:0;
+		p2:0 is (Split: rd p3:0 t2);
+		p2:1 is p3:0 - p2:0;
+		p1:0 is (Split: rd p2:0 t1);
+		p1:1 is p2:0 - p1:0;
+		call Pair: rd p0 p1:0 t0;
+		call Pair: rd p0 + 4 p1:1 t0;
+		p1:2 is (Split: rd p2:1 t1);
+		p1:3 is p2:1 - p1:2;
+		call Pair: rd p0 + 8 p1:2 t0;
+		call Pair: rd p0 + 12 p1:3 t0;
+		p2:2 is (Split: rd p3:1 t2);
+		p2:3 is p3:1 - p2:2;
+		p1:4 is (Split: rd p2:2 t1);
+		p1:5 is p2:2 - p1:4;
+		call Pair: rd p0 + 16 p1:4 t0;
+		call Pair: rd p0 + 20 p1:5 t0;
+		p1:6 is (Split: rd p2:3 t1);
+		p1:7 is p2:3 - p1:6;
+		call Pair: rd p0 + 24 p1:6 t0;
+		call Pair: rd p0 + 28 p1:7 t0;
+	[end]
+
+	[Pair: ptr<MdOpusRange> rd: 0; ptr<i16> dst: 0; int p: 0; ptr<u8> table: 0;]
+		int a: (Split: rd p table);
+		dst:0 is a as i16;
+		dst:1 is (p - a) as i16;
+	[end]
+
+	# how many of p go to the first half
+	[Split: ptr<MdOpusRange> rd: 0; int p: 0; ptr<u8> table: 0; : int]
+		if p <= 0 or p > 16 return 0;
+	[end: (rd.Icdf: table + MdOpusSilkTables.shell_code_table_offsets:p 8)]
+
+	# silk_decode_parameters
+	[DecodeParameters: int cond: 0;]
+		bln conditional: cond is 2;
+		call GainsDequant: conditional;
+		i16 nlsf[16];
+		i16 nlsf0[16];
+		call NlsfDecode: addr nlsf;
+		ptr<i16> pc: addr PredCoef_Q12;
+		call MdOpusSilk.Nlsf2a: pc + 32 addr nlsf LPC_order;
+		if first_frame_after_reset is 1
+			NLSFInterpCoef_Q2 is 4;
+		;;
+		if NLSFInterpCoef_Q2 < 4
+			while int i: 0; i < LPC_order; i++;
+				nlsf0:i is (prevNLSF_Q15:i + ((NLSFInterpCoef_Q2 * (nlsf:i - prevNLSF_Q15:i)) >> 2)) as i16;
+			;;
+			call MdOpusSilk.Nlsf2a: pc addr nlsf0 LPC_order;
+		;;
+		else
+			call Mem.Copy: pc as ptr<u8> (pc + 32) as ptr<u8> (LPC_order * 2) as u32;
+		;;
+		call Mem.Copy: (addr prevNLSF_Q15) as ptr<u8> (addr nlsf) as ptr<u8> (LPC_order * 2) as u32;
+		if signalType is 2
+			call DecodePitch;
+			ptr<i8> cbk: MdOpusSilkTables.LTP_gain_vq_0;
+			if PERIndex is 1
+				cbk is MdOpusSilkTables.LTP_gain_vq_1;
+			;;
+			elif PERIndex is 2
+				cbk is MdOpusSilkTables.LTP_gain_vq_2;
+			;;
+			while int k: 0; k < nb_subfr; k++;
+				int ix: LTPIndex:k;
+				while int i: 0; i < 5; i++;
+					LTPCoef_Q14:(k * 5 + i) is ((cbk:(ix * 5 + i) as int) << 7) as i16;
+				;;
+			;;
+			LTP_scale_Q14 is MdOpusSilkTables.LTPScales_table_Q14:LTP_scaleIndex;
+		;;
+		else
+			call Mem.Fill: (addr pitchL) as ptr<u8> 0 sizeof pitchL;
+			call Mem.Fill: (addr LTPCoef_Q14) as ptr<u8> 0 sizeof LTPCoef_Q14;
+			PERIndex is 0;
+			LTP_scale_Q14 is 0;
+		;;
+	[end]
+
+	# silk_gains_dequant
+	[GainsDequant: bln conditional: false;]
+		while int k: 0; k < nb_subfr; k++;
+			if k is 0 and not conditional
+				# (no more than 16 steps down from the frame before)
+				int low: LastGainIndex - 16;
+				LastGainIndex is GainsIndices:0;
+				if LastGainIndex < low
+					LastGainIndex is low;
+				;;
+			;;
+			else
+				int step: GainsIndices:k - 4;
+				int thr: 8 + LastGainIndex;
+				if step > thr
+					LastGainIndex is LastGainIndex + (step << 1) - thr;
+				;;
+				else
+					LastGainIndex is LastGainIndex + step;
+				;;
+			;;
+			if LastGainIndex < 0
+				LastGainIndex is 0;
+			;;
+			elif LastGainIndex > 63
+				LastGainIndex is 63;
+			;;
+			int g: (((1907825 as i64) * LastGainIndex) >> 16) as int + 2090;
+			if g > 3967
+				g is 3967;
+			;;
+			Gains_Q16:k is (MdOpusSilk.Log2lin: g);
+		;;
+	[end]
+
+	# silk_NLSF_decode (with its residual dequantizer and silk_NLSF_stabilize)
+	[NlsfDecode: ptr<i16> nlsf: 0;]
+		int ec_ix[16];
+		int pred[16];
+		int res[16];
+		int cb1: NLSFIndices:0;
+		call Unpack: addr ec_ix addr pred cb1;
+		int step: 11796;
+		ptr<u8> cbe: MdOpusSilkTables.NLSF_CB1_NB_MB_Q8;
+		ptr<i16> wght: MdOpusSilkTables.NLSF_CB1_Wght_NB_MB_Q9;
+		ptr<i16> dmin: MdOpusSilkTables.NLSF_DELTA_MIN_NB_MB_Q15;
+		if wb
+			step is 9830;
+			cbe is MdOpusSilkTables.NLSF_CB1_WB_Q8;
+			wght is MdOpusSilkTables.NLSF_CB1_Wght_WB_Q9;
+			dmin is MdOpusSilkTables.NLSF_DELTA_MIN_WB_Q15;
+		;;
+		int order: LPC_order;
+		int out_Q10: 0;
+		int i: order - 1;
+		while i >= 0
+			int pred_Q10: ((out_Q10 as i16) * pred:i) >> 8;
+			out_Q10 is NLSFIndices:(i + 1) << 10;
+			if out_Q10 > 0
+				out_Q10 is out_Q10 - 102;
+			;;
+			elif out_Q10 < 0
+				out_Q10 is out_Q10 + 102;
+			;;
+			out_Q10 is pred_Q10 + ((((out_Q10 as i64) * step) >> 16) as int);
+			res:i is (out_Q10 as i16) as int;
+			i--;
+		;;
+		cbe is cbe + cb1 * order;
+		wght is wght + cb1 * order * 2;
+		while int k: 0; k < order; k++;
+			int v: ((res:k << 14) / wght:k) + ((cbe:k as int) << 7);
+			if v < 0
+				v is 0;
+			;;
+			elif v > 32767
+				v is 32767;
+			;;
+			nlsf:k is v as i16;
+		;;
+		call MdOpusSilk.Stabilize: nlsf dmin order;
+	[end]
+
+	# silk_decode_pitch
+	[DecodePitch]
+		ptr<i8> cb: MdOpusSilkTables.CB_lags_stage3;
+		int size: 34;
+		if fs_kHz is 8
+			if nb_subfr is 4
+				cb is MdOpusSilkTables.CB_lags_stage2;
+				size is 11;
+			;;
+			else
+				cb is MdOpusSilkTables.CB_lags_stage2_10_ms;
+				size is 3;
+			;;
+		;;
+		elif nb_subfr is not 4
+			cb is MdOpusSilkTables.CB_lags_stage3_10_ms;
+			size is 12;
+		;;
+		int min_lag: 2 * fs_kHz;
+		int max_lag: 18 * fs_kHz;
+		int lag: min_lag + lagIndex;
+		int ci: contourIndex;
+		if ci >= size
+			ci is size - 1;
+		;;
+		while int k: 0; k < nb_subfr; k++;
+			int v: lag + cb:(k * size + ci);
+			if v < min_lag
+				v is min_lag;
+			;;
+			elif v > max_lag
+				v is max_lag;
+			;;
+			pitchL:k is v;
+		;;
+	[end]
+
+	# silk_decode_core: excitation, long-term and short-term prediction, gain
+	[DecodeCore: ptr<i16> xq: 0;]
+		ptr<int> exc: addr exc_Q14;
+		ptr<int> slpc: addr sLPC_Q14;
+		ptr<int> sltpq: addr sLTP_Q15;
+		ptr<i16> sltp: addr sLTP;
+		ptr<int> resq: addr res_Q14;
+		ptr<i16> ob: addr outBuf;
+		ptr<i16> pul: addr pulses;
+		int offset_Q10: MdOpusSilkTables.Quantization_Offsets_Q10:((signalType >> 1) * 2 + quantOffsetType);
+		bln interp: NLSFInterpCoef_Q2 < 4;
+		# the excitation
+		int seed: Seed;
+		while int i: 0; i < frame_length; i++;
+			seed is 907633515 + seed * 196314165;
+			int e: (pul:i as int) << 14;
+			if e > 0
+				e is e - 1280;
+			;;
+			elif e < 0
+				e is e + 1280;
+			;;
+			e is e + (offset_Q10 << 4);
+			if seed < 0
+				e is 0 - e;
+			;;
+			exc:i is e;
+			seed is seed + pul:i;
+		;;
+		call Mem.Copy: slpc as ptr<u8> (addr sLPC_Q14_buf) as ptr<u8> 64;
+		int pexc: 0;
+		int pxq: 0;
+		int sLTP_buf_idx: ltp_mem_length;
+		int order: LPC_order;
+		int a[16];
+		int lag: 0;
+		while int k: 0; k < nb_subfr; k++;
+			ptr<i16> A_Q12: (addr PredCoef_Q12) + (k >> 1) * 32;
+			while int i: 0; i < order; i++;
+				a:i is A_Q12:i;
+			;;
+			ptr<i16> B_Q14: (addr LTPCoef_Q14) + k * 10;
+			int gain: Gains_Q16:k;
+			int Gain_Q10: gain >> 6;
+			int inv_gain_Q31: (MdOpusSilk.Inverse32VarQ: gain 47);
+			int gain_adj_Q16: 65536;
+			if gain is not prev_gain_Q16
+				gain_adj_Q16 is (MdOpusSilk.Div32VarQ: prev_gain_Q16 gain 16);
+				while int i: 0; i < 16; i++;
+					slpc:i is (((gain_adj_Q16 as i64) * slpc:i) >> 16) as int;
+				;;
+			;;
+			prev_gain_Q16 is gain;
+			if signalType is 2
+				lag is pitchL:k;
+				if k is 0 or (k is 2 and interp)
+					# re-whitening, with this subframe's filter
+					int start_idx: ltp_mem_length - lag - order - 2;
+					if k is 2
+						call Mem.Copy: (ob + ltp_mem_length * 2) as ptr<u8> xq as ptr<u8> (2 * subfr_length * 2) as u32;
+					;;
+					call MdOpusSilk.AnalysisFilter: sltp + start_idx * 2 ob + (start_idx + k * subfr_length) * 2 A_Q12 ltp_mem_length - start_idx order;
+					if k is 0
+						# (long-term prediction scaled down, less dependent on the packet before)
+						inv_gain_Q31 is ((((inv_gain_Q31 as i64) * LTP_scale_Q14) >> 16) as int) << 2;
+					;;
+					while int i: 0; i < lag + 2; i++;
+						sltpq:(sLTP_buf_idx - i - 1) is (((inv_gain_Q31 as i64) * sltp:(ltp_mem_length - i - 1)) >> 16) as int;
+					;;
+				;;
+				elif gain_adj_Q16 is not 65536
+					while int i: 0; i < lag + 2; i++;
+						int j: sLTP_buf_idx - i - 1;
+						sltpq:j is (((gain_adj_Q16 as i64) * sltpq:j) >> 16) as int;
+					;;
+				;;
+			;;
+			ptr<int> pres: exc + pexc * 4;
+			if signalType is 2
+				# long-term prediction
+				i64 b0: B_Q14:0;
+				i64 b1: B_Q14:1;
+				i64 b2: B_Q14:2;
+				i64 b3: B_Q14:3;
+				i64 b4: B_Q14:4;
+				int pl: sLTP_buf_idx - lag + 2;
+				while int i: 0; i < subfr_length; i++;
+					int p: 2 + (((sltpq:pl * b0) >> 16) as int);
+					p is p + (((sltpq:(pl - 1) * b1) >> 16) as int);
+					p is p + (((sltpq:(pl - 2) * b2) >> 16) as int);
+					p is p + (((sltpq:(pl - 3) * b3) >> 16) as int);
+					p is p + (((sltpq:(pl - 4) * b4) >> 16) as int);
+					pl++;
+					int r: exc:(pexc + i) + (p << 1);
+					resq:i is r;
+					sltpq:sLTP_buf_idx is r << 1;
+					sLTP_buf_idx++;
+				;;
+				pres is resq;
+			;;
+			# short-term prediction
+			while int i: 0; i < subfr_length; i++;
+				int pred: order >> 1;
+				int base: 15 + i;
+				while int j: 0; j < order; j++;
+					pred is pred + (((slpc:(base - j) as i64) * a:j) >> 16) as int;
+				;;
+				if pred > 134217727
+					pred is 134217727;
+				;;
+				elif pred < -134217728
+					pred is -134217728;
+				;;
+				int shifted: pred << 4;
+				i64 sum: (pres:i as i64) + shifted;
+				if sum > 2147483647
+					sum is 2147483647;
+				;;
+				elif sum < -2147483648
+					sum is -2147483648;
+				;;
+				int s: sum as int;
+				slpc:(16 + i) is s;
+				int y: (((s as i64) * Gain_Q10) >> 16) as int;
+				y is ((y >> 7) + 1) >> 1;
+				if y > 32767
+					y is 32767;
+				;;
+				elif y < -32768
+					y is -32768;
+				;;
+				xq:(pxq + i) is y as i16;
+			;;
+			call Mem.Move: slpc as ptr<u8> (slpc + subfr_length * 4) as ptr<u8> 64;
+			pexc++ subfr_length;
+			pxq++ subfr_length;
+		;;
+		call Mem.Copy: (addr sLPC_Q14_buf) as ptr<u8> slpc as ptr<u8> 64;
+	[end]
+}
+
+# The decoder: two channels' state, the stereo state (stereo_dec_state) and its output buffers.
+struct.MdOpusSilk
+{
+	MdOpusSilkChannel ch[2];
+	int pred_prev_Q13[2];
+	i16 sMid[2];
+	i16 sSide[2];
+	int nChannelsAPI;
+	int nChannelsInternal;
+	int prev_decode_only_middle;
+	i16 out1[648];              # each internal channel's frame, after two samples kept from the last
+	i16 out2[960];              # one channel at 48 kHz
+
+	[Init: : bln]
+		call Mem.Fill: self as ptr<u8> 0 sizeof MdOpusSilk;
+		call Reset;
+	[end: true]
+
+	# silk_ResetDecoder
+	[Reset]
+		while int n: 0; n < 2; n++;
+			ptr<MdOpusSilkChannel> c: addr ch:n;
+			call c.Reset;
+		;;
+		pred_prev_Q13:0 is 0;
+		pred_prev_Q13:1 is 0;
+		sMid:0 is 0;
+		sMid:1 is 0;
+		sSide:0 is 0;
+		sSide:1 is 0;
+		prev_decode_only_middle is 0;
+	[end]
+
+	[Release]
+	[end]
+
+	# silk_Decode, no loss: the next 10 or 20 ms frame of the packet at 48 kHz, api_channels
+	# interleaved, each sample a 16-bit value << 8 (libopus's opus_res, ENABLE_RES24); how many frames
+	[Decode: ptr<MdOpusRange> rd: 0; bln first: false; int api_channels: 2; int internal_channels: 1; int internal_rate: 16000; int payload_ms: 20; ptr<int> pcm: 0; : int]
+		if api_channels < 1 or api_channels > 2 or internal_channels < 1 or internal_channels > 2
+			throw 'SILK: channels I can\'t decode';
+		;;
+		if internal_rate is not 8000 and internal_rate is not 12000 and internal_rate is not 16000
+			throw 'SILK: a rate I can\'t decode';
+		;;
+		int per: 0;
+		int subfr: 4;
+		if payload_ms is 10
+			per is 1;
+			subfr is 2;
+		;;
+		elif payload_ms is 20
+			per is 1;
+		;;
+		elif payload_ms is 40
+			per is 2;
+		;;
+		elif payload_ms is 60
+			per is 3;
+		;;
+		else
+			throw 'SILK: a frame size I can\'t decode';
+		;;
+		ptr<MdOpusSilkChannel> c0: addr ch:0;
+		ptr<MdOpusSilkChannel> c1: addr ch:1;
+		if first
+			c0.nFramesDecoded is 0;
+			c1.nFramesDecoded is 0;
+		;;
+		elif c0.nFramesDecoded >= c0.nFramesPerPacket or internal_channels is not nChannelsInternal
+			throw 'SILK: more frames than the packet has';
+		;;
+		# mono to stereo: the second channel starts afresh
+		if internal_channels > nChannelsInternal
+			call c1.Reset;
+		;;
+		bln stereo_to_mono: internal_channels is 1 and nChannelsInternal is 2 and internal_rate is 1000 * c0.fs_kHz;
+		if c0.nFramesDecoded is 0
+			while int n: 0; n < internal_channels; n++;
+				ptr<MdOpusSilkChannel> c: addr ch:n;
+				c.nFramesPerPacket is per;
+				c.nb_subfr is subfr;
+				call c.SetFs: (internal_rate >> 10) + 1;
+			;;
+		;;
+		if api_channels is 2 and internal_channels is 2 and (nChannelsAPI is 1 or nChannelsInternal is 1)
+			pred_prev_Q13:0 is 0;
+			pred_prev_Q13:1 is 0;
+			sSide:0 is 0;
+			sSide:1 is 0;
+			call Mem.Copy: (addr c1.resampler) as ptr<u8> (addr c0.resampler) as ptr<u8> sizeof MdOpusSilkResampler;
+		;;
+		nChannelsAPI is api_channels;
+		nChannelsInternal is internal_channels;
+		int ms_pred[2];
+		ms_pred:0 is 0;
+		ms_pred:1 is 0;
+		int decode_only_middle: 0;
+		if c0.nFramesDecoded is 0
+			# the packet's first: its voice activity and redundancy (LBRR) flags
+			while int n: 0; n < internal_channels; n++;
+				ptr<MdOpusSilkChannel> c: addr ch:n;
+				while int i: 0; i < c.nFramesPerPacket; i++;
+					c.VAD_flags:i is (rd.BitLogp: 1);
+				;;
+				c.LBRR_flag is (rd.BitLogp: 1);
+			;;
+			while int n: 0; n < internal_channels; n++;
+				ptr<MdOpusSilkChannel> c: addr ch:n;
+				c.LBRR_flags:0 is 0;
+				c.LBRR_flags:1 is 0;
+				c.LBRR_flags:2 is 0;
+				if c.LBRR_flag is not 0
+					if c.nFramesPerPacket is 1
+						c.LBRR_flags:0 is 1;
+					;;
+					else
+						ptr<u8> lt: MdOpusSilkTables.LBRR_flags_2_iCDF;
+						if c.nFramesPerPacket is 3
+							lt is MdOpusSilkTables.LBRR_flags_3_iCDF;
+						;;
+						int sym: (rd.Icdf: lt 8) + 1;
+						while int i: 0; i < c.nFramesPerPacket; i++;
+							c.LBRR_flags:i is (sym >> i) & 1;
+						;;
+					;;
+				;;
+			;;
+			# the redundant frames: read past
+			while int i: 0; i < c0.nFramesPerPacket; i++;
+				while int n: 0; n < internal_channels; n++;
+					ptr<MdOpusSilkChannel> c: addr ch:n;
+					if c.LBRR_flags:i is not 0
+						if internal_channels is 2 and n is 0
+							call StereoPred: rd addr ms_pred;
+							if c1.LBRR_flags:i is 0
+								decode_only_middle is (rd.Icdf: MdOpusSilkTables.stereo_only_code_mid_iCDF 8);
+							;;
+						;;
+						int cond: 0;
+						if i > 0 and c.LBRR_flags:(i - 1) is not 0
+							cond is 2;
+						;;
+						call c.DecodeIndices: rd i true cond;
+						call c.DecodePulses: rd addr c.pulses;
+					;;
+				;;
+			;;
+		;;
+		int fi: c0.nFramesDecoded;
+		if internal_channels is 2
+			call StereoPred: rd addr ms_pred;
+			if c1.VAD_flags:fi is 0
+				decode_only_middle is (rd.Icdf: MdOpusSilkTables.stereo_only_code_mid_iCDF 8);
+			;;
+			else
+				decode_only_middle is 0;
+			;;
+		;;
+		# the side channel's first frame after mid only: its prediction starts afresh
+		if internal_channels is 2 and decode_only_middle is 0 and prev_decode_only_middle is 1
+			call Mem.Fill: (addr c1.outBuf) as ptr<u8> 0 sizeof c1.outBuf;
+			call Mem.Fill: (addr c1.sLPC_Q14_buf) as ptr<u8> 0 sizeof c1.sLPC_Q14_buf;
+			c1.lagPrev is 100;
+			c1.LastGainIndex is 10;
+			c1.prevSignalType is 0;
+			c1.first_frame_after_reset is 1;
+		;;
+		int flen: c0.frame_length;
+		ptr<i16> o1: addr out1;
+		ptr<i16> x1: o1;
+		ptr<i16> x2: o1 + (flen + 2) * 2;
+		bln has_side: decode_only_middle is 0;
+		int ndec: flen;
+		while int n: 0; n < internal_channels; n++;
+			ptr<MdOpusSilkChannel> c: addr ch:n;
+			ptr<i16> dst: x1 + 4;
+			if n is 1
+				dst is x2 + 4;
+			;;
+			if n is 0 or has_side
+				int frame_index: c0.nFramesDecoded - n;
+				int cond: 2;
+				if frame_index <= 0
+					cond is 0;
+				;;
+				elif n > 0 and prev_decode_only_middle is not 0
+					cond is 1;
+				;;
+				call ndec is c.DecodeFrame: rd dst cond;
+			;;
+			else
+				call Mem.Fill: dst as ptr<u8> 0 (ndec * 2) as u32;
+			;;
+			c.nFramesDecoded++;
+		;;
+		if api_channels is 2 and internal_channels is 2
+			call MsToLr: x1 x2 addr ms_pred c0.fs_kHz ndec;
+		;;
+		else
+			x1:0 is sMid:0;
+			x1:1 is sMid:1;
+			sMid:0 is x1:ndec;
+			sMid:1 is x1:(ndec + 1);
+		;;
+		int nout: ndec * 48 / c0.fs_kHz;
+		ptr<i16> r: addr out2;
+		int chans: api_channels;
+		if internal_channels < chans
+			chans is internal_channels;
+		;;
+		while int n: 0; n < chans; n++;
+			ptr<MdOpusSilkChannel> c: addr ch:n;
+			ptr<i16> src: x1 + 2;
+			if n is 1
+				src is x2 + 2;
+			;;
+			call c.resampler.Run: r src ndec;
+			if api_channels is 2
+				while int i: 0; i < nout; i++;
+					pcm:(n + 2 * i) is (r:i as int) << 8;
+				;;
+			;;
+			else
+				while int i: 0; i < nout; i++;
+					pcm:i is (r:i as int) << 8;
+				;;
+			;;
+		;;
+		if api_channels is 2 and internal_channels is 1
+			if stereo_to_mono
+				call c1.resampler.Run: r x1 + 2 ndec;
+				while int i: 0; i < nout; i++;
+					pcm:(1 + 2 * i) is (r:i as int) << 8;
+				;;
+			;;
+			else
+				while int i: 0; i < nout; i++;
+					pcm:(1 + 2 * i) is pcm:(2 * i);
+				;;
+			;;
+		;;
+		prev_decode_only_middle is decode_only_middle;
+	[end: nout]
+
+	# silk_stereo_decode_pred
+	[StereoPred: ptr<MdOpusRange> rd: 0; ptr<int> pred: 0;]
+		int ix[6];
+		int n: (rd.Icdf: MdOpusSilkTables.stereo_pred_joint_iCDF 8);
+		ix:2 is n / 5;
+		ix:5 is n - 5 * ix:2;
+		while int k: 0; k < 2; k++;
+			ix:(k * 3) is (rd.Icdf: MdOpusSilkTables.uniform3_iCDF 8);
+			ix:(k * 3 + 1) is (rd.Icdf: MdOpusSilkTables.uniform5_iCDF 8);
+		;;
+		ptr<i16> q: MdOpusSilkTables.stereo_pred_quant_Q13;
+		while int k: 0; k < 2; k++;
+			int i0: ix:(k * 3) + 3 * ix:(k * 3 + 2);
+			if i0 > 14
+				i0 is 14;
+			;;
+			int low: q:i0;
+			# (SILK_FIX_CONST(0.5 / 5, 16) is 6554)
+			int step: (((q:(i0 + 1) - low) as i64 * 6554) >> 16) as int;
+			pred:k is low + (step as i16) * ((2 * ix:(k * 3 + 1) + 1) as i16);
+		;;
+		pred:0 is pred:0 - pred:1;
+	[end]
+
+	# silk_stereo_MS_to_LR: mid and side (each after two samples kept from the last frame) to left and right
+	[MsToLr: ptr<i16> x1: 0; ptr<i16> x2: 0; ptr<int> pred: 0; int fs_kHz: 16; int flen: 0;]
+		x1:0 is sMid:0;
+		x1:1 is sMid:1;
+		x2:0 is sSide:0;
+		x2:1 is sSide:1;
+		sMid:0 is x1:flen;
+		sMid:1 is x1:(flen + 1);
+		sSide:0 is x2:flen;
+		sSide:1 is x2:(flen + 1);
+		int pred0: pred_prev_Q13:0;
+		int pred1: pred_prev_Q13:1;
+		int denom: 65536 / (8 * fs_kHz);
+		int d0: (((pred:0 - pred_prev_Q13:0) as i16) * (denom as i16) >> 15) + 1 >> 1;
+		int d1: (((pred:1 - pred_prev_Q13:1) as i16) * (denom as i16) >> 15) + 1 >> 1;
+		int interp: 8 * fs_kHz;
+		while int n: 0; n < flen; n++;
+			if n < interp
+				pred0 is pred0 + d0;
+				pred1 is pred1 + d1;
+			;;
+			elif n is interp
+				pred0 is pred:0;
+				pred1 is pred:1;
+			;;
+			int sum: ((x1:n + (x1:(n + 2) as int) + ((x1:(n + 1) as int) << 1)) << 9);
+			sum is ((x2:(n + 1) as int) << 8) + ((((sum as i64) * (pred0 as i16)) >> 16) as int);
+			sum is sum + (((((x1:(n + 1) as int) << 11) as i64) * (pred1 as i16)) >> 16) as int;
+			sum is ((sum >> 7) + 1) >> 1;
+			if sum > 32767
+				sum is 32767;
+			;;
+			elif sum < -32768
+				sum is -32768;
+			;;
+			x2:(n + 1) is sum as i16;
+		;;
+		pred_prev_Q13:0 is pred:0;
+		pred_prev_Q13:1 is pred:1;
+		while int n: 0; n < flen; n++;
+			int s: x1:(n + 1) + (x2:(n + 1) as int);
+			int d: x1:(n + 1) - (x2:(n + 1) as int);
+			if s > 32767
+				s is 32767;
+			;;
+			elif s < -32768
+				s is -32768;
+			;;
+			if d > 32767
+				d is 32767;
+			;;
+			elif d < -32768
+				d is -32768;
+			;;
+			x1:(n + 1) is s as i16;
+			x2:(n + 1) is d as i16;
+		;;
+	[end]
+}
+
+# SILK's arithmetic, the decoder's filters' conversions
+phi.MdOpusSilk:Library
+{
+	# silk_CLZ32
+	[Clz32: int x: 0; : int]
+		if x is 0 return 32;
+	[end: 32 - (MdOpusRange.Ilog: x as u32)]
+
+	[Abs: int x: 0; : int]
+		if x < 0 return 0 - x;
+	[end: x]
+
+	# silk_LSHIFT_SAT32
+	[LshiftSat: int a: 0; int shift: 0; : int]
+		int lo: -2147483648 >> shift;
+		int hi: 2147483647 >> shift;
+		if a > hi
+			a is hi;
+		;;
+		elif a < lo
+			a is lo;
+		;;
+	[end: a << shift]
+
+	# silk_INVERSE32_varQ: about (1 << Qres) / b
+	[Inverse32VarQ: int b: 0; int qres: 0; : int]
+		int headrm: (Clz32: (Abs: b)) - 1;
+		int nrm: b << headrm;
+		int d: nrm >> 16;
+		if d is 0 return 0;
+		int inv: 536870911 / d;
+		int result: inv << 16;
+		int err: ((1 << 29) - ((((nrm as i64) * (inv as i16)) >> 16) as int)) << 3;
+		result is result + ((((err as i64) * inv) >> 16) as int);
+		int lshift: 61 - headrm - qres;
+		if lshift <= 0 return (LshiftSat: result 0 - lshift);
+		if lshift < 32 return result >> lshift;
+	[end: 0]
+
+	# silk_DIV32_varQ: about (a << Qres) / b
+	[Div32VarQ: int a: 0; int b: 0; int qres: 0; : int]
+		int ah: (Clz32: (Abs: a)) - 1;
+		int an: a << ah;
+		int bh: (Clz32: (Abs: b)) - 1;
+		int bn: b << bh;
+		int d: bn >> 16;
+		if d is 0 return 0;
+		int inv: 536870911 / d;
+		int result: (((an as i64) * (inv as i16)) >> 16) as int;
+		an is an - (((((bn as i64) * result) >> 32) as int) << 3);
+		result is result + ((((an as i64) * (inv as i16)) >> 16) as int);
+		int lshift: 29 + ah - bh - qres;
+		if lshift < 0 return (LshiftSat: result 0 - lshift);
+		if lshift < 32 return result >> lshift;
+	[end: 0]
+
+	# silk_log2lin: about 2^(x / 128)
+	[Log2lin: int x: 0; : int]
+		if x < 0 return 0;
+		if x >= 3967 return 2147483647;
+		int o: 1 << (x >> 7);
+		int frac: x & 0x7F;
+		int t: frac + ((((frac * (128 - frac)) as i64 * (-174)) >> 16) as int);
+		if x < 2048 return o + ((o * t) >> 7);
+	[end: o + (o >> 7) * t]
+
+	# silk_LPC_analysis_filter: out[ix] = in[ix] - prediction, the first d left 0
+	[AnalysisFilter: ptr<i16> dst: 0; ptr<i16> src: 0; ptr<i16> b: 0; int len: 0; int d: 0;]
+		int ix: d;
+		while ix < len
+			int acc: 0;
+			int base: ix - 1;
+			while int j: 0; j < d; j++;
+				acc is acc + src:(base - j) * b:j;
+			;;
+			acc is ((src:ix as int) << 12) - acc;
+			acc is ((acc >> 11) + 1) >> 1;
+			if acc > 32767
+				acc is 32767;
+			;;
+			elif acc < -32768
+				acc is -32768;
+			;;
+			dst:ix is acc as i16;
+			ix++;
+		;;
+		call Mem.Fill: dst as ptr<u8> 0 (d * 2) as u32;
+	[end]
+
+	# silk_NLSF_stabilize: the NLSFs at least their minimum distances apart
+	[Stabilize: ptr<i16> nlsf: 0; ptr<i16> dmin: 0; int l: 0;]
+		int loops: 0;
+		while loops < 20
+			int min_diff: nlsf:0 - dmin:0;
+			int at_: 0;
+			while int i: 1; i < l; i++;
+				int diff: nlsf:i - (nlsf:(i - 1) + dmin:i);
+				if diff < min_diff
+					min_diff is diff;
+					at_ is i;
+				;;
+			;;
+			int last: 32768 - (nlsf:(l - 1) + dmin:l);
+			if last < min_diff
+				min_diff is last;
+				at_ is l;
+			;;
+			if min_diff >= 0 return;
+			if at_ is 0
+				nlsf:0 is dmin:0;
+			;;
+			elif at_ is l
+				nlsf:(l - 1) is (32768 - dmin:l) as i16;
+			;;
+			else
+				int min_center: 0;
+				while int k: 0; k < at_; k++;
+					min_center is min_center + dmin:k;
+				;;
+				min_center is min_center + (dmin:at_ >> 1);
+				int max_center: 32768;
+				int k2: l;
+				while k2 > at_
+					max_center is max_center - dmin:k2;
+					k2--;
+				;;
+				max_center is max_center - (dmin:at_ >> 1);
+				int s: nlsf:(at_ - 1) + (nlsf:at_ as int);
+				int center: (s >> 1) + (s & 1);
+				if min_center > max_center
+					if center > min_center
+						center is min_center;
+					;;
+					elif center < max_center
+						center is max_center;
+					;;
+				;;
+				elif center > max_center
+					center is max_center;
+				;;
+				elif center < min_center
+					center is min_center;
+				;;
+				int c16: (center as i16) as int;
+				nlsf:(at_ - 1) is (c16 - (dmin:at_ >> 1)) as i16;
+				nlsf:at_ is (nlsf:(at_ - 1) + dmin:at_) as i16;
+			;;
+			loops++;
+		;;
+		# the fall back: sort, then push apart
+		while int i: 1; i < l; i++;
+			int v: nlsf:i;
+			int j: i - 1;
+			while j >= 0 and v < nlsf:j
+				nlsf:(j + 1) is nlsf:j;
+				j--;
+			;;
+			nlsf:(j + 1) is v as i16;
+		;;
+		if nlsf:0 < dmin:0
+			nlsf:0 is dmin:0;
+		;;
+		while int i: 1; i < l; i++;
+			int m: nlsf:(i - 1) + (dmin:i as int);
+			if m > 32767
+				m is 32767;
+			;;
+			if nlsf:i < m
+				nlsf:i is m as i16;
+			;;
+		;;
+		int top: 32768 - dmin:l;
+		if nlsf:(l - 1) > top
+			nlsf:(l - 1) is top as i16;
+		;;
+		int i2: l - 2;
+		while i2 >= 0
+			int m: nlsf:(i2 + 1) - dmin:(i2 + 1);
+			if nlsf:i2 > m
+				nlsf:i2 is m as i16;
+			;;
+			i2--;
+		;;
+	[end]
+
+	# silk_NLSF2A: NLSFs (Q15) to an LPC filter (Q12), made stable
+	[Nlsf2a: ptr<i16> a_Q12: 0; ptr<i16> nlsf: 0; int d: 16;]
+		u8 ord16: 0 15 8 7 4 11 12 3 2 13 10 5 6 9 14 1;
+		u8 ord10: 0 9 6 3 4 5 8 1 2 7;
+		int cos_lsf[16];
+		int p[9];
+		int q[9];
+		int a32[16];
+		ptr<i16> tab: MdOpusSilkTables.LSFCosTab_FIX_Q12;
+		while int k: 0; k < d; k++;
+			int f: nlsf:k;
+			if f < 0
+				f is 0;
+			;;
+			int f_int: f >> 8;
+			if f_int > 127
+				f_int is 127;
+			;;
+			int f_frac: f - (f_int << 8);
+			int cos_val: tab:f_int;
+			int delta: tab:(f_int + 1) - cos_val;
+			int v: (((cos_val << 8) + delta * f_frac) >> 3) + 1 >> 1;
+			int o: ord10:(k % 10);
+			if d is 16
+				o is ord16:k;
+			;;
+			cos_lsf:o is v;
+		;;
+		int dd: d >> 1;
+		call FindPoly: addr p addr cos_lsf dd;
+		call FindPoly: addr q (addr cos_lsf) + 4 dd;
+		while int k: 0; k < dd; k++;
+			int pt: p:(k + 1) + p:k;
+			int qt: q:(k + 1) - q:k;
+			a32:k is 0 - qt - pt;
+			a32:(d - k - 1) is qt - pt;
+		;;
+		call LpcFit: a_Q12 addr a32 d;
+		int i: 0;
+		while i < 16
+			if (InversePredGain: a_Q12 d) is not 0
+				break;
+			;;
+			call BwExpander32: addr a32 d 65536 - (2 << i);
+			while int k: 0; k < d; k++;
+				a_Q12:k is ((((a32:k >> 4) + 1) >> 1) as i16);
+			;;
+			i++;
+		;;
+	[end]
+
+	# silk_NLSF2A_find_poly: a polynomial (Q16, dd + 1 values) from every other of c
+	[FindPoly: ptr<int> o: 0; ptr<int> c: 0; int dd: 0;]
+		o:0 is 65536;
+		o:1 is 0 - c:0;
+		while int k: 1; k < dd; k++;
+			i64 ftmp: c:(2 * k);
+			o:(k + 1) is (o:(k - 1) << 1) - (((((ftmp * o:k) >> 15) + 1) >> 1) as int);
+			int n: k;
+			while n > 1
+				o:n is o:n + o:(n - 2) - (((((ftmp * o:(n - 1)) >> 15) + 1) >> 1) as int);
+				n--;
+			;;
+			o:1 is o:1 - (ftmp as int);
+		;;
+	[end]
+
+	# silk_LPC_fit, Q17 to Q12: within 16 bits
+	[LpcFit: ptr<i16> qout: 0; ptr<int> qin: 0; int d: 0;]
+		int idx: 0;
+		int i: 0;
+		while i < 10
+			int maxabs: 0;
+			while int k: 0; k < d; k++;
+				int av: (Abs: qin:k);
+				if av > maxabs
+					maxabs is av;
+					idx is k;
+				;;
+			;;
+			maxabs is ((maxabs >> 4) + 1) >> 1;
+			if maxabs <= 32767
+				break;
+			;;
+			if maxabs > 163838
+				maxabs is 163838;
+			;;
+			int chirp: 65470 - ((maxabs - 32767) << 14) / ((maxabs * (idx + 1)) >> 2);
+			call BwExpander32: qin d chirp;
+			i++;
+		;;
+		if i is 10
+			while int k: 0; k < d; k++;
+				int v: ((qin:k >> 4) + 1) >> 1;
+				if v > 32767
+					v is 32767;
+				;;
+				elif v < -32768
+					v is -32768;
+				;;
+				qout:k is v as i16;
+				qin:k is v << 5;
+			;;
+		;;
+		else
+			while int k: 0; k < d; k++;
+				qout:k is ((((qin:k >> 4) + 1) >> 1) as i16);
+			;;
+		;;
+	[end]
+
+	# silk_bwexpander_32
+	[BwExpander32: ptr<int> ar: 0; int d: 0; int chirp: 0;]
+		int minus_one: chirp - 65536;
+		while int i: 0; i < d - 1; i++;
+			ar:i is (((chirp as i64) * ar:i) >> 16) as int;
+			chirp is chirp + ((((chirp * minus_one) >> 15) + 1) >> 1);
+		;;
+		ar:(d - 1) is (((chirp as i64) * ar:(d - 1)) >> 16) as int;
+	[end]
+
+	# silk_LPC_inverse_pred_gain: 0 if the filter is (too near to) unstable
+	[InversePredGain: ptr<i16> a_Q12: 0; int order: 0; : int]
+		int a[16];
+		int dc: 0;
+		while int k: 0; k < order; k++;
+			dc is dc + a_Q12:k;
+			a:k is (a_Q12:k as int) << 12;
+		;;
+		if dc >= 4096 return 0;
+		int limit: 16773022;
+		int inv_gain: 1073741824;
+		int k: order - 1;
+		while k > 0
+			if a:k > limit or a:k < 0 - limit return 0;
+			int rc: 0 - (a:k << 7);
+			int mult1: 1073741824 - ((((rc as i64) * rc) >> 32) as int);
+			inv_gain is ((((inv_gain as i64) * mult1) >> 32) as int) << 2;
+			if inv_gain < 107374 return 0;
+			int mult2q: 32 - (Clz32: (Abs: mult1));
+			int mult2: (Inverse32VarQ: mult1 mult2q + 30);
+			int half: (k + 1) >> 1;
+			while int n: 0; n < half; n++;
+				int t1: a:n;
+				int t2: a:(k - n - 1);
+				i64 f2: ((((t2 as i64) * rc) >> 30) + 1) >> 1;
+				i64 s1: (t1 as i64) - (f2 as int);
+				if s1 > 2147483647
+					s1 is 2147483647;
+				;;
+				elif s1 < -2147483648
+					s1 is -2147483648;
+				;;
+				i64 v1: (((s1 * mult2) >> (mult2q - 1)) + 1) >> 1;
+				if v1 > 2147483647 or v1 < -2147483648 return 0;
+				i64 f1: ((((t1 as i64) * rc) >> 30) + 1) >> 1;
+				i64 s2: (t2 as i64) - (f1 as int);
+				if s2 > 2147483647
+					s2 is 2147483647;
+				;;
+				elif s2 < -2147483648
+					s2 is -2147483648;
+				;;
+				i64 v2: (((s2 * mult2) >> (mult2q - 1)) + 1) >> 1;
+				if v2 > 2147483647 or v2 < -2147483648 return 0;
+				a:n is v1 as int;
+				a:(k - n - 1) is v2 as int;
+			;;
+			k--;
+		;;
+		if a:0 > limit or a:0 < 0 - limit return 0;
+		int rc0: 0 - (a:0 << 7);
+		int m1: 1073741824 - ((((rc0 as i64) * rc0) >> 32) as int);
+		inv_gain is ((((inv_gain as i64) * m1) >> 32) as int) << 2;
+		if inv_gain < 107374 return 0;
+	[end: inv_gain]
+}

@@ -40,9 +40,21 @@ call MdMedia.Close: m;
 | MP4 | H.264 video (High profile and below: 8-bit 4:2:0 frames, CABAC and CAVLC, I, P and B with B pyramids, direct prediction spatial and temporal, weighted prediction explicit and implicit, 8x8 transforms, scaling matrices, long-term references) | Brave's WebCodecs, `tools/media/h264_reference.py` | MDN's `flower.mp4` (960x540, 150 frames, High 3.1, 8 references): every frame's Y, U and V the same to the bit, in the order shown (2026-11-23) |
 | WebM, Ogg | Vorbis | Brave's WebCodecs (`tools/media/audio_reference.py`) | Commons recordings: every sample within 1 (11025 and 22050 Hz mono; 44100 Hz stereo piano, 45 s: 80.6 dB) or 4 (48000 Hz stereo, 74 dB) |
 | MP4, M4A | AAC Low Complexity | Apple's decoder | Apple-encoded music (128 kbit/s stereo and 32 kbit/s mono): 79 and 81 dB, within 6 and 3, gapless (iTunes's iTunSMPB); a made clip of attacks and hiss (64 kbit/s, short windows, TNS): 76 dB, within 18 in one frame of attacks |
+| Ogg, WebM, MP4 | Opus: SILK, CELT and hybrid, every bandwidth, frame length (2.5 to 60 ms) and packet code (0 to 3), mono and stereo, changes of mode (with their redundant CELT frames); channel mapping family 1 (up to 8 channels, several streams) mixed to two | libopus 1.5.2 (ffmpeg's `-c:a libopus`), `tools/media/make_opus_test.py` | Files made by libopus's encoder (2026-12-14): SILK (narrow, medium and wide band; 10 to 60 ms; mono and stereo; in-band FEC data; a stream switching between all of them) the same to the bit; hybrid 97 to 98 dB, within 1; CELT 80 to 83 dB, within 2 (libopus's float build is the reference: against its float output before rounding, 87 to 89 dB); streams changing between hybrid and CELT 84 and 88 dB; 5.1 mixed to two 79 dB; every length the reference's (pre-skip, and the end by Ogg's granule position, WebM's DiscardPadding or MP4's edit) |
 
 The everyday test (`test_media`) checks VP8 and H.264 to the bit, MP3's length and samples, and
-Vorbis and AAC against those references (`tests/media/*.ref.raw`).
+Vorbis and AAC against those references (`tests/media/*.ref.raw`); `test_opus` checks a file of
+each Opus mode in each container (and 5.1), seeking, damaged files and headers it must refuse.
+
+Opus is decoded at 200 to 600 times real time on a 64-bit Linux PC (2026-12-14: CELT stereo at
+128 kbit/s about 225 times, hybrid about 200, SILK about 600). A seek decodes from 80 ms before the
+packet that holds the place (RFC 7845 4.6) and drops it: from there medialib's samples are what
+libopus gives starting cleanly at the same packet (94 dB hybrid, 81 dB CELT), though for the first
+100 ms or so neither is yet what a decoder that played from the start gives. Not done: SILK's
+concealment (a lost or empty packet in SILK mode is silence; CELT's is libopus's, pitch and noise,
+but its pitch search is fixed-point where libopus's is float, so concealed frames come out 13 to
+41 dB from libopus's), decoding SILK's in-band FEC copies (read past: there's nothing lost to
+replace), channel mapping families 2, 3 and 255 (refused), Opus in fragmented MP4 untested.
 
 Also checked to the bit (2026-11-23, `tools/media/make_h264_test.py`): Baseline streams (CAVLC,
 Chromium's OpenH264 encoder) at 320x240, 1280x720 and 330x186; High and Main streams from Apple's
@@ -50,7 +62,7 @@ hardware encoder at 320x240, 1280x720 and 250x150, and at a low bitrate. Not che
 transforms, scaling matrices, long-term references, several slices to a picture (the encoders at hand
 make none of these).
 
-Not yet: Opus, VP9, AV1, FLAC; H.264's interlacing (fields, MBAFF), 4:2:2, 4:4:4 and more than 8 bits,
+Not yet: VP9, AV1, FLAC; H.264's interlacing (fields, MBAFF), 4:2:2, 4:4:4 and more than 8 bits,
 and Baseline's slice groups (FMO); HE-AAC's SBR and PS (it plays its core, at half its rate).
 
 Fragmented MP4 (`MdSource`, for Media Source Extensions): `test_media` appends `flower.mp4` made
@@ -99,10 +111,15 @@ after a `Reset`. A fragmented MP4 kept as one file opens with `MdSource.OpenFile
 
 | `MdVorbis.New` → / `d.Header: packet length` → / `d.Decode: packet length` → | A Vorbis decoder by itself: its three headers, then audio packets into `d.pcm` |
 | `MdAac.New` → / `d.Config: asc length` → / `d.Decode: block length` → | An AAC decoder by itself: its AudioSpecificConfig, then raw data blocks into `d.pcm` (1024 frames) |
+| `MdOpus.New` → / `MdOpus.Free: d` | An Opus decoder by itself (every stream of a file: SILK's, CELT's and the state between packets) |
+| `d.Head: opushead length` → / `d.Dops: dops length` → | Its setup, from an OpusHead (RFC 7845: Ogg's first packet, Matroska's CodecPrivate) or an MP4's `dOps`: false, with `MdOpus.error`, for one it can't play (channel mapping families other than 0 and 1). Then `d.channels`, `d.pre_skip` (48 kHz samples to drop from the start), `d.gain`, `d.family`, `d.streams` |
+| `d.Decode: packet length` → | A packet: frames (to 5760, 120 ms) of left and right into `d.pcm`, at 48 kHz, or -1 (`MdOpus.error`). Mono is given as both sides; more than two channels are mixed to two |
+| `d.Reset` / `MdOpus.Samples: packet length` → | Back to a clean start (before a seek, then 80 ms decoded and dropped) / how many 48 kHz samples a packet holds, by its TOC (0 if it's damaged) |
 
 Everything else (`MdMp3Math`, `MdMp3Tables`, `MdMp3Bands`, `MdWebm`, `MdOgg`, `MdMp4`, `MdMdct`,
 `MdVp8Tables`, `MdVp8Bool`, `MdVp8Frame`, `MdVp8Mb`, `MdVorbisTables`, `MdVorbisBook`, `MdVorbisFloor`,
-`MdVorbisResidue`, `MdVorbisMapping`, `MdAacTables`, `MdH264Tables`, `MdH264Bits`, `MdH264Cabac`,
+`MdVorbisResidue`, `MdVorbisMapping`, `MdAacTables`, `MdOpusStream`, `MdOpusRange`, `MdOpusSilk`,
+`MdOpusCelt` and the rest of `MdOpus*`, `MdH264Tables`, `MdH264Bits`, `MdH264Cabac`,
 `MdH264Sps`, `MdH264Pps`, `MdH264Pic`, `MdH264Rec`, `MdH264Loop`, `MdH264Cavlc`) is how it works, and
 may change.
 
@@ -122,6 +139,17 @@ may change.
   contexts, ranges and states, the scans, normAdjust, the loop filter's alpha, beta and tc0, the
   default scaling lists) from openh264 (Cisco, BSD 2-clause) by `tools/media/h264_tables.py`, which
   checks each against values the standard gives.
+- Opus: libopus's decoder (github.com/xiph/opus, BSD 3-clause), its fixed-point build ported to
+  PHI: `opussilk.phi` from `silk/` (the same code libopus's float build decodes SILK with, so its
+  samples are libopus's to the bit), `opuscelt.phi` from `celt/` (its 24-bit build, ENABLE_RES24,
+  with more precision than libopus's in the post-filter, the inverse MDCT's twiddles and window, the
+  band gains and the spreading rotation, which took it from 74 to 82 dB of libopus's float output to
+  87 to 89), `opus.phi` and `opusrange.phi` from `src/opus_decoder.c`, `opus.c` and
+  `celt/entdec.c`. Their tables are read from libopus's source by `tools/media/opus_silk_tables.py`
+  and `opus_celt_tables.py` (which checks the band edges, the pulse cache's bounds, the PVQ table
+  against its recurrence and the window against its formula); the MDCT's twiddles and window are
+  worked out at the start from `Float`'s functions.
 - `tests/media`: MDN's CC0 example files (`flower.webm`, `flower.mp4` and its fragmented
   `flower.video.mp4` and `flower.audio.mp4`, `t-rex-roar.mp3`), a CC0 recording from
-  Wikimedia Commons (`philosophy.oga`), and an AAC clip made here (`tools/media/make_aac_test.py`).
+  Wikimedia Commons (`philosophy.oga`), an AAC clip made here (`tools/media/make_aac_test.py`), and
+  Opus files made here from that recording and made sounds (`tools/media/make_opus_test.py`).

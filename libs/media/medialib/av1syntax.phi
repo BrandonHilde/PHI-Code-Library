@@ -88,8 +88,10 @@ phi.MdAv1Syn:Library
 	[trailing_bits: ptr<MdAv1> d: 0; int nbBits: 0;]
 		d.trailing_one_bit is (MdAv1Bits.f: d (1));
 		nbBits is (nbBits) - (1);
-		d.trailing_zero_bit is (MdAv1Bits.f: d (1));
-		nbBits is (nbBits) - (1);
+		while (nbBits) > (0)
+			d.trailing_zero_bit is (MdAv1Bits.f: d (1));
+			nbBits is (nbBits) - (1);
+		;;
 	[end]
 
 	[byte_alignment: ptr<MdAv1> d: 0;]
@@ -1026,7 +1028,9 @@ phi.MdAv1Syn:Library
 				if (d.increment_tile_cols_log2) is (1)
 					d.TileColsLog2 is (d.TileColsLog2) + (1);
 				;;
-				break;
+				else
+					break;
+				;;
 			;;
 			tileWidthSb is ((((sbCols) + (((1) << (d.TileColsLog2)))) - (1))) >> (d.TileColsLog2);
 			i is 0;
@@ -1045,7 +1049,9 @@ phi.MdAv1Syn:Library
 				if (d.increment_tile_rows_log2) is (1)
 					d.TileRowsLog2 is (d.TileRowsLog2) + (1);
 				;;
-				break;
+				else
+					break;
+				;;
 			;;
 			tileHeightSb is ((((sbRows) + (((1) << (d.TileRowsLog2)))) - (1))) >> (d.TileRowsLog2);
 			i is 0;
@@ -1200,6 +1206,8 @@ phi.MdAv1Syn:Library
 			if ((d.use_128x128_superblock) is not 0)
 				d.lr_unit_shift is (MdAv1Bits.f: d (1));
 				d.lr_unit_shift is (d.lr_unit_shift) + (1);
+			;;
+			else
 				d.lr_unit_shift is (MdAv1Bits.f: d (1));
 				if ((d.lr_unit_shift) is not 0)
 					d.lr_unit_extra_shift is (MdAv1Bits.f: d (1));
@@ -1460,6 +1468,7 @@ phi.MdAv1Syn:Library
 				d.subexp_more_bits is (MdAv1Bits.f: d (1));
 				if ((d.subexp_more_bits) is not 0)
 					i is (i) + (1);
+					mk is (mk) + (a);
 				;;
 				else
 					d.subexp_bits is (MdAv1Bits.f: d (b2));
@@ -2211,6 +2220,7 @@ phi.MdAv1Syn:Library
 			if (d.delta_q_abs) is (DELTA_Q_SMALL)
 				d.delta_q_rem_bits is (MdAv1Sym.L: d (3));
 				d.delta_q_rem_bits is (d.delta_q_rem_bits) + (1);
+				d.delta_q_abs_bits is (MdAv1Sym.L: d (d.delta_q_rem_bits));
 				d.delta_q_abs is ((d.delta_q_abs_bits) + (((1) << (d.delta_q_rem_bits)))) + (1);
 			;;
 			if ((d.delta_q_abs) is not 0)
@@ -3245,9 +3255,9 @@ phi.MdAv1Syn:Library
 					while (x) < ((num4x4W) * (4))
 						call MdAv1Proc.predict_inter: d (plane) ((baseX) + (x)) ((baseY) + (y)) (predW) (predH) ((candRow) + (r)) ((candCol) + (c));
 						c is (c) + (1);
-						r is (r) + (1);
 						x is (x) + (predW);
 					;;
+					r is (r) + (1);
 					y is (y) + (predH);
 				;;
 			;;
@@ -3724,6 +3734,10 @@ phi.MdAv1Syn:Library
 					length is 0;
 					while true
 						length is (length) + (1);
+						if length > 32
+							throw 'AV1: a coefficient\'s Golomb code is too long';
+						;;
+						d.golomb_length_bit is (MdAv1Sym.L: d (1));
 						if not (not (((d.golomb_length_bit) is not 0))) break;
 					;;
 					x is 1;
@@ -3882,93 +3896,94 @@ phi.MdAv1Syn:Library
 						d.palette_colors_y:(idx) is d.PaletteCache:(i);
 						idx is (idx) + (1);
 					;;
-					if (idx) < (d.PaletteSizeY)
-						d.palette_colors_y:(idx) is (MdAv1Sym.L: d (d.BitDepth));
+					i is (i) + (1);
+				;;
+				if (idx) < (d.PaletteSizeY)
+					d.palette_colors_y:(idx) is (MdAv1Sym.L: d (d.BitDepth));
+					idx is (idx) + (1);
+				;;
+				if (idx) < (d.PaletteSizeY)
+					minBits is (d.BitDepth) - (3);
+					d.palette_num_extra_bits_y is (MdAv1Sym.L: d (2));
+					paletteBits is (minBits) + (d.palette_num_extra_bits_y);
+				;;
+				while (idx) < (d.PaletteSizeY)
+					d.palette_delta_y is (MdAv1Sym.L: d (paletteBits));
+					d.palette_delta_y is (d.palette_delta_y) + (1);
+					d.palette_colors_y:(idx) is (MdAv1M.Clip1: d ((d.palette_colors_y:((idx) - (1))) + (d.palette_delta_y)));
+					range is ((((1) << (d.BitDepth))) - (d.palette_colors_y:(idx))) - (1);
+					paletteBits is (MdAv1M.Min: (paletteBits) ((MdAv1M.CeilLog2: (range))));
+					idx is (idx) + (1);
+				;;
+				call MdAv1Syn.sort: d (addr d.palette_colors_y) (0) ((d.PaletteSizeY) - (1));
+			;;
+		;;
+		if (((d.HasChroma) is not 0)) and ((d.UVMode) is (DC_PRED))
+			d.has_palette_uv is (MdAv1Cdf.has_palette_uv: d);
+			if ((d.has_palette_uv) is not 0)
+				d.palette_size_uv_minus_2 is (MdAv1Cdf.palette_size_uv_minus_2: d);
+				d.PaletteSizeUV is (d.palette_size_uv_minus_2) + (2);
+				cacheN is (MdAv1Syn.get_palette_cache: d (1));
+				idx is 0;
+				i is 0;
+				while ((i) < (cacheN)) and ((idx) < (d.PaletteSizeUV))
+					d.use_palette_color_cache_u is (MdAv1Sym.L: d (1));
+					if ((d.use_palette_color_cache_u) is not 0)
+						d.palette_colors_u:(idx) is d.PaletteCache:(i);
 						idx is (idx) + (1);
-						if (idx) < (d.PaletteSizeY)
-							minBits is (d.BitDepth) - (3);
-							d.palette_num_extra_bits_y is (MdAv1Sym.L: d (2));
-							paletteBits is (minBits) + (d.palette_num_extra_bits_y);
-						;;
-						while (idx) < (d.PaletteSizeY)
-							d.palette_delta_y is (MdAv1Sym.L: d (paletteBits));
-							d.palette_delta_y is (d.palette_delta_y) + (1);
-							range is ((((1) << (d.BitDepth))) - (d.palette_colors_y:(idx))) - (1);
-							paletteBits is (MdAv1M.Min: (paletteBits) ((MdAv1M.CeilLog2: (range))));
-							idx is (idx) + (1);
-							call MdAv1Syn.sort: d (addr d.palette_colors_y) (0) ((d.PaletteSizeY) - (1));
-						;;
-					;;
-					if (((d.HasChroma) is not 0)) and ((d.UVMode) is (DC_PRED))
-						d.has_palette_uv is (MdAv1Cdf.has_palette_uv: d);
-						if ((d.has_palette_uv) is not 0)
-							d.palette_size_uv_minus_2 is (MdAv1Cdf.palette_size_uv_minus_2: d);
-							d.PaletteSizeUV is (d.palette_size_uv_minus_2) + (2);
-							cacheN is (MdAv1Syn.get_palette_cache: d (1));
-							idx is 0;
-							i is 0;
-							while ((i) < (cacheN)) and ((idx) < (d.PaletteSizeUV))
-								d.use_palette_color_cache_u is (MdAv1Sym.L: d (1));
-								if ((d.use_palette_color_cache_u) is not 0)
-									d.palette_colors_u:(idx) is d.PaletteCache:(i);
-									idx is (idx) + (1);
-								;;
-								if (idx) < (d.PaletteSizeUV)
-									d.palette_colors_u:(idx) is (MdAv1Sym.L: d (d.BitDepth));
-									idx is (idx) + (1);
-									if (idx) < (d.PaletteSizeUV)
-										minBits is (d.BitDepth) - (3);
-										d.palette_num_extra_bits_u is (MdAv1Sym.L: d (2));
-										paletteBits is (minBits) + (d.palette_num_extra_bits_u);
-									;;
-									while (idx) < (d.PaletteSizeUV)
-										d.palette_delta_u is (MdAv1Sym.L: d (paletteBits));
-										d.palette_colors_u:(idx) is (MdAv1M.Clip1: d ((d.palette_colors_u:((idx) - (1))) + (d.palette_delta_u)));
-										range is (((1) << (d.BitDepth))) - (d.palette_colors_u:(idx));
-										paletteBits is (MdAv1M.Min: (paletteBits) ((MdAv1M.CeilLog2: (range))));
-										idx is (idx) + (1);
-										call MdAv1Syn.sort: d (addr d.palette_colors_u) (0) ((d.PaletteSizeUV) - (1));
-										d.delta_encode_palette_colors_v is (MdAv1Sym.L: d (1));
-										if ((d.delta_encode_palette_colors_v) is not 0)
-											minBits is (d.BitDepth) - (4);
-											maxVal is (1) << (d.BitDepth);
-											d.palette_num_extra_bits_v is (MdAv1Sym.L: d (2));
-											paletteBits is (minBits) + (d.palette_num_extra_bits_v);
-											d.palette_colors_v:(0) is (MdAv1Sym.L: d (d.BitDepth));
-											idx is 1;
-											while (idx) < (d.PaletteSizeUV)
-												d.palette_delta_v is (MdAv1Sym.L: d (paletteBits));
-												if ((d.palette_delta_v) is not 0)
-													d.palette_delta_sign_bit_v is (MdAv1Sym.L: d (1));
-													if ((d.palette_delta_sign_bit_v) is not 0)
-														d.palette_delta_v is (0 - (d.palette_delta_v));
-													;;
-												;;
-												val is (d.palette_colors_v:((idx) - (1))) + (d.palette_delta_v);
-												if (val) < (0)
-													val is (val) + (maxVal);
-												;;
-												if (val) >= (maxVal)
-													val is (val) - (maxVal);
-												;;
-												d.palette_colors_v:(idx) is (MdAv1M.Clip1: d (val));
-												idx is (idx) + (1);
-											;;
-										;;
-										else
-											idx is 0;
-											while (idx) < (d.PaletteSizeUV)
-												d.palette_colors_v:(idx) is (MdAv1Sym.L: d (d.BitDepth));
-												idx is (idx) + (1);
-											;;
-										;;
-									;;
-								;;
-								i is (i) + (1);
-							;;
-						;;
 					;;
 					i is (i) + (1);
+				;;
+				if (idx) < (d.PaletteSizeUV)
+					d.palette_colors_u:(idx) is (MdAv1Sym.L: d (d.BitDepth));
+					idx is (idx) + (1);
+				;;
+				if (idx) < (d.PaletteSizeUV)
+					minBits is (d.BitDepth) - (3);
+					d.palette_num_extra_bits_u is (MdAv1Sym.L: d (2));
+					paletteBits is (minBits) + (d.palette_num_extra_bits_u);
+				;;
+				while (idx) < (d.PaletteSizeUV)
+					d.palette_delta_u is (MdAv1Sym.L: d (paletteBits));
+					d.palette_colors_u:(idx) is (MdAv1M.Clip1: d ((d.palette_colors_u:((idx) - (1))) + (d.palette_delta_u)));
+					range is (((1) << (d.BitDepth))) - (d.palette_colors_u:(idx));
+					paletteBits is (MdAv1M.Min: (paletteBits) ((MdAv1M.CeilLog2: (range))));
+					idx is (idx) + (1);
+				;;
+				call MdAv1Syn.sort: d (addr d.palette_colors_u) (0) ((d.PaletteSizeUV) - (1));
+				d.delta_encode_palette_colors_v is (MdAv1Sym.L: d (1));
+				if ((d.delta_encode_palette_colors_v) is not 0)
+					minBits is (d.BitDepth) - (4);
+					maxVal is (1) << (d.BitDepth);
+					d.palette_num_extra_bits_v is (MdAv1Sym.L: d (2));
+					paletteBits is (minBits) + (d.palette_num_extra_bits_v);
+					d.palette_colors_v:(0) is (MdAv1Sym.L: d (d.BitDepth));
+					idx is 1;
+					while (idx) < (d.PaletteSizeUV)
+						d.palette_delta_v is (MdAv1Sym.L: d (paletteBits));
+						if ((d.palette_delta_v) is not 0)
+							d.palette_delta_sign_bit_v is (MdAv1Sym.L: d (1));
+							if ((d.palette_delta_sign_bit_v) is not 0)
+								d.palette_delta_v is (0 - (d.palette_delta_v));
+							;;
+						;;
+						val is (d.palette_colors_v:((idx) - (1))) + (d.palette_delta_v);
+						if (val) < (0)
+							val is (val) + (maxVal);
+						;;
+						if (val) >= (maxVal)
+							val is (val) - (maxVal);
+						;;
+						d.palette_colors_v:(idx) is (MdAv1M.Clip1: d (val));
+						idx is (idx) + (1);
+					;;
+				;;
+				else
+					idx is 0;
+					while (idx) < (d.PaletteSizeUV)
+						d.palette_colors_v:(idx) is (MdAv1Sym.L: d (d.BitDepth));
+						idx is (idx) + (1);
+					;;
 				;;
 			;;
 		;;
@@ -4001,29 +4016,37 @@ phi.MdAv1Syn:Library
 				if ((n) is (0)) or ((leftC) is not (d.PaletteCache:((n) - (1))))
 					d.PaletteCache:(n) is leftC;
 					n is (n) + (1);
-					leftIdx is (leftIdx) + (1);
-					if ((n) is (0)) or ((aboveC) is not (d.PaletteCache:((n) - (1))))
-						d.PaletteCache:(n) is aboveC;
-						n is (n) + (1);
-						aboveIdx is (aboveIdx) + (1);
-						leftIdx is (leftIdx) + (1);
-					;;
 				;;
-				while (aboveIdx) < (aboveN)
-					val is d.PaletteColors:((((plane) * d.MiRowsAlloc + ((d.MiRow) - (1))) * d.MiStride + (d.MiCol)) * 8 + (aboveIdx));
-					aboveIdx is (aboveIdx) + (1);
-					d.PaletteCache:(n) is val;
+				leftIdx is (leftIdx) + (1);
+			;;
+			else
+				if ((n) is (0)) or ((aboveC) is not (d.PaletteCache:((n) - (1))))
+					d.PaletteCache:(n) is aboveC;
 					n is (n) + (1);
 				;;
-				while (leftIdx) < (leftN)
-					val is d.PaletteColors:((((plane) * d.MiRowsAlloc + (d.MiRow)) * d.MiStride + ((d.MiCol) - (1))) * 8 + (leftIdx));
+				aboveIdx is (aboveIdx) + (1);
+				if (leftC) is (aboveC)
 					leftIdx is (leftIdx) + (1);
-					d.PaletteCache:(n) is val;
-					n is (n) + (1);
 				;;
-				return n;
 			;;
 		;;
+		while (aboveIdx) < (aboveN)
+			val is d.PaletteColors:((((plane) * d.MiRowsAlloc + ((d.MiRow) - (1))) * d.MiStride + (d.MiCol)) * 8 + (aboveIdx));
+			aboveIdx is (aboveIdx) + (1);
+			if ((n) is (0)) or ((val) is not (d.PaletteCache:((n) - (1))))
+				d.PaletteCache:(n) is val;
+				n is (n) + (1);
+			;;
+		;;
+		while (leftIdx) < (leftN)
+			val is d.PaletteColors:((((plane) * d.MiRowsAlloc + (d.MiRow)) * d.MiStride + ((d.MiCol) - (1))) * 8 + (leftIdx));
+			leftIdx is (leftIdx) + (1);
+			if ((n) is (0)) or ((val) is not (d.PaletteCache:((n) - (1))))
+				d.PaletteCache:(n) is val;
+				n is (n) + (1);
+			;;
+		;;
+		return n;
 	[end: 0]
 
 	[transform_type: ptr<MdAv1> d: 0; int x4: 0; int y4: 0; int txSz: 0;]
@@ -4526,6 +4549,7 @@ phi.MdAv1Syn:Library
 				d.subexp_more_bools is (MdAv1Sym.L: d (1));
 				if ((d.subexp_more_bools) is not 0)
 					i is (i) + (1);
+					mk is (mk) + (a);
 				;;
 				else
 					d.subexp_bools is (MdAv1Sym.L: d (b2));
