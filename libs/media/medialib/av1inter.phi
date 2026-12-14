@@ -210,7 +210,7 @@ phi.MdAv1Inter:Library
 			;;
 		;;
 		if d.inter_tmp is 0
-			d.inter_tmp is new int[TMP_ROWS * PS];
+			d.inter_tmp is new int[(TMP_ROWS + 1) * PS];         # (and a row for the unscaled filter's sums)
 			if d.inter_tmp is 0
 				throw 'AV1: no memory for inter prediction';
 			;;
@@ -497,6 +497,150 @@ phi.MdAv1Inter:Library
 		res:1 is lastY;
 	[end]
 
+	# block_inter for a reference of the frame's own size (xStep and yStep 1 << SCALE_SUBPEL_BITS),
+	# which is nearly every block: each row's samples share one filter, so its taps are read once and
+	# the loops run a row at a time, in the form PHI's 64-bit optimiser makes vector code of. A
+	# whole sample position (filter phase 0) is the filter [0 0 0 128 0 0 0 0]. Rows and columns
+	# past the reference's edges are its last ones, as the specification clamps them.
+	[Unscaled: ptr<u8> src: 0; int stride: 0; int lastX: 0; int lastY: 0; int x: 0; int y: 0; int w: 0; int h: 0; int ih: 0; int filtX: 0; int filtY: 0; int round0: 0; int round1: 0; ptr<int> tmp: 0; ptr<int> pred: 0;]
+		int rnd0: 1 << (round0 - 1);
+		int rnd1: 1 << (round1 - 1);
+		int y0: (y >> MdAv1Tables.SCALE_SUBPEL_BITS) - 3;
+		int px0: (x >> MdAv1Tables.SCALE_SUBPEL_BITS) - 3;
+		int phx: (x >> 6) & MdAv1Tables.SUBPEL_MASK;
+		int phy: (y >> 6) & MdAv1Tables.SUBPEL_MASK;
+		int fx: (filtX * 16 + phx) * 8;
+		int fy: (filtY * 16 + phy) * 8;
+		int a0: Subpel_Filters:fx;
+		int a1: Subpel_Filters:(fx + 1);
+		int a2: Subpel_Filters:(fx + 2);
+		int a3: Subpel_Filters:(fx + 3);
+		int a4: Subpel_Filters:(fx + 4);
+		int a5: Subpel_Filters:(fx + 5);
+		int a6: Subpel_Filters:(fx + 6);
+		int a7: Subpel_Filters:(fx + 7);
+		bln inside: (px0 >= 0) and (px0 + w + 6 <= lastX);
+		ptr<int> sum: tmp + TMP_ROWS * PS * 4;
+		unsafe
+			while int r: 0; r < ih; r++;
+				int sr: y0 + r;
+				if sr < 0
+					sr is 0;
+				;;
+				elif sr > lastY
+					sr is lastY;
+				;;
+				ptr<u8> row: src + sr * stride;
+				ptr<int> o: tmp + r * PS * 4;
+				if inside
+					ptr<u8> q0: row + px0;
+					ptr<u8> q1: q0 + 1;
+					ptr<u8> q2: q0 + 2;
+					ptr<u8> q3: q0 + 3;
+					ptr<u8> q4: q0 + 4;
+					ptr<u8> q5: q0 + 5;
+					ptr<u8> q6: q0 + 6;
+					ptr<u8> q7: q0 + 7;
+					if phx is 0
+						while int c: 0; c < w; c++;
+							sum:c is q3:c * 128 + rnd0;
+						;;
+					;;
+					else
+						while int c: 0; c < w; c++;
+							sum:c is a0 * q0:c + a1 * q1:c + a2 * q2:c + a3 * q3:c + a4 * q4:c + a5 * q5:c + a6 * q6:c + a7 * q7:c + rnd0;
+						;;
+					;;
+					if round0 is 3
+						while int c: 0; c < w; c++;
+							o:c is sum:c >> 3;
+						;;
+					;;
+					elif round0 is 5
+						while int c: 0; c < w; c++;
+							o:c is sum:c >> 5;
+						;;
+					;;
+					else
+						while int c: 0; c < w; c++;
+							o:c is sum:c >> round0;
+						;;
+					;;
+				;;
+				else
+					while int c: 0; c < w; c++;
+						int s: 0;
+						while int t: 0; t < 8; t++;
+							int sx: px0 + c + t;
+							if sx < 0
+								sx is 0;
+							;;
+							elif sx > lastX
+								sx is lastX;
+							;;
+							s is s + Subpel_Filters:(fx + t) * row:sx;
+						;;
+						o:c is (s + rnd0) >> round0;
+					;;
+				;;
+			;;
+			int b0: Subpel_Filters:fy;
+			int b1: Subpel_Filters:(fy + 1);
+			int b2: Subpel_Filters:(fy + 2);
+			int b3: Subpel_Filters:(fy + 3);
+			int b4: Subpel_Filters:(fy + 4);
+			int b5: Subpel_Filters:(fy + 5);
+			int b6: Subpel_Filters:(fy + 6);
+			int b7: Subpel_Filters:(fy + 7);
+			while int r: 0; r < h; r++;
+				ptr<int> i0: tmp + r * PS * 4;
+				ptr<int> i1: i0 + PS * 4;
+				ptr<int> i2: i1 + PS * 4;
+				ptr<int> i3: i2 + PS * 4;
+				ptr<int> i4: i3 + PS * 4;
+				ptr<int> i5: i4 + PS * 4;
+				ptr<int> i6: i5 + PS * 4;
+				ptr<int> i7: i6 + PS * 4;
+				ptr<int> o: pred + r * PS * 4;
+				if phy is 0
+					while int c: 0; c < w; c++;
+						sum:c is i3:c * 128 + rnd1;
+					;;
+				;;
+				else
+					while int c: 0; c < w; c++;
+						sum:c is b0 * i0:c + b1 * i1:c + b2 * i2:c + b3 * i3:c + b4 * i4:c + b5 * i5:c + b6 * i6:c + b7 * i7:c + rnd1;
+					;;
+				;;
+				if round1 is 11
+					while int c: 0; c < w; c++;
+						o:c is sum:c >> 11;
+					;;
+				;;
+				elif round1 is 7
+					while int c: 0; c < w; c++;
+						o:c is sum:c >> 7;
+					;;
+				;;
+				elif round1 is 9
+					while int c: 0; c < w; c++;
+						o:c is sum:c >> 9;
+					;;
+				;;
+				elif round1 is 5
+					while int c: 0; c < w; c++;
+						o:c is sum:c >> 5;
+					;;
+				;;
+				else
+					while int c: 0; c < w; c++;
+						o:c is sum:c >> round1;
+					;;
+				;;
+			;;
+		;;
+	[end]
+
 	# 7.11.3.4: the block inter prediction process, from the picture ref (FrameStore[ refIdx ], or
 	# CurrFrame for intrabc) whose size is refUpW by refH; the w by h prediction goes to pred
 	[block_inter: ptr<MdAv1> d: 0; ptr<MdAv1Pic> refp: 0; int plane: 0; int refUpW: 0; int refH: 0; int x: 0; int y: 0; int xStep: 0; int yStep: 0; int w: 0; int h: 0; int candRow: 0; int candCol: 0; ptr<int> pred: 0;]
@@ -538,6 +682,10 @@ phi.MdAv1Inter:Library
 		int round1: d.InterRound1;
 		int rnd1: 1 << (round1 - 1);
 		int y0: (y >> MdAv1Tables.SCALE_SUBPEL_BITS) - 3;
+		if xStep is 1 << MdAv1Tables.SCALE_SUBPEL_BITS and yStep is 1 << MdAv1Tables.SCALE_SUBPEL_BITS
+			call Unscaled: src stride lastX lastY x y w h intermediateHeight filtX filtY round0 round1 tmp pred;
+			return;
+		;;
 		unsafe
 			# the horizontal filter, into intermediate
 			while int r: 0; r < intermediateHeight; r++;
