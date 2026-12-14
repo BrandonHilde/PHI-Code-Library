@@ -75,7 +75,7 @@ def tables(spec, consts):
         if not fn.endswith('.md'):
             continue
         s = open(os.path.join(spec, fn)).read()
-        for m in re.finditer(r'^([A-Z][A-Za-z0-9_]*)((?:\s*\[[^\]]*\])+)\s*=\s*\{', s, re.M):
+        for m in re.finditer(r'^\s*([A-Z][A-Za-z0-9_]*)((?:\s*\[[^\]]*\])+)\s*=\s*\{', s, re.M):
             name = m.group(1)
             dims = []
             for d in re.findall(r'\[([^\]]*)\]', m.group(2)):
