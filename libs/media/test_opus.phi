@@ -1,0 +1,245 @@
+# medialib's Opus, every day: a file of each of Opus's modes in each container medialib reads, against
+# libopus's decoding of it (tests/media/opus.*.ref.raw, made by tools/media/make_opus_test.py with
+# ffmpeg's libopus, the pre-skip dropped and the end trimmed): SILK in Ogg (mono, with in-band FEC
+# data to read past), hybrid in WebM (stereo), CELT in MP4 (stereo, three frames a packet), and 5.1
+# in Ogg (channel mapping family 1, four streams) mixed to two. Each is its length (which must be
+# the reference's: pre-skip and end trimming) and how close: the signal-to-noise ratio and the
+# largest difference. Then seeking (80 ms decoded before the place and dropped, as RFC 7845 says)
+# against libopus decoding from a clean start at the same packet (opus.*.seek.raw); then every
+# file damaged at random (a fixed seed), which must be refused with a reason or play to the end
+# without a crash; then headers medialib must refuse, with a reason.
+use medialib;
+use memory.mem;
+use user.wholefile;
+
+phi.TestOpus:Library
+{
+	u32 seed: 0x1234567;
+
+	[SuiteMain]
+		call MediaLib.Start;
+		call Against: 'silk (ogg)' 'tests/media/opus.silk.ogg' 'tests/media/opus.silk.ref.raw' 1;
+		call Against: 'hybrid (webm)' 'tests/media/opus.hybrid.webm' 'tests/media/opus.hybrid.ref.raw' 2;
+		call Against: 'celt (mp4)' 'tests/media/opus.celt.mp4' 'tests/media/opus.celt.ref.raw' 2;
+		call Against: '5.1 (ogg)' 'tests/media/opus.surround.ogg' 'tests/media/opus.surround.ref.raw' 2;
+		call Seek: 'hybrid' 'tests/media/opus.hybrid.webm' 'tests/media/opus.hybrid.seek.raw' 300;
+		call Seek: 'celt' 'tests/media/opus.celt.mp4' 'tests/media/opus.celt.seek.raw' 250;
+		call Damaged: 'tests/media/opus.silk.ogg';
+		call Damaged: 'tests/media/opus.hybrid.webm';
+		call Damaged: 'tests/media/opus.celt.mp4';
+		call Damaged: 'tests/media/opus.surround.ogg';
+		call Headers;
+	[end]
+
+	[Load: str path: ''; ptr<u32> len: 0; : ptr<u8>]
+		int size: (WholeFile.Size: path);
+		if size <= 0
+			log 'no ' path '\n';
+			exit 1;
+		;;
+		ptr<u8> all: new u8[size];
+		int got: (OS.ReadFile: path all size);
+		len:0 is got as u32;
+	[end: all]
+
+	# the reference's sample k (of ref_ch channels, little-endian 16 bits) for frame f's channel c
+	[Ref: ptr<u8> rb: 0; int f: 0; int c: 0; int ref_ch: 2; : int]
+		int k: f * ref_ch;
+		if ref_ch is 2
+			k++ c;
+		;;
+		int r: ((rb:(k * 2 + 1) as int) << 8) | (rb:(k * 2) as int);
+		if r >= 32768
+			r is r - 65536;
+		;;
+	[end: r]
+
+	# what's left of signal over noise, in whole dB ('exact' for no noise)
+	[Snr: i64 sig: 0; i64 err: 0; : str]
+		if err is 0 return 'exact';
+		if sig is 0 return 'no signal';
+		f64 db: 10.0 * (Float.Log10: (sig as f64) / (err as f64));
+		str s: (((Float.Floor: db) as int) ' dB');
+	[end: s]
+
+	# a file against its reference: its length, and how close
+	[Against: str name: ''; str path: ''; str ref_path: ''; int ref_ch: 2;]
+		u32 len: 0;
+		ptr<u8> data: (Load: path addr len);
+		u32 rlen: 0;
+		ptr<u8> rb: (Load: ref_path addr rlen);
+		int ref_n: (rlen / (2 * ref_ch as u32)) as int;
+		ptr<MdMedia> m: (MdMedia.Open: data len);
+		if m is 0 or not m.has_audio
+			log 'opus ' name ': ' MdMedia.error '\n';
+			return;
+		;;
+		int at_: 0;
+		int worst: 0;
+		i64 sig: 0;
+		i64 err: 0;
+		while (m.ReadAudio) > 0
+			while int k: 0; k < m.frames; k++;
+				if at_ < ref_n
+					while int c: 0; c < 2; c++;
+						int r: (Ref: rb at_ c ref_ch);
+						int d: m.pcm:(k * 2 + c) - r;
+						if d < 0
+							d is 0 - d;
+						;;
+						if d > worst
+							worst is d;
+						;;
+						sig++ (r * r) as i64;
+						err++ (d * d) as i64;
+					;;
+				;;
+				at_++;
+			;;
+		;;
+		log 'opus ' name ': ' m.rate ' Hz, ' m.channels ' channel(s), ' at_ ' frames (the reference ' ref_n '); SNR ' (Snr: sig err) ', the largest difference ' worst '\n';
+		call MdMedia.Close: m;
+		free data;
+		free rb;
+	[end]
+
+	# seeking to ms: where it starts, and its first 200 ms against libopus decoding from a clean start
+	# at the same packet as MdMedia (80 ms before the one holding ms): seek_path's 9600 frames
+	[Seek: str name: ''; str path: ''; str seek_path: ''; int ms: 0;]
+		u32 len: 0;
+		ptr<u8> data: (Load: path addr len);
+		u32 rlen: 0;
+		ptr<u8> rb: (Load: seek_path addr rlen);
+		int ref_n: (rlen / 4) as int;
+		ptr<MdMedia> m: (MdMedia.Open: data len);
+		if m is 0
+			log 'opus ' name ': ' MdMedia.error '\n';
+			return;
+		;;
+		# (all of it first, so the seek is from the end)
+		while (m.ReadAudio) > 0
+		;;
+		call m.SeekAudio: (ms as i64) * 1000;
+		int got: 0;
+		int worst: 0;
+		i64 sig: 0;
+		i64 err: 0;
+		int first: -1;
+		while got < ref_n and (m.ReadAudio) > 0
+			if first < 0
+				first is (m.audio_us / 1000) as int;
+			;;
+			while int k: 0; k < m.frames and got < ref_n; k++;
+				while int c: 0; c < 2; c++;
+					int r: (Ref: rb got c 2);
+					int d: m.pcm:(k * 2 + c) - r;
+					if d < 0
+						d is 0 - d;
+					;;
+					if d > worst
+						worst is d;
+					;;
+					sig++ (r * r) as i64;
+					err++ (d * d) as i64;
+				;;
+				got++;
+			;;
+		;;
+		log 'opus ' name ': sought to ' ms ' ms, it starts at ' first ' ms; ' got ' frames against libopus from the same packet: SNR ' (Snr: sig err) ', the largest difference ' worst '\n';
+		call MdMedia.Close: m;
+		free data;
+		free rb;
+	[end]
+
+	[Next: : u32]
+		seed is seed * 1664525 + 1013904223;
+	[end: seed >> 8]
+
+	# a file damaged 30 times: in a third of them a few bytes of its first 512 changed (the
+	# container's boxes, pages or elements, and the Opus header), in the rest its packets' bytes
+	# changed at random or a packet cut short. Each must be refused with a reason or play to the end.
+	[Damaged: str path: '';]
+		u32 len: 0;
+		ptr<u8> data: (Load: path addr len);
+		ptr<u8> work: new u8[len];
+		int played: 0;
+		int refused: 0;
+		int rounds: 30;
+		while int round: 0; round < rounds; round++;
+			call Mem.Copy: work data len;
+			if round % 3 is 0
+				u32 span: 512;
+				if span > len
+					span is len;
+				;;
+				while int f: 0; f < 3; f++;
+					work:((Next) % span) is ((Next) & 255) as u8;
+				;;
+			;;
+			ptr<MdMedia> m: (MdMedia.Open: work len);
+			if m is 0
+				if MdMedia.error.len > 0
+					refused++;
+				;;
+				continue;
+			;;
+			# (m.data is the packets' bytes: Ogg's own copy, or work)
+			if round % 3 is not 0 and m.packet_count > 0
+				while int k: 0; k < 1 + round % 6; k++;
+					ptr<MdPacket> p: m.packets + ((Next) % m.packet_count) * sizeof MdPacket;
+					if p.size is 0
+						continue;
+					;;
+					if (Next) % 4 is 0
+						p.size is (Next) % p.size;
+					;;
+					else
+						while int f: 0; f < 4; f++;
+							u32 at_byte: p.pos + (Next) % p.size;
+							m.data:at_byte is ((Next) & 255) as u8;
+						;;
+					;;
+				;;
+			;;
+			int guard: 0;
+			while (m.ReadAudio) > 0 and guard < 100000
+				guard++;
+			;;
+			if guard < 100000
+				played++;
+			;;
+			call MdMedia.Close: m;
+		;;
+		log 'opus damaged ' path ': ' played ' played to the end, ' refused ' refused with a reason, of ' rounds '\n';
+		free work;
+		free data;
+	[end]
+
+	# OpusHeads that can't be played, in an Ogg file: why each was refused
+	[Headers]
+		u32 len: 0;
+		ptr<u8> data: (Load: 'tests/media/opus.silk.ogg' addr len);
+		# (the OpusHead is the first page's packet: 28 bytes of page header, one segment)
+		u32 head: 28;
+		call Bad: data len head + 18 2 'family 2';
+		call Bad: data len head + 9 0 'no channels';
+		call Bad: data len head + 9 3 'three channels, family 0';
+		call Bad: data len head + 8 0x10 'version 16';
+		free data;
+	[end]
+
+	[Bad: ptr<u8> data: 0; u32 len: 0; u32 at_byte: 0; int v: 0; str what: '';]
+		ptr<u8> work: new u8[len];
+		call Mem.Copy: work data len;
+		work:at_byte is (v & 255) as u8;
+		ptr<MdMedia> m: (MdMedia.Open: work len);
+		if m is 0
+			log 'opus header, ' what ': refused: ' MdMedia.error '\n';
+		;;
+		else
+			log 'opus header, ' what ': opened\n';
+			call MdMedia.Close: m;
+		;;
+		free work;
+	[end]
+}

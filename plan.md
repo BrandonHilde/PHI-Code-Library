@@ -560,7 +560,8 @@ its tables worked out from fdlibm's functions so every system gets the same answ
 | Vorbis | ✓ within 1 to 4 of Brave's (libvorbis's) |
 | AAC LC | ✓ 76 to 81 dB from Apple's; HE-AAC plays its core |
 | H.264 | next: most `<video>` on the web is MP4 with it |
-| Opus, VP9 | then: Wikipedia's and YouTube's |
+| Opus | ✓ (2026-12-14) SILK, CELT, hybrid; Ogg, WebM, MP4; 5.1 mixed to two. SILK the same to the bit as libopus, hybrid 97 to 98 dB, CELT 80 to 83 dB (of libopus's float build); seeking with 80 ms of pre-roll. Not yet: SILK's concealment |
+| VP9 | then: YouTube's |
 | Media Source Extensions | for YouTube, after those |
 
 ### Phase 8: AV1 (2026-12-14)
@@ -580,8 +581,8 @@ decoding is exact, film grain included, so every conforming decoder gives the sa
 | Milestone | What | Shown by |
 |---|---|---|
 | M0 | The reference tool, the tables, test streams | ✓ the tables build; dav1d and libaom agree on the test streams |
-| M1 | Key frames: headers, the symbol decoder, partitions, every intra mode, coefficients, every transform | streams made without in-loop filters, every picture dav1d's |
-| M2 | Deblocking, CDEF, loop restoration, superres | any all-intra stream |
+| M1 | Key frames: headers, the symbol decoder, partitions, every intra mode, coefficients, every transform | ✓ 2026-12-14: streams made without in-loop filters, every picture dav1d's (`test_av1`: i1, i2); palettes too (a screen content stream) |
+| M2 | Deblocking, CDEF, loop restoration, superres | ✓ 2026-12-14: all-intra streams from libaom and SVT-AV1 with them on, every picture dav1d's (`test_av1`: i3, f1, f2) |
 | M3 | Inter frames: references, motion vector prediction, every inter mode (compound, masks, OBMC, warped motion), segmentation, skip mode | streams from libaom, SVT-AV1, rav1e and the hardware encoders |
 | M4 | Film grain, frame size changes, limits for hostile files, the README | |
 | M5 | Speed: profiling, loops the 64-bit optimiser makes vector code of, and work (tiles, rows of filtering) a program can run on threads of its own through a hook, since a library starts none | 1080p in real time; 4K at 24 frames a second is the aim |

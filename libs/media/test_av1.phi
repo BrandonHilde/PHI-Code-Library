@@ -1,0 +1,107 @@
+# medialib's AV1, every day: each test stream decoded through MdMedia and MdVideo, every picture
+# against dav1d's (tests/media/av1/*.av1.crcs, by tools/media/av1_reference.py, which can also check
+# libaom agrees): a CRC-32 of the picture's Y plane and one of its U and V planes. AV1's decoding is
+# exact, so every picture must be dav1d's.
+#   i1, i2  libaom, all intra, without in-loop filters (176x144; 130x70)
+#   i3      libaom, all intra, deblocking and CDEF
+#   f1      SVT-AV1, all intra, superres (162x98), CDEF and loop restoration
+#   f2      libaom, all intra, CDEF and loop restoration (200x130)
+use medialib;
+use data.crc32;
+use user.wholefile;
+
+phi.TestAv1:Library
+{
+	[SuiteMain]
+		call MediaLib.Start;
+		call Stream: 'i1';
+		call Stream: 'i2';
+		call Stream: 'i3';
+		call Stream: 'f1';
+		call Stream: 'f2';
+	[end]
+
+	[Load: str path: ''; ptr<int> len: 0; : ptr<u8>]
+		int size: (WholeFile.Size: path);
+		if size <= 0
+			log 'no ' path '\n';
+			return 0;
+		;;
+		ptr<u8> all: new u8[size + 1];
+		int got: (OS.ReadFile: path all size);
+		all:got is 0;
+		len:0 is got;
+	[end: all]
+
+	[Stream: str name: '';]
+		int n: 0;
+		int rn: 0;
+		ptr<u8> bytes: (Load: ('tests/media/av1/' name '.webm') addr n);
+		ptr<u8> refs: (Load: ('tests/media/av1/' name '.av1.crcs') addr rn);
+		if bytes is 0 or refs is 0 return;
+		ptr<MdMedia> m: (MdMedia.Open: bytes n as u32);
+		if m is 0
+			log name ': ' MdMedia.error '\n';
+			return;
+		;;
+		ptr<MdVideo> v: (MdVideo.Open: m);
+		if v is 0
+			log name ': ' MdMedia.error '\n';
+			call MdMedia.Close: m;
+			return;
+		;;
+		int pic: 0;
+		int good: 0;
+		int at_ref: 0;
+		while u32 k: 0; k < m.vcount; k++;
+			ptr<MdPacket> p: m.vpackets + k * sizeof MdPacket;
+			if (v.Decode: p) < 0
+				log name ': packet ' k ': ' MdMedia.error '\n';
+				break;
+			;;
+			while (v.Peek)
+				bln took: (v.Take);
+				u32 cy: 0;
+				while int y: 0; y < v.h; y++;
+					call cy is Crc32.Add: cy v.out_y + y * v.ys v.w as u32;
+				;;
+				u32 cuv: 0;
+				int cw: (v.w + 1) >> 1;
+				int ch: (v.h + 1) >> 1;
+				while int y: 0; y < ch; y++;
+					call cuv is Crc32.Add: cuv v.out_u + y * v.uvs cw as u32;
+				;;
+				while int y: 0; y < ch; y++;
+					call cuv is Crc32.Add: cuv v.out_v + y * v.uvs cw as u32;
+				;;
+				str want: '';
+				at_ref is (Line: refs at_ref want);
+				str got: '';
+				got is 'frame ' pic ' crc ' cy '/' cuv;
+				if got is want
+					good++;
+				;;
+				elif good is pic
+					log name ': ' got ', dav1d: ' want '\n';
+				;;
+				pic++;
+			;;
+		;;
+		log name ' (' m.width 'x' m.height '): ' good ' of ' pic ' pictures as dav1d makes them\n';
+		call MdVideo.Free: v;
+		call MdMedia.Close: m;
+		free bytes;
+		free refs;
+	[end]
+
+	[Line: ptr<u8> t: 0; int pos: 0; str line; : int]
+		line is '';
+		while t:pos is not 0 and t:pos is not '\n'
+			line++ t:pos as chr;
+			pos++;
+		;;
+		if t:pos is '\n'
+			pos++;
+		;;
+	[end: pos]
+}
