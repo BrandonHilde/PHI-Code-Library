@@ -1,0 +1,104 @@
+# Decodes a file's AV1 video and checks each picture against a .crcs file (tools/media/av1_reference.py),
+# saying the first that differs and how many are right. For working on MdAv1: build it beside a copy of
+# medialib's source (medialib.phi and medialib/), as a 64-bit Linux program, and run it:
+#   NASMENV=-O1 phi build av1check.phi --target linux64 -o out
+#   out/av1check FILE CRCS
+use medialib;
+use data.crc32;
+
+phi.Av1Check:Program
+{
+	str args: '';
+	args is (OS.Arguments);
+	str file: '';
+	str crcs_path: '';
+	int sp: 0;
+	while args:sp is not 0 and args:sp is not ' '
+		sp++;
+	;;
+	while int i: 0; i < sp; i++;
+		file++ args:i as chr;
+	;;
+	ptr<u8> rest: args;
+	crcs_path is rest + sp + 1;
+	ptr<u8> bytes: (Load: file);
+	int file_len: loaded;
+	ptr<u8> refs: (Load: crcs_path);
+	call MediaLib.Start;
+	ptr<MdMedia> m: (MdMedia.Open: bytes file_len as u32);
+	if m is 0
+		log 'open: ' MdMedia.error '\n';
+		exit 1;
+	;;
+	ptr<MdVideo> v: (MdVideo.Open: m);
+	if v is 0
+		log 'video: ' MdMedia.error '\n';
+		exit 1;
+	;;
+	log m.width 'x' m.height ', ' m.vcount ' packets\n';
+	int pic: 0;
+	int good: 0;
+	int ref_at: 0;
+	int t0: (OS.GetTicks);
+	while u32 k: 0; k < m.vcount; k++;
+		ptr<MdPacket> p: m.vpackets + k * sizeof MdPacket;
+		int r: (v.Decode: p);
+		if r < 0
+			log 'packet ' k ': ' MdMedia.error '\n';
+			break;
+		;;
+		while (v.Peek)
+			bln took: (v.Take);
+			u32 cy: 0;
+			while int y: 0; y < v.h; y++;
+				call cy is Crc32.Add: cy v.out_y + y * v.ys v.w as u32;
+			;;
+			u32 cuv: 0;
+			int cw: (v.w + 1) >> 1;
+			int ch: (v.h + 1) >> 1;
+			while int y: 0; y < ch; y++;
+				call cuv is Crc32.Add: cuv v.out_u + y * v.uvs cw as u32;
+			;;
+			while int y: 0; y < ch; y++;
+				call cuv is Crc32.Add: cuv v.out_v + y * v.uvs cw as u32;
+			;;
+			str want: '';
+			ref_at is (NextLine: refs ref_at want);
+			str got: '';
+			got is 'frame ' pic ' crc ' cy '/' cuv;
+			if got is want
+				good++;
+			;;
+			elif good is pic
+				log 'first difference: ' got ', dav1d: ' want ' (' v.w 'x' v.h ')\n';
+			;;
+			pic++;
+		;;
+	;;
+	log good ' of ' pic ' pictures as dav1d makes them, in ' (OS.GetTicks) - t0 ' ms\n';
+	exit 0;
+
+	int loaded: 0;
+
+	[Load: ptr<u8> path: 0; : ptr<u8>]
+		i64 size: (OS.FileSize: path);
+		if size < 0
+			log 'no file: ' path '\n';
+			exit 1;
+		;;
+		ptr<u8> b: new u8[size as int + 1];
+		loaded is (OS.ReadFile: path b size as int);
+		b:loaded is 0;
+	[end: b]
+
+	[NextLine: ptr<u8> t: 0; int at_: 0; str line; : int]
+		line is '';
+		while t:at_ is not 0 and t:at_ is not '\n'
+			line++ t:at_ as chr;
+			at_++;
+		;;
+		if t:at_ is '\n'
+			at_++;
+		;;
+	[end: at_]
+}
