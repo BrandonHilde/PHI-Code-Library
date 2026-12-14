@@ -560,7 +560,8 @@ its tables worked out from fdlibm's functions so every system gets the same answ
 | Vorbis | ✓ within 1 to 4 of Brave's (libvorbis's) |
 | AAC LC | ✓ 76 to 81 dB from Apple's; HE-AAC plays its core |
 | H.264 | next: most `<video>` on the web is MP4 with it |
-| Opus, VP9 | then: Wikipedia's and YouTube's |
+| Opus | ✓ (2026-12-14) SILK, CELT, hybrid; Ogg, WebM, MP4; 5.1 mixed to two. SILK the same to the bit as libopus, hybrid 97 to 98 dB, CELT 80 to 83 dB (of libopus's float build); seeking with 80 ms of pre-roll. Not yet: SILK's concealment |
+| VP9 | then: YouTube's |
 | Media Source Extensions | for YouTube, after those |
 
 ## Order, and what can run at once

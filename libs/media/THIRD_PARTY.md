@@ -1,7 +1,17 @@
 # What came from elsewhere
 
-medialib's code is its own or this repository's (its VP8 key frames are imagelib's decoder), and
-nothing in it came from GPL code. What came from elsewhere is fixed data, and test data.
+medialib's code is its own or this repository's (its VP8 key frames are imagelib's decoder), except
+its Opus decoder, and nothing in it came from GPL code. What came from elsewhere is fixed data, test
+data, and the Opus decoder.
+
+## Code ported from elsewhere
+
+| Where | What | From | License |
+|---|---|---|---|
+| `medialib/opus.phi`, `opusrange.phi`, `opussilk.phi`, `opuscelt.phi` | Opus's decoder (RFC 6716): packets and modes, the range decoder, SILK, CELT | libopus's fixed-point decoder (github.com/xiph/opus, master of 2026-12-10, `8d6e81c`): `src/opus_decoder.c`, `src/opus.c`, `celt/` and `silk/`, written again in PHI (RFC 6716's reference decoder is the same code, an earlier version) | BSD 3-clause (Copyright 2001-2023 Xiph.Org, Skype Limited, Octasic, Jean-Marc Valin, Timothy B. Terriberry, CSIRO, Gregory Maxwell, Mark Borgerding, Erik de Castro Lopo, Mozilla, Amazon) |
+
+A program that plays Opus carries this code and the tables below, so its notices should include
+libopus's BSD license (its `COPYING`), as for VP8's and H.264's tables.
 
 ## Data built into programs
 
@@ -12,6 +22,8 @@ nothing in it came from GPL code. What came from elsewhere is fixed data, and te
 
 | `medialib/vorbistables.phi` | Vorbis's floor1_inverse_dB_table | The Vorbis I specification (xiph.org), read by `tools/media/vorbis_tables.py` | Xiph.Org's specification (the codec is free of licensing and patents) |
 | `medialib/aactables.phi` | AAC's Huffman codebooks and scalefactor bands (ISO/IEC 14496-3's) | The PacketVideo AAC decoder (`hcbtables_binary.cpp`, `decode_huff_cw_binary.cpp`, `sfb.cpp`) in Android's source (android.googlesource.com/platform/frameworks/base, android-2.3.7_r1, media/libstagefright/codecs/aacdec), worked out by `tools/media/aac_tables.py` | Apache 2.0 (PacketVideo) |
+| `medialib/opussilktables.phi` | SILK's codebooks and probability tables (NLSF, gains, pitch lags, LTP, pulses, stereo prediction), its LSF cosine table and resampler filters | libopus's `silk/tables_*.c`, `table_LSF_cos.c`, `pitch_est_tables.c`, `resampler_rom.*`, read by `tools/media/opus_silk_tables.py` | BSD 3-clause (libopus, above) |
+| `medialib/opusceltables.phi` | CELT's band edges, allocation vectors, energy probability model, pulse cache, PVQ counts and log2 fractions | libopus's `celt/modes.c`, `static_modes_fixed.h`, `quant_bands.c`, `cwrs.c`, `rate.c`, read and checked by `tools/media/opus_celt_tables.py` | BSD 3-clause (libopus, above) |
 | `medialib/h264tables.phi` | H.264's CABAC context initialisation (m, n), rangeTabLPS and state transitions, zigzag scans, 8x8 significance contexts, normAdjust, chroma QP, deblocking alpha/beta/tc0, default scaling lists (ITU-T H.264's tables) | openh264 (`codec/common/src/common_tables.cpp`, `codec/decoder/core/inc/wels_common_basis.h`, `codec/decoder/core/src/deblocking.cpp`, github.com/cisco/openh264), read by `tools/media/h264_tables.py` | BSD 2-clause (Cisco Systems) |
 
 A program that plays VP8 carries these tables, so its notices should include libwebp's and RFC 6386's
@@ -33,4 +45,6 @@ Read by the tests, never built into a program.
 | `tests/media/flower.vp8.crcs` | libvpx's pictures of `flower.webm`, by CRC | made by `tools/media/vp8_reference.py` through Brave's WebCodecs | (made here) |
 | `tests/media/flower.h264.crcs` | A browser's decoding of `flower.mp4`'s pictures, by CRC | made by `tools/media/h264_reference.py` through Brave's WebCodecs | (made here) |
 | `tests/media/flower.low.video.mp4`, `flower.low.h264.crcs` | `flower.mp4`'s video made small (224x128, 15 pictures a second, 76 of them) and fragmented, and a browser's decoding of its pictures, by CRC: the low quality a player changes from | made from `flower.mp4` by macOS's `avconvert -p PresetLowQuality`, then `tools/media/fragment_mp4.py`; the CRCs by `tools/media/h264_reference.py` on what avconvert made | CC0, as `flower.mp4` |
+| `tests/media/opus.silk.ogg`, `opus.hybrid.webm`, `opus.celt.mp4`, `opus.surround.ogg` | Opus in each mode and container: the speech of `philosophy.oga` (SILK, and with made hiss as hybrid), made music (CELT), made 5.1 tones | made by `tools/media/make_opus_test.py` with ffmpeg's libopus encoder | CC0, as `philosophy.oga`, and made here |
+| `tests/media/opus.*.ref.raw`, `opus.hybrid.seek.raw`, `opus.celt.seek.raw` | libopus's decoding of them (the 5.1 mixed to two as medialib mixes it), and of the packets from where a seek starts | made by `tools/media/make_opus_test.py` with ffmpeg's libopus decoder | (made here) |
 | `tests/media/shapes.h264`, `shapes.h264.crcs` | A Baseline (CAVLC) stream, 330x186, 20 pictures of moving shapes, and its pictures by CRC | made by `tools/media/make_h264_test.py` (drawn by a script, encoded and decoded by Brave's WebCodecs) | (made here) |

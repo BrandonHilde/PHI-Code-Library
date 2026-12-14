@@ -613,3 +613,20 @@ as a 32-bit Linux program since PHI 1.1.
   the figures). What it showed that's worth keeping: weblib's atoms (every distinct tag, attribute
   and class name, 62 bytes and two blocks each) are never freed, so a page can make that table
   grow without limit in PHI OS's browser.
+
+## Writing medialib's Opus decoder (2026-12-14)
+
+No compiler bugs; these cost time porting some 6,000 lines of libopus's C:
+
+- **`ind` is a reserved word** that the language reference's list of them doesn't name (`in`, `out`,
+  `below` and the rest are named). A parameter called `out`, a natural name for a decoder's output,
+  is refused, with a good message.
+- **An index that's itself an indexed name doesn't parse:** `xc:best:0` is an error; write
+  `xc:(best:0)`.
+- **A 32-bit shift whose answer goes into an i64 sum** is warned about ("what goes past bit 31 is
+  lost"), as the reference says for `u64 big: 1 << n;`. Shift into an int first, or shift a 64-bit
+  value, whichever the C meant.
+- What worked as hoped: structs held by value inside structs (`MdOpusRange rd;`, an array of
+  `MdOpusSilkChannel ch[2];`), `addr` of their elements, recursion (libopus's `opus_decode_frame`
+  calls itself for concealment), and arithmetic shifts and truncating division matching C's, so
+  fixed-point macros such as `MULT16_32_Q15` are `((a as i64) * b) >> 15`.
