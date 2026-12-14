@@ -11,7 +11,8 @@ data, and the Opus decoder.
 | `medialib/opus.phi`, `opusrange.phi`, `opussilk.phi`, `opuscelt.phi` | Opus's decoder (RFC 6716): packets and modes, the range decoder, SILK, CELT | libopus's fixed-point decoder (github.com/xiph/opus, master of 2026-12-10, `8d6e81c`): `src/opus_decoder.c`, `src/opus.c`, `celt/` and `silk/`, written again in PHI (RFC 6716's reference decoder is the same code, an earlier version) | BSD 3-clause (Copyright 2001-2023 Xiph.Org, Skype Limited, Octasic, Jean-Marc Valin, Timothy B. Terriberry, CSIRO, Gregory Maxwell, Mark Borgerding, Erik de Castro Lopo, Mozilla, Amazon) |
 
 A program that plays Opus carries this code and the tables below, so its notices should include
-libopus's BSD license (its `COPYING`), as for VP8's and H.264's tables.
+libopus's BSD license (its `COPYING`), as for VP8's and H.264's tables. The repository's `NOTICE`
+carries it (the owner, 2026-12-14), so shipping `NOTICE` with such a program covers it.
 
 ## Data built into programs
 
