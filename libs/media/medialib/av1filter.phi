@@ -176,17 +176,18 @@ phi.MdAv1Filter:Library
 		if prevTxSz >= MdAv1Tables.TX_SIZES_ALL
 			throw 'AV1: a block the loop filter meets is damaged';
 		;;
+		# (sizes are powers of two: x % size is x & (size - 1))
 		bln isBlockEdge: false;
 		bln isTxEdge: false;
 		int baseSize: 0;
 		if pass is 0
-			isBlockEdge is (xP % MdAv1Tables.Block_Width:planeSize is 0);
-			isTxEdge is (xP % MdAv1Tables.Tx_Width:txSz is 0);
+			isBlockEdge is ((xP & (MdAv1Tables.Block_Width:planeSize - 1)) is 0);
+			isTxEdge is ((xP & (MdAv1Tables.Tx_Width:txSz - 1)) is 0);
 			baseSize is (MdAv1M.Min: MdAv1Tables.Tx_Width:prevTxSz MdAv1Tables.Tx_Width:txSz);
 		;;
 		else
-			isBlockEdge is (yP % MdAv1Tables.Block_Height:planeSize is 0);
-			isTxEdge is (yP % MdAv1Tables.Tx_Height:txSz is 0);
+			isBlockEdge is ((yP & (MdAv1Tables.Block_Height:planeSize - 1)) is 0);
+			isTxEdge is ((yP & (MdAv1Tables.Tx_Height:txSz - 1)) is 0);
 			baseSize is (MdAv1M.Min: MdAv1Tables.Tx_Height:prevTxSz MdAv1Tables.Tx_Height:txSz);
 		;;
 		# applyFilter: nothing else here has an effect when it's 0
@@ -434,50 +435,68 @@ phi.MdAv1Filter:Library
 		;;
 	[end]
 
-	# the wide filter process (7.14.6.4): v holds the samples from 7 before the edge to 6 past it
+	# The wide filter process (7.14.6.4) for its three cases (14 taps; 8 for luma; 6 for chroma), each
+	# output's sum written out: the specification's sum over taps j = -n .. n of F[Clip3(-(n + 1), n,
+	# i + j)], those within n2 of the middle counted twice, as multiples of p(n) .. q(n). v:(7 + k) is
+	# the sample k across the edge from q0, as filter_edge gathers them.
 	[wide: ptr<u8> s: 0; int across: 1; int plane: 0; int log2Size: 3; ptr<int> v: 0;]
-		int n: 6;
-		if log2Size is 3
-			n is 2;
-			if plane is 0
-				n is 3;
-			;;
-		;;
-		int n2: 1;
-		if log2Size is 3 and plane is 0
-			n2 is 0;
-		;;
-		# ext:(t + 2n) is the sample Clip3( -(n + 1), n, t ) across from the edge, for t = -2n .. 2n - 1:
-		# what output i's taps i + j read
-		int ext[26];
-		int rnd: 1 << (log2Size - 1);
 		unsafe
-			while int t: 0 - 2 * n; t < 2 * n; t++;
-				int p: t;
-				if p < 0 - (n + 1)
-					p is 0 - (n + 1);
-				;;
-				elif p > n
-					p is n;
-				;;
-				ext:(t + 2 * n) is v:(7 + p);
+			if log2Size is 4
+				int p0: v:6;
+				int p1: v:5;
+				int p2: v:4;
+				int p3: v:3;
+				int p4: v:2;
+				int p5: v:1;
+				int p6: v:0;
+				int q0: v:7;
+				int q1: v:8;
+				int q2: v:9;
+				int q3: v:10;
+				int q4: v:11;
+				int q5: v:12;
+				int q6: v:13;
+				s:(0 - 6 * across) is ((7 * p6 + 2 * p5 + 2 * p4 + p3 + p2 + p1 + p0 + q0 + 8) >> 4) as u8;
+				s:(0 - 5 * across) is ((5 * p6 + 2 * p5 + 2 * p4 + 2 * p3 + p2 + p1 + p0 + q0 + q1 + 8) >> 4) as u8;
+				s:(0 - 4 * across) is ((4 * p6 + p5 + 2 * p4 + 2 * p3 + 2 * p2 + p1 + p0 + q0 + q1 + q2 + 8) >> 4) as u8;
+				s:(0 - 3 * across) is ((3 * p6 + p5 + p4 + 2 * p3 + 2 * p2 + 2 * p1 + p0 + q0 + q1 + q2 + q3 + 8) >> 4) as u8;
+				s:(0 - 2 * across) is ((2 * p6 + p5 + p4 + p3 + 2 * p2 + 2 * p1 + 2 * p0 + q0 + q1 + q2 + q3 + q4 + 8) >> 4) as u8;
+				s:(0 - across) is ((p6 + p5 + p4 + p3 + p2 + 2 * p1 + 2 * p0 + 2 * q0 + q1 + q2 + q3 + q4 + q5 + 8) >> 4) as u8;
+				s:(0) is ((p5 + p4 + p3 + p2 + p1 + 2 * p0 + 2 * q0 + 2 * q1 + q2 + q3 + q4 + q5 + q6 + 8) >> 4) as u8;
+				s:(across) is ((p4 + p3 + p2 + p1 + p0 + 2 * q0 + 2 * q1 + 2 * q2 + q3 + q4 + q5 + 2 * q6 + 8) >> 4) as u8;
+				s:(2 * across) is ((p3 + p2 + p1 + p0 + q0 + 2 * q1 + 2 * q2 + 2 * q3 + q4 + q5 + 3 * q6 + 8) >> 4) as u8;
+				s:(3 * across) is ((p2 + p1 + p0 + q0 + q1 + 2 * q2 + 2 * q3 + 2 * q4 + q5 + 4 * q6 + 8) >> 4) as u8;
+				s:(4 * across) is ((p1 + p0 + q0 + q1 + q2 + 2 * q3 + 2 * q4 + 2 * q5 + 5 * q6 + 8) >> 4) as u8;
+				s:(5 * across) is ((p0 + q0 + q1 + q2 + q3 + 2 * q4 + 2 * q5 + 7 * q6 + 8) >> 4) as u8;
+				return;
 			;;
-			# the window of 2n + 1 taps at output i starts at ext:(i + n); taps within n2 of the middle count twice
-			int sum: 0;
-			while int k: 0; k <= 2 * n; k++;
-				sum is sum + ext:k;
+			if plane is 0
+				int p0: v:6;
+				int p1: v:5;
+				int p2: v:4;
+				int p3: v:3;
+				int q0: v:7;
+				int q1: v:8;
+				int q2: v:9;
+				int q3: v:10;
+				s:(0 - 3 * across) is ((3 * p3 + 2 * p2 + p1 + p0 + q0 + 4) >> 3) as u8;
+				s:(0 - 2 * across) is ((2 * p3 + p2 + 2 * p1 + p0 + q0 + q1 + 4) >> 3) as u8;
+				s:(0 - across) is ((p3 + p2 + p1 + 2 * p0 + q0 + q1 + q2 + 4) >> 3) as u8;
+				s:(0) is ((p2 + p1 + p0 + 2 * q0 + q1 + q2 + q3 + 4) >> 3) as u8;
+				s:(across) is ((p1 + p0 + q0 + 2 * q1 + q2 + 2 * q3 + 4) >> 3) as u8;
+				s:(2 * across) is ((p0 + q0 + q1 + 2 * q2 + 3 * q3 + 4) >> 3) as u8;
+				return;
 			;;
-			while int i: 0 - n; i < n; i++;
-				int at_: i + 2 * n;
-				int t: sum;
-				while int k: 0 - n2; k <= n2; k++;
-					t is t + ext:(at_ + k);
-				;;
-				s:(i * across) is ((t + rnd) >> log2Size) as u8;
-				if i + 1 < n
-					sum is sum + ext:(at_ + n + 1) - ext:(at_ - n);
-				;;
-			;;
+			int p0: v:6;
+			int p1: v:5;
+			int p2: v:4;
+			int q0: v:7;
+			int q1: v:8;
+			int q2: v:9;
+			s:(0 - 2 * across) is ((3 * p2 + 2 * p1 + 2 * p0 + q0 + 4) >> 3) as u8;
+			s:(0 - across) is ((p2 + 2 * p1 + 2 * p0 + 2 * q0 + q1 + 4) >> 3) as u8;
+			s:(0) is ((p1 + 2 * p0 + 2 * q0 + 2 * q1 + q2 + 4) >> 3) as u8;
+			s:(across) is ((p0 + 2 * q0 + 2 * q1 + 3 * q2 + 4) >> 3) as u8;
 		;;
 	[end]
 
