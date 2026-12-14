@@ -158,7 +158,8 @@ may change.
   github.com/AOMediaCodec/av1-spec): the syntax drafted from its syntax tables by a script and then
   finished by hand, the processes written from its text, its tables read by
   `tools/media/av1_tables.py` (each checked against its dimensions; the default CDFs against
-  dav1d's, nothing taken from dav1d). The test streams are made here from `flower.mp4`, their
+  dav1d's, nothing taken from dav1d), and its inverse DCT program written out step by step by
+  `tools/media/av1_dct.py`. The test streams are made here from `flower.mp4`, their
   pictures by dav1d (`tools/media/av1_reference.py`).
 - Opus: libopus's decoder (github.com/xiph/opus, BSD 3-clause), its fixed-point build ported to
   PHI: `opussilk.phi` from `silk/` (the same code libopus's float build decodes SILK with, so its
