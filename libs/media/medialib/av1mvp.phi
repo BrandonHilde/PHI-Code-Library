@@ -1,33 +1,1029 @@
-# MdAv1: motion vector prediction (7.10), the motion field (7.9), warp samples (7.11.3.8 inputs).
+# MdAv1: motion vector prediction (7.10.2: the find MV stack process and those it calls), the has
+# overlappable candidates process (7.10.3), the find warp samples process (7.10.4), the motion field
+# estimation process (7.9) and the set frame refs process (7.8), as the specification gives them.
+#
+# A candidate "has been written for this frame" (the scan point and add sample processes) when its
+# 4x4 has been decoded: BlockDecoded's luma plane says so for the superblock and its border, which
+# is all those processes look at (the positions above and to the right of the block, or above left).
 
 use medialib.av1tables;
 use medialib.av1state;
 
 phi.MdAv1Mvp:Library
 {
-	[find_mv_stack: ptr<MdAv1> d: 0; int a0: 0; : int]
-		throw 'AV1: find_mv_stack isn\'t done yet';
+	# ---------------------------------------------------------------- 7.10.2: find MV stack
+
+	[find_mv_stack: ptr<MdAv1> d: 0; int isCompound: 0; : int]
+		int bw4: MdAv1Tables.Num_4x4_Blocks_Wide:(d.MiSize);
+		int bh4: MdAv1Tables.Num_4x4_Blocks_High:(d.MiSize);
+		d.NumMvFound is 0;
+		d.NewMvCount is 0;
+		call SetupGlobalMv: d 0;
+		if isCompound is 1
+			call SetupGlobalMv: d 1;
+		;;
+		d.FoundMatch is 0;
+		call ScanRow: d (-1) isCompound;
+		int foundAboveMatch: d.FoundMatch;
+		d.FoundMatch is 0;
+		call ScanCol: d (-1) isCompound;
+		int foundLeftMatch: d.FoundMatch;
+		d.FoundMatch is 0;
+		if (MdAv1M.Max: bw4 bh4) <= 16
+			call ScanPoint: d (-1) bw4 isCompound;
+		;;
+		if d.FoundMatch is 1
+			foundAboveMatch is 1;
+		;;
+		d.CloseMatches is foundAboveMatch + foundLeftMatch;
+		int numNearest: d.NumMvFound;
+		int numNew: d.NewMvCount;
+		while int idx: 0; idx < numNearest; idx++;
+			d.WeightStack:idx is d.WeightStack:idx + REF_CAT_LEVEL;
+		;;
+		d.ZeroMvContext is 0;
+		if d.use_ref_frame_mvs is 1
+			call TemporalScan: d isCompound;
+		;;
+		call ScanPoint: d (-1) (-1) isCompound;
+		if d.FoundMatch is 1
+			foundAboveMatch is 1;
+		;;
+		d.FoundMatch is 0;
+		call ScanRow: d (-3) isCompound;
+		if d.FoundMatch is 1
+			foundAboveMatch is 1;
+		;;
+		d.FoundMatch is 0;
+		call ScanCol: d (-3) isCompound;
+		if d.FoundMatch is 1
+			foundLeftMatch is 1;
+		;;
+		d.FoundMatch is 0;
+		if bh4 > 1
+			call ScanRow: d (-5) isCompound;
+		;;
+		if d.FoundMatch is 1
+			foundAboveMatch is 1;
+		;;
+		d.FoundMatch is 0;
+		if bw4 > 1
+			call ScanCol: d (-5) isCompound;
+		;;
+		if d.FoundMatch is 1
+			foundLeftMatch is 1;
+		;;
+		d.TotalMatches is foundAboveMatch + foundLeftMatch;
+		call Sort: d 0 numNearest isCompound;
+		call Sort: d numNearest d.NumMvFound isCompound;
+		if d.NumMvFound < 2
+			call ExtraSearch: d isCompound;
+		;;
+		call ContextAndClamping: d isCompound numNew;
 	[end: 0]
 
-	[find_warp_samples: ptr<MdAv1> d: 0; : int]
-		throw 'AV1: find_warp_samples isn\'t done yet';
+	# 7.10.2.1: GlobalMvs[ refList ], the global motion at the block's centre
+	[SetupGlobalMv: ptr<MdAv1> d: 0; int refList: 0;]
+		int rf: d.RefFrame:refList;
+		int typ: IDENTITY;
+		if rf > INTRA_FRAME and rf <= ALTREF_FRAME
+			typ is d.GmType:rf;
+		;;
+		int mv0: 0;
+		int mv1: 0;
+		if rf <= INTRA_FRAME or rf > ALTREF_FRAME or typ is IDENTITY
+			mv0 is 0;
+			mv1 is 0;
+		;;
+		elif typ is TRANSLATION
+			mv0 is d.gm_params:(rf * 6) >> (WARPEDMODEL_PREC_BITS - 3);
+			mv1 is d.gm_params:(rf * 6 + 1) >> (WARPEDMODEL_PREC_BITS - 3);
+		;;
+		else
+			int bw: MdAv1Tables.Block_Width:(d.MiSize);
+			int bh: MdAv1Tables.Block_Height:(d.MiSize);
+			int x: d.MiCol * MI_SIZE + bw / 2 - 1;
+			int y: d.MiRow * MI_SIZE + bh / 2 - 1;
+			i64 xc: ((d.gm_params:(rf * 6 + 2) - (1 << WARPEDMODEL_PREC_BITS)) as i64) * x + (d.gm_params:(rf * 6 + 3) as i64) * y + d.gm_params:(rf * 6);
+			i64 yc: (d.gm_params:(rf * 6 + 4) as i64) * x + ((d.gm_params:(rf * 6 + 5) - (1 << WARPEDMODEL_PREC_BITS)) as i64) * y + d.gm_params:(rf * 6 + 1);
+			if d.allow_high_precision_mv is 1
+				mv0 is (MdAv1M.Round2SignedL: yc WARPEDMODEL_PREC_BITS - 3) as int;
+				mv1 is (MdAv1M.Round2SignedL: xc WARPEDMODEL_PREC_BITS - 3) as int;
+			;;
+			else
+				mv0 is ((MdAv1M.Round2SignedL: yc WARPEDMODEL_PREC_BITS - 2) as int) * 2;
+				mv1 is ((MdAv1M.Round2SignedL: xc WARPEDMODEL_PREC_BITS - 2) as int) * 2;
+			;;
+		;;
+		d.GlobalMvs:(refList * 2) is (LowerMv: d mv0);
+		d.GlobalMvs:(refList * 2 + 1) is (LowerMv: d mv1);
+	[end]
+
+	# 7.10.2.2: the row deltaRow above
+	[ScanRow: ptr<MdAv1> d: 0; int deltaRow: 0; int isCompound: 0;]
+		int bw4: MdAv1Tables.Num_4x4_Blocks_Wide:(d.MiSize);
+		int end4: (MdAv1M.Min: (MdAv1M.Min: bw4 d.MiCols - d.MiCol) 16);
+		int deltaCol: 0;
+		bln useStep16: bw4 >= 16;
+		if (MdAv1M.Abs: deltaRow) > 1
+			deltaRow is deltaRow + (d.MiRow & 1);
+			deltaCol is 1 - (d.MiCol & 1);
+		;;
+		int i: 0;
+		while i < end4
+			int mvRow: d.MiRow + deltaRow;
+			int mvCol: d.MiCol + deltaCol + i;
+			if (MdAv1Syn.is_inside: d mvRow mvCol) is 0
+				break;
+			;;
+			int len: (MdAv1M.Min: bw4 (MdAv1Tables.Num_4x4_Blocks_Wide:(d.MiSizes:(mvRow * d.MiStride + mvCol))));
+			if (MdAv1M.Abs: deltaRow) > 1
+				len is (MdAv1M.Max: 2 len);
+			;;
+			if useStep16
+				len is (MdAv1M.Max: 4 len);
+			;;
+			int weight: len * 2;
+			call AddRefMvCandidate: d mvRow mvCol isCompound weight;
+			i is i + len;
+		;;
+	[end]
+
+	# 7.10.2.3: the column deltaCol to the left
+	[ScanCol: ptr<MdAv1> d: 0; int deltaCol: 0; int isCompound: 0;]
+		int bh4: MdAv1Tables.Num_4x4_Blocks_High:(d.MiSize);
+		int end4: (MdAv1M.Min: (MdAv1M.Min: bh4 d.MiRows - d.MiRow) 16);
+		int deltaRow: 0;
+		bln useStep16: bh4 >= 16;
+		if (MdAv1M.Abs: deltaCol) > 1
+			deltaRow is 1 - (d.MiRow & 1);
+			deltaCol is deltaCol + (d.MiCol & 1);
+		;;
+		int i: 0;
+		while i < end4
+			int mvRow: d.MiRow + deltaRow + i;
+			int mvCol: d.MiCol + deltaCol;
+			if (MdAv1Syn.is_inside: d mvRow mvCol) is 0
+				break;
+			;;
+			int len: (MdAv1M.Min: bh4 (MdAv1Tables.Num_4x4_Blocks_High:(d.MiSizes:(mvRow * d.MiStride + mvCol))));
+			if (MdAv1M.Abs: deltaCol) > 1
+				len is (MdAv1M.Max: 2 len);
+			;;
+			if useStep16
+				len is (MdAv1M.Max: 4 len);
+			;;
+			int weight: len * 2;
+			call AddRefMvCandidate: d mvRow mvCol isCompound weight;
+			i is i + len;
+		;;
+	[end]
+
+	# 7.10.2.4: one position, if it's been decoded
+	[ScanPoint: ptr<MdAv1> d: 0; int deltaRow: 0; int deltaCol: 0; int isCompound: 0;]
+		int mvRow: d.MiRow + deltaRow;
+		int mvCol: d.MiCol + deltaCol;
+		int weight: 4;
+		if (MdAv1Syn.is_inside: d mvRow mvCol) is 1 and (Written: d mvRow mvCol) is 1
+			call AddRefMvCandidate: d mvRow mvCol isCompound weight;
+		;;
+	[end]
+
+	# Whether RefFrames[ mvRow ][ mvCol ] has been written for this frame: the 4x4 has been decoded
+	# (BlockDecoded's luma plane, for the superblock being decoded and the border around it). Only
+	# positions inside the tile are asked about.
+	[Written: ptr<MdAv1> d: 0; int mvRow: 0; int mvCol: 0; : int]
+		int sbMask: 15;
+		if d.use_128x128_superblock is 1
+			sbMask is 31;
+		;;
+		int y: mvRow - (d.MiRow & (0 - sbMask - 1));
+		int x: mvCol - (d.MiCol & (0 - sbMask - 1));
+		if y < 0
+			return 1;               # the superblock row above (inside the tile)
+		;;
+		if x < 0
+			return 1;               # the superblock to the left
+		;;
+		if y > sbMask + 1 or x > sbMask + 1
+			return 0;
+		;;
+	[end: d.BlockDecoded:((y + 1) * 34 + (x + 1))]
+
+	# 7.10.2.5: the motion field's candidates in the block and around it
+	[TemporalScan: ptr<MdAv1> d: 0; int isCompound: 0;]
+		int bw4: MdAv1Tables.Num_4x4_Blocks_Wide:(d.MiSize);
+		int bh4: MdAv1Tables.Num_4x4_Blocks_High:(d.MiSize);
+		int stepW4: 2;
+		if bw4 >= 16
+			stepW4 is 4;
+		;;
+		int stepH4: 2;
+		if bh4 >= 16
+			stepH4 is 4;
+		;;
+		int rows: (MdAv1M.Min: bh4 16);
+		int cols: (MdAv1M.Min: bw4 16);
+		while int deltaRow: 0; deltaRow < rows; deltaRow is deltaRow + stepH4;
+			while int deltaCol: 0; deltaCol < cols; deltaCol is deltaCol + stepW4;
+				call AddTplRefMv: d deltaRow deltaCol isCompound;
+			;;
+		;;
+		bln allowExtension: bh4 >= MdAv1Tables.Num_4x4_Blocks_High:BLOCK_8X8 and bh4 < MdAv1Tables.Num_4x4_Blocks_High:BLOCK_64X64 and bw4 >= MdAv1Tables.Num_4x4_Blocks_Wide:BLOCK_8X8 and bw4 < MdAv1Tables.Num_4x4_Blocks_Wide:BLOCK_64X64;
+		if allowExtension
+			# tplSamplePos: { bh4, -2 }, { bh4, bw4 }, { bh4 - 2, bw4 }
+			while int i: 0; i < 3; i++;
+				int deltaRow: bh4;
+				int deltaCol: bw4;
+				if i is 0
+					deltaCol is -2;
+				;;
+				elif i is 2
+					deltaRow is bh4 - 2;
+				;;
+				if (CheckSbBorder: d deltaRow deltaCol) is 1
+					call AddTplRefMv: d deltaRow deltaCol isCompound;
+				;;
+			;;
+		;;
+	[end]
+
+	# check_sb_border: within the same 64x64
+	[CheckSbBorder: ptr<MdAv1> d: 0; int deltaRow: 0; int deltaCol: 0; : int]
+		int row: (d.MiRow & 15) + deltaRow;
+		int col: (d.MiCol & 15) + deltaCol;
+		if row >= 0 and row < 16 and col >= 0 and col < 16
+			return 1;
+		;;
 	[end: 0]
 
-	[has_nearmv: ptr<MdAv1> d: 0; : int]
-		throw 'AV1: has_nearmv isn\'t done yet';
+	# 7.10.2.6: the temporal sample process (add_tpl_ref_mv)
+	[AddTplRefMv: ptr<MdAv1> d: 0; int deltaRow: 0; int deltaCol: 0; int isCompound: 0;]
+		int mvRow: (d.MiRow + deltaRow) | 1;
+		int mvCol: (d.MiCol + deltaCol) | 1;
+		if (MdAv1Syn.is_inside: d mvRow mvCol) is 0 return;
+		int x8: mvCol >> 1;
+		int y8: mvRow >> 1;
+		if deltaRow is 0 and deltaCol is 0
+			d.ZeroMvContext is 1;
+		;;
+		int ref0: d.RefFrame:0;
+		if ref0 < LAST_FRAME or ref0 > ALTREF_FRAME
+			throw 'AV1: a temporal candidate for a block with no reference frame';
+		;;
+		int at0: (((ref0 * (d.MiRowsAlloc >> 1) + y8) * (d.MiStride >> 1)) + x8) * 2;
+		int invalid: -32768;
+		if isCompound is 0
+			int c0: d.MotionFieldMvs:at0;
+			if c0 is invalid return;
+			c0 is (LowerMv: d c0);
+			int c1: (LowerMv: d d.MotionFieldMvs:(at0 + 1));
+			if deltaRow is 0 and deltaCol is 0
+				if (MdAv1M.Abs: c0 - d.GlobalMvs:0) >= 16 or (MdAv1M.Abs: c1 - d.GlobalMvs:1) >= 16
+					d.ZeroMvContext is 1;
+				;;
+				else
+					d.ZeroMvContext is 0;
+				;;
+			;;
+			int idx: 0;
+			while idx < d.NumMvFound
+				if c0 is d.RefStackMv:(idx * 4) and c1 is d.RefStackMv:(idx * 4 + 1)
+					break;
+				;;
+				idx++;
+			;;
+			if idx < d.NumMvFound
+				d.WeightStack:idx is d.WeightStack:idx + 2;
+			;;
+			elif d.NumMvFound < MAX_REF_MV_STACK_SIZE
+				int n: d.NumMvFound;
+				d.RefStackMv:(n * 4) is c0;
+				d.RefStackMv:(n * 4 + 1) is c1;
+				d.WeightStack:n is 2;
+				d.NumMvFound is n + 1;
+			;;
+		;;
+		else
+			int ref1: d.RefFrame:1;
+			if ref1 < LAST_FRAME or ref1 > ALTREF_FRAME
+				throw 'AV1: a temporal candidate for a block with no second reference frame';
+			;;
+			int at1: (((ref1 * (d.MiRowsAlloc >> 1) + y8) * (d.MiStride >> 1)) + x8) * 2;
+			int a0: d.MotionFieldMvs:at0;
+			if a0 is invalid return;
+			int b0: d.MotionFieldMvs:at1;
+			if b0 is invalid return;
+			a0 is (LowerMv: d a0);
+			int a1: (LowerMv: d d.MotionFieldMvs:(at0 + 1));
+			b0 is (LowerMv: d b0);
+			int b1: (LowerMv: d d.MotionFieldMvs:(at1 + 1));
+			if deltaRow is 0 and deltaCol is 0
+				if (MdAv1M.Abs: a0 - d.GlobalMvs:0) >= 16 or (MdAv1M.Abs: a1 - d.GlobalMvs:1) >= 16 or (MdAv1M.Abs: b0 - d.GlobalMvs:2) >= 16 or (MdAv1M.Abs: b1 - d.GlobalMvs:3) >= 16
+					d.ZeroMvContext is 1;
+				;;
+				else
+					d.ZeroMvContext is 0;
+				;;
+			;;
+			int idx: 0;
+			while idx < d.NumMvFound
+				if a0 is d.RefStackMv:(idx * 4) and a1 is d.RefStackMv:(idx * 4 + 1) and b0 is d.RefStackMv:(idx * 4 + 2) and b1 is d.RefStackMv:(idx * 4 + 3)
+					break;
+				;;
+				idx++;
+			;;
+			if idx < d.NumMvFound
+				d.WeightStack:idx is d.WeightStack:idx + 2;
+			;;
+			elif d.NumMvFound < MAX_REF_MV_STACK_SIZE
+				int n: d.NumMvFound;
+				d.RefStackMv:(n * 4) is a0;
+				d.RefStackMv:(n * 4 + 1) is a1;
+				d.RefStackMv:(n * 4 + 2) is b0;
+				d.RefStackMv:(n * 4 + 3) is b1;
+				d.WeightStack:n is 2;
+				d.NumMvFound is n + 1;
+			;;
+		;;
+	[end]
+
+	# 7.10.2.7: add_ref_mv_candidate
+	[AddRefMvCandidate: ptr<MdAv1> d: 0; int mvRow: 0; int mvCol: 0; int isCompound: 0; int weight: 0;]
+		int at_: mvRow * d.MiStride + mvCol;
+		if d.IsInters:at_ is 0 return;
+		if isCompound is 0
+			while int candList: 0; candList < 2; candList++;
+				if d.RefFrames:(at_ * 2 + candList) is d.RefFrame:0
+					call SearchStack: d mvRow mvCol candList weight;
+				;;
+			;;
+		;;
+		elif d.RefFrames:(at_ * 2) is d.RefFrame:0 and d.RefFrames:(at_ * 2 + 1) is d.RefFrame:1
+			call CompoundSearchStack: d mvRow mvCol weight;
+		;;
+	[end]
+
+	# 7.10.2.8
+	[SearchStack: ptr<MdAv1> d: 0; int mvRow: 0; int mvCol: 0; int candList: 0; int weight: 0;]
+		int at_: mvRow * d.MiStride + mvCol;
+		int candMode: d.YModes:at_;
+		int candSize: d.MiSizes:at_;
+		bln large: (MdAv1M.Min: (MdAv1Tables.Block_Width:candSize) (MdAv1Tables.Block_Height:candSize)) >= 8;
+		int c0: 0;
+		int c1: 0;
+		if (candMode is GLOBALMV or candMode is GLOBAL_GLOBALMV) and d.GmType:(d.RefFrame:0) > TRANSLATION and large
+			c0 is d.GlobalMvs:0;
+			c1 is d.GlobalMvs:1;
+		;;
+		else
+			c0 is d.Mvs:((at_ * 2 + candList) * 2);
+			c1 is d.Mvs:((at_ * 2 + candList) * 2 + 1);
+		;;
+		c0 is (LowerMv: d c0);
+		c1 is (LowerMv: d c1);
+		if (has_newmv: candMode) is 1
+			d.NewMvCount is d.NewMvCount + 1;
+		;;
+		d.FoundMatch is 1;
+		while int idx: 0; idx < d.NumMvFound; idx++;
+			if c0 is d.RefStackMv:(idx * 4) and c1 is d.RefStackMv:(idx * 4 + 1)
+				d.WeightStack:idx is d.WeightStack:idx + weight;
+				return;
+			;;
+		;;
+		if d.NumMvFound < MAX_REF_MV_STACK_SIZE
+			int n: d.NumMvFound;
+			d.RefStackMv:(n * 4) is c0;
+			d.RefStackMv:(n * 4 + 1) is c1;
+			d.WeightStack:n is weight;
+			d.NumMvFound is n + 1;
+		;;
+	[end]
+
+	# 7.10.2.9
+	[CompoundSearchStack: ptr<MdAv1> d: 0; int mvRow: 0; int mvCol: 0; int weight: 0;]
+		int at_: mvRow * d.MiStride + mvCol;
+		int candMvs[4];
+		while int k: 0; k < 4; k++;
+			candMvs:k is d.Mvs:(at_ * 4 + k);
+		;;
+		int candMode: d.YModes:at_;
+		if candMode is GLOBAL_GLOBALMV
+			while int refList: 0; refList < 2; refList++;
+				if d.GmType:(d.RefFrame:refList) > TRANSLATION
+					candMvs:(refList * 2) is d.GlobalMvs:(refList * 2);
+					candMvs:(refList * 2 + 1) is d.GlobalMvs:(refList * 2 + 1);
+				;;
+			;;
+		;;
+		while int k: 0; k < 4; k++;
+			candMvs:k is (LowerMv: d candMvs:k);
+		;;
+		d.FoundMatch is 1;
+		int idx: 0;
+		while idx < d.NumMvFound
+			if candMvs:0 is d.RefStackMv:(idx * 4) and candMvs:1 is d.RefStackMv:(idx * 4 + 1) and candMvs:2 is d.RefStackMv:(idx * 4 + 2) and candMvs:3 is d.RefStackMv:(idx * 4 + 3)
+				break;
+			;;
+			idx++;
+		;;
+		if idx < d.NumMvFound
+			d.WeightStack:idx is d.WeightStack:idx + weight;
+		;;
+		elif d.NumMvFound < MAX_REF_MV_STACK_SIZE
+			int n: d.NumMvFound;
+			while int k: 0; k < 4; k++;
+				d.RefStackMv:(n * 4 + k) is candMvs:k;
+			;;
+			d.WeightStack:n is weight;
+			d.NumMvFound is n + 1;
+		;;
+		if (has_newmv: candMode) is 1
+			d.NewMvCount is d.NewMvCount + 1;
+		;;
+	[end]
+
+	[has_newmv: int mode: 0; : int]
+		if mode is NEWMV or mode is NEW_NEWMV or mode is NEAR_NEWMV or mode is NEW_NEARMV or mode is NEAREST_NEWMV or mode is NEW_NEARESTMV
+			return 1;
+		;;
 	[end: 0]
 
+	# 7.10.2.10: lower_mv_precision, for one component
+	[LowerMv: ptr<MdAv1> d: 0; int v: 0; : int]
+		if d.allow_high_precision_mv is 1 return v;
+		if d.force_integer_mv is 1
+			int a: (MdAv1M.Abs: v);
+			int aInt: (a + 3) >> 3;
+			if v > 0
+				return aInt << 3;
+			;;
+			return 0 - (aInt << 3);
+		;;
+		if (v & 1) is 1
+			if v > 0
+				return v - 1;
+			;;
+			return v + 1;
+		;;
+	[end: v]
+
+	# 7.10.2.11: a stable sort of RefStackMv[ start..end-1 ] by weight
+	[Sort: ptr<MdAv1> d: 0; int start: 0; int end_: 0; int isCompound: 0;]
+		int comps: 2 + 2 * isCompound;
+		while end_ > start
+			int newEnd: start;
+			while int idx: start + 1; idx < end_; idx++;
+				if d.WeightStack:(idx - 1) < d.WeightStack:idx
+					# swap_stack( idx - 1, idx )
+					int temp: d.WeightStack:(idx - 1);
+					d.WeightStack:(idx - 1) is d.WeightStack:idx;
+					d.WeightStack:idx is temp;
+					while int k: 0; k < comps; k++;
+						temp is d.RefStackMv:((idx - 1) * 4 + k);
+						d.RefStackMv:((idx - 1) * 4 + k) is d.RefStackMv:(idx * 4 + k);
+						d.RefStackMv:(idx * 4 + k) is temp;
+					;;
+					newEnd is idx;
+				;;
+			;;
+			end_ is newEnd;
+		;;
+	[end]
+
+	# 7.10.2.12
+	[ExtraSearch: ptr<MdAv1> d: 0; int isCompound: 0;]
+		d.RefIdCount:0 is 0;
+		d.RefIdCount:1 is 0;
+		d.RefDiffCount:0 is 0;
+		d.RefDiffCount:1 is 0;
+		int w4: (MdAv1M.Min: 16 (MdAv1Tables.Num_4x4_Blocks_Wide:(d.MiSize)));
+		int h4: (MdAv1M.Min: 16 (MdAv1Tables.Num_4x4_Blocks_High:(d.MiSize)));
+		w4 is (MdAv1M.Min: w4 d.MiCols - d.MiCol);
+		h4 is (MdAv1M.Min: h4 d.MiRows - d.MiRow);
+		int num4x4: (MdAv1M.Min: w4 h4);
+		while int pass: 0; pass < 2; pass++;
+			int idx: 0;
+			while idx < num4x4 and d.NumMvFound < 2
+				int mvRow: d.MiRow + idx;
+				int mvCol: d.MiCol - 1;
+				if pass is 0
+					mvRow is d.MiRow - 1;
+					mvCol is d.MiCol + idx;
+				;;
+				if (MdAv1Syn.is_inside: d mvRow mvCol) is 0
+					break;
+				;;
+				call AddExtraMvCandidate: d mvRow mvCol isCompound;
+				int size: d.MiSizes:(mvRow * d.MiStride + mvCol);
+				if pass is 0
+					idx is idx + MdAv1Tables.Num_4x4_Blocks_Wide:size;
+				;;
+				else
+					idx is idx + MdAv1Tables.Num_4x4_Blocks_High:size;
+				;;
+			;;
+		;;
+		if isCompound is 1
+			int combinedMvs[8];         # [2][list][comp]
+			while int list: 0; list < 2; list++;
+				int compCount: 0;
+				while int idx: 0; idx < d.RefIdCount:list; idx++;
+					combinedMvs:((compCount * 2 + list) * 2) is d.RefIdMvs:((list * 2 + idx) * 2);
+					combinedMvs:((compCount * 2 + list) * 2 + 1) is d.RefIdMvs:((list * 2 + idx) * 2 + 1);
+					compCount++;
+				;;
+				int idx: 0;
+				while idx < d.RefDiffCount:list and compCount < 2
+					combinedMvs:((compCount * 2 + list) * 2) is d.RefDiffMvs:((list * 2 + idx) * 2);
+					combinedMvs:((compCount * 2 + list) * 2 + 1) is d.RefDiffMvs:((list * 2 + idx) * 2 + 1);
+					compCount++;
+					idx++;
+				;;
+				while compCount < 2
+					combinedMvs:((compCount * 2 + list) * 2) is d.GlobalMvs:(list * 2);
+					combinedMvs:((compCount * 2 + list) * 2 + 1) is d.GlobalMvs:(list * 2 + 1);
+					compCount++;
+				;;
+			;;
+			if d.NumMvFound is 1
+				int n: d.NumMvFound;
+				int from: 0;
+				if combinedMvs:0 is d.RefStackMv:0 and combinedMvs:1 is d.RefStackMv:1 and combinedMvs:2 is d.RefStackMv:2 and combinedMvs:3 is d.RefStackMv:3
+					from is 1;
+				;;
+				while int k: 0; k < 4; k++;
+					d.RefStackMv:(n * 4 + k) is combinedMvs:(from * 4 + k);
+				;;
+				d.WeightStack:n is 2;
+				d.NumMvFound is n + 1;
+			;;
+			else
+				while int idx: 0; idx < 2; idx++;
+					int n: d.NumMvFound;
+					while int k: 0; k < 4; k++;
+						d.RefStackMv:(n * 4 + k) is combinedMvs:(idx * 4 + k);
+					;;
+					d.WeightStack:n is 2;
+					d.NumMvFound is n + 1;
+				;;
+			;;
+		;;
+		else
+			while int idx: d.NumMvFound; idx < 2; idx++;
+				d.RefStackMv:(idx * 4) is d.GlobalMvs:0;
+				d.RefStackMv:(idx * 4 + 1) is d.GlobalMvs:1;
+			;;
+		;;
+	[end]
+
+	# 7.10.2.13
+	[AddExtraMvCandidate: ptr<MdAv1> d: 0; int mvRow: 0; int mvCol: 0; int isCompound: 0;]
+		int at_: mvRow * d.MiStride + mvCol;
+		while int candList: 0; candList < 2; candList++;
+			int candRef: d.RefFrames:(at_ * 2 + candList);
+			if candRef > INTRA_FRAME
+				if isCompound is 1
+					while int list: 0; list < 2; list++;
+						int c0: d.Mvs:((at_ * 2 + candList) * 2);
+						int c1: d.Mvs:((at_ * 2 + candList) * 2 + 1);
+						if candRef is d.RefFrame:list and d.RefIdCount:list < 2
+							int k: d.RefIdCount:list;
+							d.RefIdMvs:((list * 2 + k) * 2) is c0;
+							d.RefIdMvs:((list * 2 + k) * 2 + 1) is c1;
+							d.RefIdCount:list is k + 1;
+						;;
+						elif d.RefDiffCount:list < 2
+							if d.RefFrameSignBias:candRef is not d.RefFrameSignBias:(d.RefFrame:list)
+								c0 is 0 - c0;
+								c1 is 0 - c1;
+							;;
+							int k: d.RefDiffCount:list;
+							d.RefDiffMvs:((list * 2 + k) * 2) is c0;
+							d.RefDiffMvs:((list * 2 + k) * 2 + 1) is c1;
+							d.RefDiffCount:list is k + 1;
+						;;
+					;;
+				;;
+				else
+					int c0: d.Mvs:((at_ * 2 + candList) * 2);
+					int c1: d.Mvs:((at_ * 2 + candList) * 2 + 1);
+					if d.RefFrameSignBias:candRef is not d.RefFrameSignBias:(d.RefFrame:0)
+						c0 is 0 - c0;
+						c1 is 0 - c1;
+					;;
+					int idx: 0;
+					while idx < d.NumMvFound
+						if c0 is d.RefStackMv:(idx * 4) and c1 is d.RefStackMv:(idx * 4 + 1)
+							break;
+						;;
+						idx++;
+					;;
+					if idx is d.NumMvFound
+						d.RefStackMv:(idx * 4) is c0;
+						d.RefStackMv:(idx * 4 + 1) is c1;
+						d.WeightStack:idx is 2;
+						d.NumMvFound is idx + 1;
+					;;
+				;;
+			;;
+		;;
+	[end]
+
+	# 7.10.2.14: DrlCtxStack, the candidates clamped, NewMvContext and RefMvContext
+	[ContextAndClamping: ptr<MdAv1> d: 0; int isCompound: 0; int numNew: 0;]
+		int bw: MdAv1Tables.Block_Width:(d.MiSize);
+		int bh: MdAv1Tables.Block_Height:(d.MiSize);
+		int numLists: 1 + isCompound;
+		while int idx: 0; idx < d.NumMvFound; idx++;
+			int z: 0;
+			if idx + 1 < d.NumMvFound
+				int w0: d.WeightStack:idx;
+				int w1: d.WeightStack:(idx + 1);
+				if w0 >= REF_CAT_LEVEL
+					if w1 < REF_CAT_LEVEL
+						z is 1;
+					;;
+				;;
+				else
+					z is 2;
+				;;
+			;;
+			d.DrlCtxStack:idx is z;
+		;;
+		while int list: 0; list < numLists; list++;
+			while int idx: 0; idx < d.NumMvFound; idx++;
+				int k: (idx * 2 + list) * 2;
+				d.RefStackMv:k is (MdAv1Syn.clamp_mv_row: d d.RefStackMv:k (MV_BORDER + bh * 8));
+				d.RefStackMv:(k + 1) is (MdAv1Syn.clamp_mv_col: d d.RefStackMv:(k + 1) (MV_BORDER + bw * 8));
+			;;
+		;;
+		if d.CloseMatches is 0
+			d.NewMvContext is (MdAv1M.Min: d.TotalMatches 1);
+			d.RefMvContext is d.TotalMatches;
+		;;
+		elif d.CloseMatches is 1
+			d.NewMvContext is 3 - (MdAv1M.Min: numNew 1);
+			d.RefMvContext is 2 + d.TotalMatches;
+		;;
+		else
+			d.NewMvContext is 5 - (MdAv1M.Min: numNew 1);
+			d.RefMvContext is 5;
+		;;
+	[end]
+
+	# ---------------------------------------------------------------- 7.10.3, 7.10.4
+
+	# 7.10.3: an inter block above or to the left, at 8x8 granularity
 	[has_overlappable_candidates: ptr<MdAv1> d: 0; : int]
-		throw 'AV1: has_overlappable_candidates isn\'t done yet';
+		if d.AvailU is 1
+			int w4: MdAv1Tables.Num_4x4_Blocks_Wide:(d.MiSize);
+			int x4end: (MdAv1M.Min: d.MiCols d.MiCol + w4);
+			while int x4: d.MiCol; x4 < x4end; x4 is x4 + 2;
+				if d.RefFrames:(((d.MiRow - 1) * d.MiStride + (x4 | 1)) * 2) > INTRA_FRAME
+					return 1;
+				;;
+			;;
+		;;
+		if d.AvailL is 1
+			int h4: MdAv1Tables.Num_4x4_Blocks_High:(d.MiSize);
+			int y4end: (MdAv1M.Min: d.MiRows d.MiRow + h4);
+			while int y4: d.MiRow; y4 < y4end; y4 is y4 + 2;
+				if d.RefFrames:(((y4 | 1) * d.MiStride + d.MiCol - 1) * 2) > INTRA_FRAME
+					return 1;
+				;;
+			;;
+		;;
 	[end: 0]
 
-	[is_scaled: ptr<MdAv1> d: 0; int a0: 0; : int]
-		throw 'AV1: is_scaled isn\'t done yet';
+	# 7.10.4.1: NumSamples, NumSamplesScanned and CandList from the neighbours
+	[find_warp_samples: ptr<MdAv1> d: 0; : int]
+		d.NumSamples is 0;
+		d.NumSamplesScanned is 0;
+		int w4: MdAv1Tables.Num_4x4_Blocks_Wide:(d.MiSize);
+		int h4: MdAv1Tables.Num_4x4_Blocks_High:(d.MiSize);
+		bln doTopLeft: true;
+		bln doTopRight: true;
+		if d.AvailU is 1
+			int srcSize: d.MiSizes:((d.MiRow - 1) * d.MiStride + d.MiCol);
+			int srcW: MdAv1Tables.Num_4x4_Blocks_Wide:srcSize;
+			if w4 <= srcW
+				int colOffset: 0 - (d.MiCol & (srcW - 1));
+				if colOffset < 0
+					doTopLeft is false;
+				;;
+				if colOffset + srcW > w4
+					doTopRight is false;
+				;;
+				call AddSample: d (-1) 0;
+			;;
+			else
+				int iend: (MdAv1M.Min: w4 d.MiCols - d.MiCol);
+				int i: 0;
+				while i < iend
+					srcSize is d.MiSizes:((d.MiRow - 1) * d.MiStride + d.MiCol + i);
+					srcW is MdAv1Tables.Num_4x4_Blocks_Wide:srcSize;
+					int miStep: (MdAv1M.Min: w4 srcW);
+					call AddSample: d (-1) i;
+					i is i + miStep;
+				;;
+			;;
+		;;
+		if d.AvailL is 1
+			int srcSize: d.MiSizes:(d.MiRow * d.MiStride + d.MiCol - 1);
+			int srcH: MdAv1Tables.Num_4x4_Blocks_High:srcSize;
+			if h4 <= srcH
+				int rowOffset: 0 - (d.MiRow & (srcH - 1));
+				if rowOffset < 0
+					doTopLeft is false;
+				;;
+				call AddSample: d 0 (-1);
+			;;
+			else
+				int iend: (MdAv1M.Min: h4 d.MiRows - d.MiRow);
+				int i: 0;
+				while i < iend
+					srcSize is d.MiSizes:((d.MiRow + i) * d.MiStride + d.MiCol - 1);
+					srcH is MdAv1Tables.Num_4x4_Blocks_High:srcSize;
+					int miStep: (MdAv1M.Min: h4 srcH);
+					call AddSample: d i (-1);
+					i is i + miStep;
+				;;
+			;;
+		;;
+		if doTopLeft
+			call AddSample: d (-1) (-1);
+		;;
+		if doTopRight and (MdAv1M.Max: w4 h4) <= 16
+			call AddSample: d (-1) w4;
+		;;
+		if d.NumSamples is 0 and d.NumSamplesScanned > 0
+			d.NumSamples is 1;
+		;;
 	[end: 0]
+
+	# 7.10.4.2
+	[AddSample: ptr<MdAv1> d: 0; int deltaRow: 0; int deltaCol: 0;]
+		if d.NumSamplesScanned >= LEAST_SQUARES_SAMPLES_MAX return;
+		int mvRow: d.MiRow + deltaRow;
+		int mvCol: d.MiCol + deltaCol;
+		if (MdAv1Syn.is_inside: d mvRow mvCol) is 0 return;
+		if (Written: d mvRow mvCol) is 0 return;
+		int at_: mvRow * d.MiStride + mvCol;
+		if d.RefFrames:(at_ * 2) is not d.RefFrame:0 return;
+		if d.RefFrames:(at_ * 2 + 1) is not NONE return;
+		int candSz: d.MiSizes:at_;
+		int candW4: MdAv1Tables.Num_4x4_Blocks_Wide:candSz;
+		int candH4: MdAv1Tables.Num_4x4_Blocks_High:candSz;
+		int candRow: mvRow & (0 - candH4);
+		int candCol: mvCol & (0 - candW4);
+		int midY: candRow * 4 + candH4 * 2 - 1;
+		int midX: candCol * 4 + candW4 * 2 - 1;
+		int threshold: (MdAv1M.Clip3: 16 112 (MdAv1M.Max: (MdAv1Tables.Block_Width:(d.MiSize)) (MdAv1Tables.Block_Height:(d.MiSize))));
+		int cat: (candRow * d.MiStride + candCol) * 4;
+		int cmv0: d.Mvs:cat;
+		int cmv1: d.Mvs:(cat + 1);
+		int mvDiffRow: (MdAv1M.Abs: cmv0 - d.Mv:0);
+		int mvDiffCol: (MdAv1M.Abs: cmv1 - d.Mv:1);
+		bln valid: mvDiffRow + mvDiffCol <= threshold;
+		d.NumSamplesScanned is d.NumSamplesScanned + 1;
+		if not valid and d.NumSamplesScanned > 1 return;
+		int n: d.NumSamples;
+		d.CandList:(n * 4) is midY * 8;
+		d.CandList:(n * 4 + 1) is midX * 8;
+		d.CandList:(n * 4 + 2) is midY * 8 + cmv0;
+		d.CandList:(n * 4 + 3) is midX * 8 + cmv1;
+		if valid
+			d.NumSamples is n + 1;
+		;;
+	[end]
+
+	# has_nearmv and is_scaled are the syntax's (generated from the specification)
+	[has_nearmv: ptr<MdAv1> d: 0; : int]
+	[end: (MdAv1Syn.has_nearmv: d)]
+
+	[is_scaled: ptr<MdAv1> d: 0; int refFrame: 0; : int]
+	[end: (MdAv1Syn.is_scaled: d refFrame)]
+
+	# ---------------------------------------------------------------- 7.9: motion field estimation
 
 	[motion_field_estimation: ptr<MdAv1> d: 0; : int]
-		throw 'AV1: motion_field_estimation isn\'t done yet';
+		int w8: d.MiCols >> 1;
+		int h8: d.MiRows >> 1;
+		int rows8: d.MiRowsAlloc >> 1;
+		int stride8: d.MiStride >> 1;
+		if d.MotionFieldMvs is 0 or h8 > rows8 or w8 > stride8
+			throw 'AV1: the motion field has no room';
+		;;
+		unsafe
+			while int rf: LAST_FRAME; rf <= ALTREF_FRAME; rf++;
+				while int y: 0; y < h8; y++;
+					ptr<i16> row: d.MotionFieldMvs + ((rf * rows8 + y) * stride8) * 4;
+					while int x: 0; x < w8 * 2; x++;
+						row:x is -32768;
+					;;
+				;;
+			;;
+		;;
+		int lastIdx: d.ref_frame_idx:0;
+		int curGoldOrderHint: d.OrderHints:GOLDEN_FRAME;
+		int lastAltOrderHint: d.SavedOrderHints:(lastIdx * 8 + ALTREF_FRAME);
+		if lastAltOrderHint is not curGoldOrderHint
+			call Projection: d LAST_FRAME (-1);
+		;;
+		int refStamp: MFMV_STACK_SIZE - 2;
+		if (MdAv1Syn.get_relative_dist: d d.OrderHints:BWDREF_FRAME d.OrderHint) > 0
+			if (Projection: d BWDREF_FRAME 1) is 1
+				refStamp--;
+			;;
+		;;
+		if (MdAv1Syn.get_relative_dist: d d.OrderHints:ALTREF2_FRAME d.OrderHint) > 0
+			if (Projection: d ALTREF2_FRAME 1) is 1
+				refStamp--;
+			;;
+		;;
+		if (MdAv1Syn.get_relative_dist: d d.OrderHints:ALTREF_FRAME d.OrderHint) > 0 and refStamp >= 0
+			if (Projection: d ALTREF_FRAME 1) is 1
+				refStamp--;
+			;;
+		;;
+		if refStamp >= 0
+			call Projection: d LAST2_FRAME (-1);
+		;;
 	[end: 0]
 
-}
+	# 7.9.2: the saved motion vectors of reference src projected into MotionFieldMvs; 1 if it could be
+	[Projection: ptr<MdAv1> d: 0; int src: 0; int dstSign: 0; : int]
+		int srcIdx: d.ref_frame_idx:(src - LAST_FRAME);
+		int w8: d.MiCols >> 1;
+		int h8: d.MiRows >> 1;
+		if d.RefMiRows:srcIdx is not d.MiRows or d.RefMiCols:srcIdx is not d.MiCols return 0;
+		if d.RefFrameType:srcIdx is INTRA_ONLY_FRAME or d.RefFrameType:srcIdx is KEY_FRAME return 0;
+		ptr<MdAv1Pic> p: d.FrameStore:srcIdx;
+		if p is 0 or p.mf_ref_frames is 0 or p.mf_mvs is 0 or p.mi_rows is not d.MiRows or p.mi_cols is not d.MiCols
+			throw 'AV1: a reference without its motion field';
+		;;
+		int rows8: d.MiRowsAlloc >> 1;
+		int stride8: d.MiStride >> 1;
+		int refToCur: (MdAv1Syn.get_relative_dist: d d.OrderHints:src d.OrderHint);
+		# refOffset for each srcRef, and refToDst for each dst (each depends on nothing else)
+		int refOffsets[8];
+		int refToDsts[8];
+		while int r: LAST_FRAME; r <= ALTREF_FRAME; r++;
+			refOffsets:r is (MdAv1Syn.get_relative_dist: d d.OrderHints:src d.SavedOrderHints:(srcIdx * 8 + r));
+			refToDsts:r is (MdAv1Syn.get_relative_dist: d d.OrderHint d.OrderHints:r);
+		;;
+		while int y8: 0; y8 < h8; y8++;
+			while int x8: 0; x8 < w8; x8++;
+				int row: 2 * y8 + 1;
+				int col: 2 * x8 + 1;
+				int at_: row * p.mi_stride + col;
+				int srcRef: p.mf_ref_frames:at_;
+				if srcRef > INTRA_FRAME and srcRef <= ALTREF_FRAME
+					int refOffset: refOffsets:srcRef;
+					bln posValid: (MdAv1M.Abs: refToCur) <= MAX_FRAME_DISTANCE and (MdAv1M.Abs: refOffset) <= MAX_FRAME_DISTANCE and refOffset > 0;
+					if posValid
+						int mv0: p.mf_mvs:(at_ * 2);
+						int mv1: p.mf_mvs:(at_ * 2 + 1);
+						int proj0: (MvProjection: mv0 refToCur * dstSign refOffset);
+						int proj1: (MvProjection: mv1 refToCur * dstSign refOffset);
+						# 7.9.4: get_block_position
+						int posY8: (Project: y8 proj0 dstSign h8 MAX_OFFSET_HEIGHT);
+						int posX8: (Project: x8 proj1 dstSign w8 MAX_OFFSET_WIDTH);
+						if posY8 >= 0 and posX8 >= 0
+							d.PosY8 is posY8;
+							d.PosX8 is posX8;
+							while int dst: LAST_FRAME; dst <= ALTREF_FRAME; dst++;
+								int refToDst: refToDsts:dst;
+								int k: ((dst * rows8 + posY8) * stride8 + posX8) * 2;
+								d.MotionFieldMvs:k is (MvProjection: mv0 refToDst refOffset) as i16;
+								d.MotionFieldMvs:(k + 1) is (MvProjection: mv1 refToDst refOffset) as i16;
+							;;
+						;;
+					;;
+				;;
+			;;
+		;;
+	[end: 1]
 
+	# 7.9.3: get_mv_projection, for one component
+	[MvProjection: int v: 0; int numerator: 0; int denominator: 0; : int]
+		int clippedDenominator: (MdAv1M.Min: MAX_FRAME_DISTANCE denominator);
+		int clippedNumerator: (MdAv1M.Clip3: (0 - MAX_FRAME_DISTANCE) MAX_FRAME_DISTANCE numerator);
+		if clippedDenominator < 0
+			clippedDenominator is 0;
+		;;
+		i64 product: (v as i64) * clippedNumerator * MdAv1Tables.Div_Mult:clippedDenominator;
+		int scaled: (MdAv1M.Round2SignedL: product 14) as int;
+	[end: (MdAv1M.Clip3: (1 - (1 << 14)) ((1 << 14) - 1) scaled)]
+
+	# 7.9.4's project( ): the position moved by delta, or -1 where posValid is 0
+	[Project: int v8: 0; int delta: 0; int dstSign: 0; int max8: 0; int maxOff8: 0; : int]
+		int base8: (v8 >> 3) << 3;
+		int offset8: 0;
+		if delta >= 0
+			offset8 is delta >> (3 + 1 + MI_SIZE_LOG2);
+		;;
+		else
+			offset8 is 0 - ((0 - delta) >> (3 + 1 + MI_SIZE_LOG2));
+		;;
+		v8 is v8 + dstSign * offset8;
+		if v8 < 0 or v8 >= max8 or v8 < base8 - maxOff8 or v8 >= base8 + 8 + maxOff8
+			return -1;
+		;;
+	[end: v8]
+
+	# ---------------------------------------------------------------- 7.8: set frame refs
+
+	[set_frame_refs: ptr<MdAv1> d: 0; : int]
+		if d.OrderHintBits < 1
+			throw 'AV1: frame_refs_short_signaling without order hints';
+		;;
+		while int i: 0; i < REFS_PER_FRAME; i++;
+			d.ref_frame_idx:i is -1;
+		;;
+		d.ref_frame_idx:(LAST_FRAME - LAST_FRAME) is d.last_frame_idx;
+		d.ref_frame_idx:(GOLDEN_FRAME - LAST_FRAME) is d.gold_frame_idx;
+		int usedFrame[8];
+		while int i: 0; i < NUM_REF_FRAMES; i++;
+			usedFrame:i is 0;
+		;;
+		usedFrame:(d.last_frame_idx & 7) is 1;
+		usedFrame:(d.gold_frame_idx & 7) is 1;
+		int curFrameHint: 1 << (d.OrderHintBits - 1);
+		int shiftedOrderHints[8];
+		while int i: 0; i < NUM_REF_FRAMES; i++;
+			shiftedOrderHints:i is curFrameHint + (MdAv1Syn.get_relative_dist: d d.RefOrderHint:i d.OrderHint);
+		;;
+		# ALTREF_FRAME: the backward reference with the highest output order (find_latest_backward)
+		int rf: -1;
+		int latestOrderHint: 0;
+		while int i: 0; i < NUM_REF_FRAMES; i++;
+			int hint: shiftedOrderHints:i;
+			if usedFrame:i is 0 and hint >= curFrameHint and (rf < 0 or hint >= latestOrderHint)
+				rf is i;
+				latestOrderHint is hint;
+			;;
+		;;
+		if rf >= 0
+			d.ref_frame_idx:(ALTREF_FRAME - LAST_FRAME) is rf;
+			usedFrame:rf is 1;
+		;;
+		# BWDREF_FRAME, then ALTREF2_FRAME: the closest backward references (find_earliest_backward)
+		while int pass: 0; pass < 2; pass++;
+			rf is -1;
+			int earliestOrderHint: 0;
+			while int i: 0; i < NUM_REF_FRAMES; i++;
+				int hint: shiftedOrderHints:i;
+				if usedFrame:i is 0 and hint >= curFrameHint and (rf < 0 or hint < earliestOrderHint)
+					rf is i;
+					earliestOrderHint is hint;
+				;;
+			;;
+			if rf >= 0
+				if pass is 0
+					d.ref_frame_idx:(BWDREF_FRAME - LAST_FRAME) is rf;
+				;;
+				else
+					d.ref_frame_idx:(ALTREF2_FRAME - LAST_FRAME) is rf;
+				;;
+				usedFrame:rf is 1;
+			;;
+		;;
+		# the rest: forward references in anti-chronological order (find_latest_forward)
+		while int i: 0; i < REFS_PER_FRAME - 2; i++;
+			int refFrame: MdAv1Tables.Ref_Frame_List:i;
+			if d.ref_frame_idx:(refFrame - LAST_FRAME) < 0
+				rf is -1;
+				latestOrderHint is 0;
+				while int j: 0; j < NUM_REF_FRAMES; j++;
+					int hint: shiftedOrderHints:j;
+					if usedFrame:j is 0 and hint < curFrameHint and (rf < 0 or hint >= latestOrderHint)
+						rf is j;
+						latestOrderHint is hint;
+					;;
+				;;
+				if rf >= 0
+					d.ref_frame_idx:(refFrame - LAST_FRAME) is rf;
+					usedFrame:rf is 1;
+				;;
+			;;
+		;;
+		# any left: the reference with the smallest output order
+		rf is -1;
+		int earliestOrderHint: 0;
+		while int i: 0; i < NUM_REF_FRAMES; i++;
+			int hint: shiftedOrderHints:i;
+			if rf < 0 or hint < earliestOrderHint
+				rf is i;
+				earliestOrderHint is hint;
+			;;
+		;;
+		while int i: 0; i < REFS_PER_FRAME; i++;
+			if d.ref_frame_idx:i < 0
+				d.ref_frame_idx:i is rf;
+			;;
+		;;
+	[end: 0]
+}
