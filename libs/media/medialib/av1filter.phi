@@ -268,29 +268,81 @@ phi.MdAv1Filter:Library
 			int q1: v:8;
 			int q2: v:9;
 			int q3: v:10;
-			# the filter mask process (7.14.6.2)
-			bln hevMask: ((ad: p1 p0) > threshBd or (ad: q1 q0) > threshBd);
-			if (ad: p1 p0) > limitBd or (ad: q1 q0) > limitBd
+			# the filter mask process (7.14.6.2), each absolute difference worked out in place
+			int ap1p0: p1 - p0;
+			if ap1p0 < 0
+				ap1p0 is 0 - ap1p0;
+			;;
+			int aq1q0: q1 - q0;
+			if aq1q0 < 0
+				aq1q0 is 0 - aq1q0;
+			;;
+			int ap0q0: p0 - q0;
+			if ap0q0 < 0
+				ap0q0 is 0 - ap0q0;
+			;;
+			int ap1q1: p1 - q1;
+			if ap1q1 < 0
+				ap1q1 is 0 - ap1q1;
+			;;
+			bln hevMask: (ap1p0 > threshBd or aq1q0 > threshBd);
+			if ap1p0 > limitBd or aq1q0 > limitBd
 				continue;
 			;;
-			if (ad: p0 q0) * 2 + (ad: p1 q1) / 2 > blimitBd
+			if ap0q0 * 2 + ap1q1 / 2 > blimitBd
 				continue;
 			;;
+			int ap2p0: 0;
+			int aq2q0: 0;
 			if filterLen >= 6
-				if (ad: p2 p1) > limitBd or (ad: q2 q1) > limitBd
+				int ap2p1: p2 - p1;
+				if ap2p1 < 0
+					ap2p1 is 0 - ap2p1;
+				;;
+				int aq2q1: q2 - q1;
+				if aq2q1 < 0
+					aq2q1 is 0 - aq2q1;
+				;;
+				if ap2p1 > limitBd or aq2q1 > limitBd
 					continue;
 				;;
+				ap2p0 is p2 - p0;
+				if ap2p0 < 0
+					ap2p0 is 0 - ap2p0;
+				;;
+				aq2q0 is q2 - q0;
+				if aq2q0 < 0
+					aq2q0 is 0 - aq2q0;
+				;;
 			;;
+			int ap3p0: 0;
+			int aq3q0: 0;
 			if filterLen >= 8
-				if (ad: p3 p2) > limitBd or (ad: q3 q2) > limitBd
+				int ap3p2: p3 - p2;
+				if ap3p2 < 0
+					ap3p2 is 0 - ap3p2;
+				;;
+				int aq3q2: q3 - q2;
+				if aq3q2 < 0
+					aq3q2 is 0 - aq3q2;
+				;;
+				if ap3p2 > limitBd or aq3q2 > limitBd
 					continue;
+				;;
+				ap3p0 is p3 - p0;
+				if ap3p0 < 0
+					ap3p0 is 0 - ap3p0;
+				;;
+				aq3q0 is q3 - q0;
+				if aq3q0 < 0
+					aq3q0 is 0 - aq3q0;
 				;;
 			;;
 			bln flatMask: false;
 			if filterSize >= 8
-				flatMask is ((ad: p1 p0) <= thresholdBd and (ad: q1 q0) <= thresholdBd and (ad: p2 p0) <= thresholdBd and (ad: q2 q0) <= thresholdBd);
+				flatMask is (ap1p0 <= thresholdBd and aq1q0 <= thresholdBd and ap2p0 <= thresholdBd and aq2q0 <= thresholdBd);
 				if filterLen >= 8 and flatMask
-					flatMask is ((ad: p3 p0) <= thresholdBd and (ad: q3 q0) <= thresholdBd);
+					flatMask is (ap3p0 <= thresholdBd and aq3q0 <= thresholdBd);
 				;;
 			;;
 			bln flatMask2: false;
@@ -349,22 +401,36 @@ phi.MdAv1Filter:Library
 		if log2Size is 3 and plane is 0
 			n2 is 0;
 		;;
-		int F[12];
+		# ext:(t + 2n) is the sample Clip3( -(n + 1), n, t ) across from the edge, for t = -2n .. 2n - 1:
+		# what output i's taps i + j read
+		int ext[26];
+		int rnd: 1 << (log2Size - 1);
 		unsafe
-			while int i: 0 - n; i < n; i++;
-				int t: 0;
-				while int j: 0 - n; j <= n; j++;
-					int p: (MdAv1M.Clip3: 0 - (n + 1) n i + j);
-					int tap: 1;
-					if j >= 0 - n2 and j <= n2
-						tap is 2;
-					;;
-					t is t + v:(7 + p) * tap;
+			while int t: 0 - 2 * n; t < 2 * n; t++;
+				int p: t;
+				if p < 0 - (n + 1)
+					p is 0 - (n + 1);
 				;;
-				F:(i + n) is (t + (1 << (log2Size - 1))) >> log2Size;
+				elif p > n
+					p is n;
+				;;
+				ext:(t + 2 * n) is v:(7 + p);
+			;;
+			# the window of 2n + 1 taps at output i starts at ext:(i + n); taps within n2 of the middle count twice
+			int sum: 0;
+			while int k: 0; k <= 2 * n; k++;
+				sum is sum + ext:k;
 			;;
 			while int i: 0 - n; i < n; i++;
-				s:(i * across) is F:(i + n) as u8;
+				int at_: i + 2 * n;
+				int t: sum;
+				while int k: 0 - n2; k <= n2; k++;
+					t is t + ext:(at_ + k);
+				;;
+				s:(i * across) is ((t + rnd) >> log2Size) as u8;
+				if i + 1 < n
+					sum is sum + ext:(at_ + n + 1) - ext:(at_ - n);
+				;;
 			;;
 		;;
 	[end]
