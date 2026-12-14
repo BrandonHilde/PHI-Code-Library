@@ -1,13 +1,1270 @@
 # MdAv1: inter prediction (7.11.3): motion vector scaling, block and warped prediction, masks, OBMC.
+#
+# predict_inter is the specification's inter prediction process (7.11.3.1) for one block of one
+# plane, with every process it calls: the rounding variables (7.11.3.2), motion vector scaling
+# (7.11.3.3), the block inter prediction (7.11.3.4) with its 8-tap filters, the block warp (7.11.3.5)
+# with setup shear (7.11.3.6), resolve divisor (7.11.3.7) and the warp estimation (7.11.3.8), OBMC
+# (7.11.3.9 and 7.11.3.10), the masks (wedge 7.11.3.11, difference weight 7.11.3.12, intra mode
+# variant 7.11.3.13), the mask blend (7.11.3.14) and the distance weights (7.11.3.15).
+#
+# preds[ 2 ] (d.inter_preds) and Mask (d.Mask) are MAX_SB_SIZE square, rows PS apart; the Mask a
+# luma block makes is kept for its chroma planes, as the specification has it. The inter-intra
+# block's intra prediction is already in CurrFrame (compute_prediction makes it first), and the mask
+# blend reads it from there. Every reference sample's position is clamped into the reference frame,
+# as the specification says; each reference picture's planes are checked first to hold the frame
+# size its slot gives, so a damaged stream can't make it read outside them.
 
+use memory.mem;
 use medialib.av1tables;
 use medialib.av1state;
+use medialib.av1bits;
 
 phi.MdAv1Inter:Library
 {
-	[predict_inter: ptr<MdAv1> d: 0; int a0: 0; int a1: 0; int a2: 0; int a3: 0; int a4: 0; int a5: 0; int a6: 0; : int]
-		throw 'AV1: predict_inter isn\'t done yet';
+	const int PS: 128;                  # the row stride of preds and Mask (MAX_SB_SIZE)
+	const int TMP_ROWS: 272;            # the block filter's intermediate: (127 * 2048 + 1023 >> 10) + 8 rows at most
+	const int WEDGE_SIZE: 100352;       # WedgeMasks: 2 * 16 masks of each block size with wedges
+
+	# the specification's filters (7.11.3.4 and 7.11.3.5): Subpel_Filters[ 6 ][ 16 ][ 8 ], Warped_Filters[ 193 ][ 8 ]
+	i16 Subpel_Filters:
+		0 0 0 128 0 0 0 0 0 2 -6 126 8 -2 0 0
+		0 2 -10 122 18 -4 0 0 0 2 -12 116 28 -8 2 0
+		0 2 -14 110 38 -10 2 0 0 2 -14 102 48 -12 2 0
+		0 2 -16 94 58 -12 2 0 0 2 -14 84 66 -12 2 0
+		0 2 -14 76 76 -14 2 0 0 2 -12 66 84 -14 2 0
+		0 2 -12 58 94 -16 2 0 0 2 -12 48 102 -14 2 0
+		0 2 -10 38 110 -14 2 0 0 2 -8 28 116 -12 2 0
+		0 0 -4 18 122 -10 2 0 0 0 -2 8 126 -6 2 0
+		0 0 0 128 0 0 0 0 0 2 28 62 34 2 0 0
+		0 0 26 62 36 4 0 0 0 0 22 62 40 4 0 0
+		0 0 20 60 42 6 0 0 0 0 18 58 44 8 0 0
+		0 0 16 56 46 10 0 0 0 -2 16 54 48 12 0 0
+		0 -2 14 52 52 14 -2 0 0 0 12 48 54 16 -2 0
+		0 0 10 46 56 16 0 0 0 0 8 44 58 18 0 0
+		0 0 6 42 60 20 0 0 0 0 4 40 62 22 0 0
+		0 0 4 36 62 26 0 0 0 0 2 34 62 28 2 0
+		0 0 0 128 0 0 0 0 -2 2 -6 126 8 -2 2 0
+		-2 6 -12 124 16 -6 4 -2 -2 8 -18 120 26 -10 6 -2
+		-4 10 -22 116 38 -14 6 -2 -4 10 -22 108 48 -18 8 -2
+		-4 10 -24 100 60 -20 8 -2 -4 10 -24 90 70 -22 10 -2
+		-4 12 -24 80 80 -24 12 -4 -2 10 -22 70 90 -24 10 -4
+		-2 8 -20 60 100 -24 10 -4 -2 8 -18 48 108 -22 10 -4
+		-2 6 -14 38 116 -22 10 -4 -2 6 -10 26 120 -18 8 -2
+		-2 4 -6 16 124 -12 6 -2 0 2 -2 8 126 -6 2 -2
+		0 0 0 128 0 0 0 0 0 0 0 120 8 0 0 0
+		0 0 0 112 16 0 0 0 0 0 0 104 24 0 0 0
+		0 0 0 96 32 0 0 0 0 0 0 88 40 0 0 0
+		0 0 0 80 48 0 0 0 0 0 0 72 56 0 0 0
+		0 0 0 64 64 0 0 0 0 0 0 56 72 0 0 0
+		0 0 0 48 80 0 0 0 0 0 0 40 88 0 0 0
+		0 0 0 32 96 0 0 0 0 0 0 24 104 0 0 0
+		0 0 0 16 112 0 0 0 0 0 0 8 120 0 0 0
+		0 0 0 128 0 0 0 0 0 0 -4 126 8 -2 0 0
+		0 0 -8 122 18 -4 0 0 0 0 -10 116 28 -6 0 0
+		0 0 -12 110 38 -8 0 0 0 0 -12 102 48 -10 0 0
+		0 0 -14 94 58 -10 0 0 0 0 -12 84 66 -10 0 0
+		0 0 -12 76 76 -12 0 0 0 0 -10 66 84 -12 0 0
+		0 0 -10 58 94 -14 0 0 0 0 -10 48 102 -12 0 0
+		0 0 -8 38 110 -12 0 0 0 0 -6 28 116 -10 0 0
+		0 0 -4 18 122 -8 0 0 0 0 -2 8 126 -4 0 0
+		0 0 0 128 0 0 0 0 0 0 30 62 34 2 0 0
+		0 0 26 62 36 4 0 0 0 0 22 62 40 4 0 0
+		0 0 20 60 42 6 0 0 0 0 18 58 44 8 0 0
+		0 0 16 56 46 10 0 0 0 0 14 54 48 12 0 0
+		0 0 12 52 52 12 0 0 0 0 12 48 54 14 0 0
+		0 0 10 46 56 16 0 0 0 0 8 44 58 18 0 0
+		0 0 6 42 60 20 0 0 0 0 4 40 62 22 0 0
+		0 0 4 36 62 26 0 0 0 0 2 34 62 30 0 0;
+	i8 Warped_Filters:
+		0 0 127 1 0 0 0 0 0 -1 127 2 0 0 0 0
+		1 -3 127 4 -1 0 0 0 1 -4 126 6 -2 1 0 0
+		1 -5 126 8 -3 1 0 0 1 -6 125 11 -4 1 0 0
+		1 -7 124 13 -4 1 0 0 2 -8 123 15 -5 1 0 0
+		2 -9 122 18 -6 1 0 0 2 -10 121 20 -6 1 0 0
+		2 -11 120 22 -7 2 0 0 2 -12 119 25 -8 2 0 0
+		3 -13 117 27 -8 2 0 0 3 -13 116 29 -9 2 0 0
+		3 -14 114 32 -10 3 0 0 3 -15 113 35 -10 2 0 0
+		3 -15 111 37 -11 3 0 0 3 -16 109 40 -11 3 0 0
+		3 -16 108 42 -12 3 0 0 4 -17 106 45 -13 3 0 0
+		4 -17 104 47 -13 3 0 0 4 -17 102 50 -14 3 0 0
+		4 -17 100 52 -14 3 0 0 4 -18 98 55 -15 4 0 0
+		4 -18 96 58 -15 3 0 0 4 -18 94 60 -16 4 0 0
+		4 -18 91 63 -16 4 0 0 4 -18 89 65 -16 4 0 0
+		4 -18 87 68 -17 4 0 0 4 -18 85 70 -17 4 0 0
+		4 -18 82 73 -17 4 0 0 4 -18 80 75 -17 4 0 0
+		4 -18 78 78 -18 4 0 0 4 -17 75 80 -18 4 0 0
+		4 -17 73 82 -18 4 0 0 4 -17 70 85 -18 4 0 0
+		4 -17 68 87 -18 4 0 0 4 -16 65 89 -18 4 0 0
+		4 -16 63 91 -18 4 0 0 4 -16 60 94 -18 4 0 0
+		3 -15 58 96 -18 4 0 0 4 -15 55 98 -18 4 0 0
+		3 -14 52 100 -17 4 0 0 3 -14 50 102 -17 4 0 0
+		3 -13 47 104 -17 4 0 0 3 -13 45 106 -17 4 0 0
+		3 -12 42 108 -16 3 0 0 3 -11 40 109 -16 3 0 0
+		3 -11 37 111 -15 3 0 0 2 -10 35 113 -15 3 0 0
+		3 -10 32 114 -14 3 0 0 2 -9 29 116 -13 3 0 0
+		2 -8 27 117 -13 3 0 0 2 -8 25 119 -12 2 0 0
+		2 -7 22 120 -11 2 0 0 1 -6 20 121 -10 2 0 0
+		1 -6 18 122 -9 2 0 0 1 -5 15 123 -8 2 0 0
+		1 -4 13 124 -7 1 0 0 1 -4 11 125 -6 1 0 0
+		1 -3 8 126 -5 1 0 0 1 -2 6 126 -4 1 0 0
+		0 -1 4 127 -3 1 0 0 0 0 2 127 -1 0 0 0
+		0 0 0 127 1 0 0 0 0 0 -1 127 2 0 0 0
+		0 1 -3 127 4 -2 1 0 0 1 -5 127 6 -2 1 0
+		0 2 -6 126 8 -3 1 0 -1 2 -7 126 11 -4 2 -1
+		-1 3 -8 125 13 -5 2 -1 -1 3 -10 124 16 -6 3 -1
+		-1 4 -11 123 18 -7 3 -1 -1 4 -12 122 20 -7 3 -1
+		-1 4 -13 121 23 -8 3 -1 -2 5 -14 120 25 -9 4 -1
+		-1 5 -15 119 27 -10 4 -1 -1 5 -16 118 30 -11 4 -1
+		-2 6 -17 116 33 -12 5 -1 -2 6 -17 114 35 -12 5 -1
+		-2 6 -18 113 38 -13 5 -1 -2 7 -19 111 41 -14 6 -2
+		-2 7 -19 110 43 -15 6 -2 -2 7 -20 108 46 -15 6 -2
+		-2 7 -20 106 49 -16 6 -2 -2 7 -21 104 51 -16 7 -2
+		-2 7 -21 102 54 -17 7 -2 -2 8 -21 100 56 -18 7 -2
+		-2 8 -22 98 59 -18 7 -2 -2 8 -22 96 62 -19 7 -2
+		-2 8 -22 94 64 -19 7 -2 -2 8 -22 91 67 -20 8 -2
+		-2 8 -22 89 69 -20 8 -2 -2 8 -22 87 72 -21 8 -2
+		-2 8 -21 84 74 -21 8 -2 -2 8 -22 82 77 -21 8 -2
+		-2 8 -21 79 79 -21 8 -2 -2 8 -21 77 82 -22 8 -2
+		-2 8 -21 74 84 -21 8 -2 -2 8 -21 72 87 -22 8 -2
+		-2 8 -20 69 89 -22 8 -2 -2 8 -20 67 91 -22 8 -2
+		-2 7 -19 64 94 -22 8 -2 -2 7 -19 62 96 -22 8 -2
+		-2 7 -18 59 98 -22 8 -2 -2 7 -18 56 100 -21 8 -2
+		-2 7 -17 54 102 -21 7 -2 -2 7 -16 51 104 -21 7 -2
+		-2 6 -16 49 106 -20 7 -2 -2 6 -15 46 108 -20 7 -2
+		-2 6 -15 43 110 -19 7 -2 -2 6 -14 41 111 -19 7 -2
+		-1 5 -13 38 113 -18 6 -2 -1 5 -12 35 114 -17 6 -2
+		-1 5 -12 33 116 -17 6 -2 -1 4 -11 30 118 -16 5 -1
+		-1 4 -10 27 119 -15 5 -1 -1 4 -9 25 120 -14 5 -2
+		-1 3 -8 23 121 -13 4 -1 -1 3 -7 20 122 -12 4 -1
+		-1 3 -7 18 123 -11 4 -1 -1 3 -6 16 124 -10 3 -1
+		-1 2 -5 13 125 -8 3 -1 -1 2 -4 11 126 -7 2 -1
+		0 1 -3 8 126 -6 2 0 0 1 -2 6 127 -5 1 0
+		0 1 -2 4 127 -3 1 0 0 0 0 2 127 -1 0 0
+		0 0 0 1 127 0 0 0 0 0 0 -1 127 2 0 0
+		0 0 1 -3 127 4 -1 0 0 0 1 -4 126 6 -2 1
+		0 0 1 -5 126 8 -3 1 0 0 1 -6 125 11 -4 1
+		0 0 1 -7 124 13 -4 1 0 0 2 -8 123 15 -5 1
+		0 0 2 -9 122 18 -6 1 0 0 2 -10 121 20 -6 1
+		0 0 2 -11 120 22 -7 2 0 0 2 -12 119 25 -8 2
+		0 0 3 -13 117 27 -8 2 0 0 3 -13 116 29 -9 2
+		0 0 3 -14 114 32 -10 3 0 0 3 -15 113 35 -10 2
+		0 0 3 -15 111 37 -11 3 0 0 3 -16 109 40 -11 3
+		0 0 3 -16 108 42 -12 3 0 0 4 -17 106 45 -13 3
+		0 0 4 -17 104 47 -13 3 0 0 4 -17 102 50 -14 3
+		0 0 4 -17 100 52 -14 3 0 0 4 -18 98 55 -15 4
+		0 0 4 -18 96 58 -15 3 0 0 4 -18 94 60 -16 4
+		0 0 4 -18 91 63 -16 4 0 0 4 -18 89 65 -16 4
+		0 0 4 -18 87 68 -17 4 0 0 4 -18 85 70 -17 4
+		0 0 4 -18 82 73 -17 4 0 0 4 -18 80 75 -17 4
+		0 0 4 -18 78 78 -18 4 0 0 4 -17 75 80 -18 4
+		0 0 4 -17 73 82 -18 4 0 0 4 -17 70 85 -18 4
+		0 0 4 -17 68 87 -18 4 0 0 4 -16 65 89 -18 4
+		0 0 4 -16 63 91 -18 4 0 0 4 -16 60 94 -18 4
+		0 0 3 -15 58 96 -18 4 0 0 4 -15 55 98 -18 4
+		0 0 3 -14 52 100 -17 4 0 0 3 -14 50 102 -17 4
+		0 0 3 -13 47 104 -17 4 0 0 3 -13 45 106 -17 4
+		0 0 3 -12 42 108 -16 3 0 0 3 -11 40 109 -16 3
+		0 0 3 -11 37 111 -15 3 0 0 2 -10 35 113 -15 3
+		0 0 3 -10 32 114 -14 3 0 0 2 -9 29 116 -13 3
+		0 0 2 -8 27 117 -13 3 0 0 2 -8 25 119 -12 2
+		0 0 2 -7 22 120 -11 2 0 0 1 -6 20 121 -10 2
+		0 0 1 -6 18 122 -9 2 0 0 1 -5 15 123 -8 2
+		0 0 1 -4 13 124 -7 1 0 0 1 -4 11 125 -6 1
+		0 0 1 -3 8 126 -5 1 0 0 1 -2 6 126 -4 1
+		0 0 0 -1 4 127 -3 1 0 0 0 0 2 127 -1 0
+		0 0 0 0 2 127 -1 0;
+
+	# what the decoder's own Free calls: the arrays here let go
+	[Free: ptr<MdAv1> d: 0;]
+		if d is 0 return;
+		if d.inter_preds is not 0
+			free d.inter_preds;
+			d.inter_preds is 0;
+		;;
+		if d.Mask is not 0
+			free d.Mask;
+			d.Mask is 0;
+		;;
+		if d.inter_tmp is not 0
+			free d.inter_tmp;
+			d.inter_tmp is 0;
+		;;
+		if d.WedgeMasks is not 0
+			free d.WedgeMasks;
+			d.WedgeMasks is 0;
+		;;
+	[end]
+
+	# the working arrays, made on first use
+	[Ensure: ptr<MdAv1> d: 0;]
+		if d.inter_preds is 0
+			d.inter_preds is new int[2 * PS * PS];
+			if d.inter_preds is 0
+				throw 'AV1: no memory for inter prediction';
+			;;
+		;;
+		if d.Mask is 0
+			d.Mask is new u8[PS * PS];
+			if d.Mask is 0
+				throw 'AV1: no memory for inter prediction';
+			;;
+		;;
+		if d.inter_tmp is 0
+			d.inter_tmp is new int[TMP_ROWS * PS];
+			if d.inter_tmp is 0
+				throw 'AV1: no memory for inter prediction';
+			;;
+		;;
+	[end]
+
+	# the rows a picture's plane has room for (the frame's height rounded up to 128, and 32 more)
+	[PlaneRows: ptr<MdAv1Pic> p: 0; int plane: 0; : int]
+		int sy: 0;
+		if plane > 0
+			sy is p.subsampling_y;
+		;;
+	[end: ((((p.h:0) + 127) & 0x7FFFFF80) + 32) >> sy]
+
+	# a reference frame's picture (FrameStore[ refIdx ]), and refFrame checked on the way
+	[RefPic: ptr<MdAv1> d: 0; int refFrame: 0; : ptr<MdAv1Pic>]
+		if (refFrame < LAST_FRAME) or (refFrame > ALTREF_FRAME)
+			throw 'AV1: an inter block whose reference frame isn\'t there';
+		;;
+		int refIdx: d.ref_frame_idx:(refFrame - LAST_FRAME);
+		if (refIdx < 0) or (refIdx > 7) or (d.FrameStore:refIdx is 0)
+			throw 'AV1: a reference slot that holds no frame';
+		;;
+	[end: d.FrameStore:refIdx]
+
+	# 7.11.3.1: the inter prediction process, for the w by h samples at x, y of a plane, from the
+	# motion of the 4x4 at candRow, candCol
+	[predict_inter: ptr<MdAv1> d: 0; int plane: 0; int x: 0; int y: 0; int w: 0; int h: 0; int candRow: 0; int candCol: 0; : int]
+		ptr<MdAv1Pic> pic: d.cur;
+		if pic is 0
+			throw 'AV1: inter prediction without a picture';
+		;;
+		if (plane < 0) or (plane > 2)
+			throw 'AV1: inter prediction of a plane that isn\'t there';
+		;;
+		if (w < 1) or (w > PS) or (h < 1) or (h > PS)
+			throw 'AV1: an inter block of a size that isn\'t there';
+		;;
+		if (candRow < 0) or (candRow >= d.MiRows) or (candCol < 0) or (candCol >= d.MiCols)
+			throw 'AV1: an inter block\'s motion outside the frame';
+		;;
+		if (x < 0) or (y < 0) or (x + w > pic.stride:plane) or (y + h > (PlaneRows: pic plane))
+			throw 'AV1: an inter block outside the picture';
+		;;
+		call Ensure: d;
+		int mi: candRow * d.MiStride + candCol;
+		int isCompound: 0;
+		if d.RefFrames:(mi * 2 + 1) > INTRA_FRAME
+			isCompound is 1;
+		;;
+
+		# 1 to 3: the rounding, and the local warp's parameters
+		call rounding_variables: d isCompound;
+		if (plane is 0) and (d.motion_mode is LOCALWARP)
+			call warp_estimation: d;
+			if d.LocalValid is 1
+				d.LocalValid is (setup_shear: (addr d.LocalWarpParams) 0);
+			;;
+		;;
+
+		# 4 to 14: each reference's prediction
+		int shear[4];
+		int mvs[4];
+		int globalValid: 0;
+		bln globalMode: (d.YMode is GLOBALMV) or (d.YMode is GLOBAL_GLOBALMV);
+		while int refList: 0; refList <= isCompound; refList++;
+			int refFrame: d.RefFrames:(mi * 2 + refList);
+			ptr<MdAv1Pic> refp: pic;
+			int refUpW: d.UpscaledWidth;
+			int refH: d.FrameHeight;
+			if d.use_intrabc is 0
+				refp is (RefPic: d refFrame);
+				int refIdx: d.ref_frame_idx:(refFrame - LAST_FRAME);
+				refUpW is d.RefUpscaledWidth:refIdx;
+				refH is d.RefFrameHeight:refIdx;
+			;;
+			bln globalWarp: false;
+			if globalMode and (d.use_intrabc is 0)
+				if d.GmType:refFrame > TRANSLATION
+					globalWarp is true;
+					globalValid is (setup_shear: (addr d.gm_params) + refFrame * 24 0);
+				;;
+			;;
+			int useWarp: 0;
+			if (w < 8) or (h < 8)
+				useWarp is 0;
+			;;
+			elif d.force_integer_mv is 1
+				useWarp is 0;
+			;;
+			elif (d.motion_mode is LOCALWARP) and (d.LocalValid is 1)
+				useWarp is 1;
+			;;
+			elif globalWarp and (globalValid is 1)
+				if (is_scaled: d refUpW refH) is 0
+					useWarp is 2;
+				;;
+			;;
+			int mvRow: d.Mvs:((mi * 2 + refList) * 2);
+			int mvCol: d.Mvs:((mi * 2 + refList) * 2 + 1);
+			call mv_scale: d plane refUpW refH x y mvRow mvCol addr mvs;
+			if d.use_intrabc is not 0
+				refUpW is d.MiCols * MI_SIZE;
+				refH is d.MiRows * MI_SIZE;
+			;;
+			ptr<int> pred: d.inter_preds + refList * PS * PS * 4;
+			if useWarp is not 0
+				ptr<int> wp: addr d.LocalWarpParams;
+				if useWarp is 2
+					wp is (addr d.gm_params) + refFrame * 24;
+				;;
+				call setup_shear: wp addr shear;
+				while int r8: 0; r8 <= ((h - 1) >> 3); r8++;
+					while int c8: 0; c8 <= ((w - 1) >> 3); c8++;
+						call block_warp: d refp plane refUpW refH x y r8 c8 w h wp addr shear pred;
+					;;
+				;;
+			;;
+			else
+				call block_inter: d refp plane refUpW refH mvs:0 mvs:1 mvs:2 mvs:3 w h candRow candCol pred;
+			;;
+		;;
+
+		# the mask, and the weights
+		if (d.compound_type is COMPOUND_WEDGE) and (plane is 0)
+			call wedge_mask: d w h;
+		;;
+		elif d.compound_type is COMPOUND_INTRA
+			call intra_variant_mask: d w h;
+		;;
+		elif (d.compound_type is COMPOUND_DIFFWTD) and (plane is 0)
+			call difference_weight_mask: d w h;
+		;;
+		if d.compound_type is COMPOUND_DISTANCE
+			call distance_weights: d candRow candCol;
+		;;
+
+		# the predicted samples
+		int stride: pic.stride:plane;
+		ptr<u8> dst: pic.plane:plane + y * stride + x;
+		ptr<int> p0: d.inter_preds;
+		ptr<int> p1: d.inter_preds + PS * PS * 4;
+		int top: (1 << d.BitDepth) - 1;
+		if (isCompound is 0) and (d.IsInterIntra is 0)
+			unsafe
+				while int i: 0; i < h; i++;
+					ptr<u8> o: dst + i * stride;
+					ptr<int> a: p0 + i * PS * 4;
+					while int j: 0; j < w; j++;
+						int v: a:j;
+						if v < 0
+							v is 0;
+						;;
+						elif v > top
+							v is top;
+						;;
+						o:j is v as u8;
+					;;
+				;;
+			;;
+		;;
+		elif d.compound_type is COMPOUND_AVERAGE
+			int sh: 1 + d.InterPostRound;
+			int rnd: 1 << (sh - 1);
+			unsafe
+				while int i: 0; i < h; i++;
+					ptr<u8> o: dst + i * stride;
+					ptr<int> a: p0 + i * PS * 4;
+					ptr<int> b: p1 + i * PS * 4;
+					while int j: 0; j < w; j++;
+						int v: (a:j + b:j + rnd) >> sh;
+						if v < 0
+							v is 0;
+						;;
+						elif v > top
+							v is top;
+						;;
+						o:j is v as u8;
+					;;
+				;;
+			;;
+		;;
+		elif d.compound_type is COMPOUND_DISTANCE
+			int sh: 4 + d.InterPostRound;
+			int rnd: 1 << (sh - 1);
+			int fw: d.FwdWeight;
+			int bw: d.BckWeight;
+			unsafe
+				while int i: 0; i < h; i++;
+					ptr<u8> o: dst + i * stride;
+					ptr<int> a: p0 + i * PS * 4;
+					ptr<int> b: p1 + i * PS * 4;
+					while int j: 0; j < w; j++;
+						int v: (fw * a:j + bw * b:j + rnd) >> sh;
+						if v < 0
+							v is 0;
+						;;
+						elif v > top
+							v is top;
+						;;
+						o:j is v as u8;
+					;;
+				;;
+			;;
+		;;
+		else
+			call mask_blend: d plane x y w h;
+		;;
+		if d.motion_mode is OBMC
+			call overlapped_motion_compensation: d plane w h;
+		;;
 	[end: 0]
 
-}
+	# 7.11.3.2
+	[rounding_variables: ptr<MdAv1> d: 0; int isCompound: 0;]
+		d.InterRound0 is 3;
+		d.InterRound1 is 11;
+		if isCompound is not 0
+			d.InterRound1 is 7;
+		;;
+		if d.BitDepth is 12
+			d.InterRound0 is d.InterRound0 + 2;
+			if isCompound is 0
+				d.InterRound1 is d.InterRound1 - 2;
+			;;
+		;;
+		d.InterPostRound is 2 * FILTER_BITS - (d.InterRound0 + d.InterRound1);
+	[end]
 
+	# is_scaled for a reference refUpW by refH (RefUpscaledWidth and RefFrameHeight of its slot)
+	[is_scaled: ptr<MdAv1> d: 0; int refUpW: 0; int refH: 0; : int]
+		i64 xScale: (((refUpW as i64) << REF_SCALE_SHIFT) + d.FrameWidth / 2) / d.FrameWidth;
+		i64 yScale: (((refH as i64) << REF_SCALE_SHIFT) + d.FrameHeight / 2) / d.FrameHeight;
+		i64 noScale: 1 << REF_SCALE_SHIFT;
+		if (xScale is not noScale) or (yScale is not noScale)
+			return 1;
+		;;
+	[end: 0]
+
+	# 7.11.3.3: motion vector scaling, from a reference refUpW by refH; out gets startX, startY,
+	# stepX, stepY
+	[mv_scale: ptr<MdAv1> d: 0; int plane: 0; int refUpW: 0; int refH: 0; int x: 0; int y: 0; int mvRow: 0; int mvCol: 0; ptr<int> res: 0;]
+		if (d.FrameWidth < 1) or (d.FrameHeight < 1)
+			throw 'AV1: inter prediction in a frame of no size';
+		;;
+		# the bitstream's conformance (which keeps the steps, and the filters' reach, in bounds)
+		if (2 * d.FrameWidth < refUpW) or (2 * d.FrameHeight < refH) or (d.FrameWidth > 16 * refUpW) or (d.FrameHeight > 16 * refH)
+			throw 'AV1: a reference frame of a size that can\'t be scaled from';
+		;;
+		i64 xScale: (((refUpW as i64) << REF_SCALE_SHIFT) + d.FrameWidth / 2) / d.FrameWidth;
+		i64 yScale: (((refH as i64) << REF_SCALE_SHIFT) + d.FrameHeight / 2) / d.FrameHeight;
+		int subX: 0;
+		int subY: 0;
+		if plane > 0
+			subX is d.subsampling_x;
+			subY is d.subsampling_y;
+		;;
+		int halfSample: 1 << (SUBPEL_BITS - 1);
+		int origX: (x << SUBPEL_BITS) + ((2 * mvCol) >> subX) + halfSample;
+		int origY: (y << SUBPEL_BITS) + ((2 * mvRow) >> subY) + halfSample;
+		i64 baseX: (origX as i64) * xScale - ((halfSample as i64) << REF_SCALE_SHIFT);
+		i64 baseY: (origY as i64) * yScale - ((halfSample as i64) << REF_SCALE_SHIFT);
+		int off: (1 << (SCALE_SUBPEL_BITS - SUBPEL_BITS)) / 2;
+		res:0 is ((MdAv1M.Round2SignedL: baseX REF_SCALE_SHIFT + SUBPEL_BITS - SCALE_SUBPEL_BITS) + off) as int;
+		res:1 is ((MdAv1M.Round2SignedL: baseY REF_SCALE_SHIFT + SUBPEL_BITS - SCALE_SUBPEL_BITS) + off) as int;
+		res:2 is (MdAv1M.Round2SignedL: xScale REF_SCALE_SHIFT - SCALE_SUBPEL_BITS) as int;
+		res:3 is (MdAv1M.Round2SignedL: yScale REF_SCALE_SHIFT - SCALE_SUBPEL_BITS) as int;
+	[end]
+
+	# lastX and lastY (7.11.3.4, 7.11.3.5) of a reference refUpW by refH, checked against its picture
+	[last_xy: ptr<MdAv1> d: 0; ptr<MdAv1Pic> refp: 0; int plane: 0; int refUpW: 0; int refH: 0; ptr<int> res: 0;]
+		int subX: 0;
+		int subY: 0;
+		if plane > 0
+			subX is d.subsampling_x;
+			subY is d.subsampling_y;
+		;;
+		int lastX: ((refUpW + subX) >> subX) - 1;
+		int lastY: ((refH + subY) >> subY) - 1;
+		if (lastX < 0) or (lastY < 0) or (refp.plane:plane is 0) or (lastX >= refp.stride:plane) or (lastY >= (PlaneRows: refp plane))
+			throw 'AV1: a reference frame smaller than its size';
+		;;
+		res:0 is lastX;
+		res:1 is lastY;
+	[end]
+
+	# 7.11.3.4: the block inter prediction process, from the picture ref (FrameStore[ refIdx ], or
+	# CurrFrame for intrabc) whose size is refUpW by refH; the w by h prediction goes to pred
+	[block_inter: ptr<MdAv1> d: 0; ptr<MdAv1Pic> refp: 0; int plane: 0; int refUpW: 0; int refH: 0; int x: 0; int y: 0; int xStep: 0; int yStep: 0; int w: 0; int h: 0; int candRow: 0; int candCol: 0; ptr<int> pred: 0;]
+		int last[2];
+		call last_xy: d refp plane refUpW refH addr last;
+		int lastX: last:0;
+		int lastY: last:1;
+		int intermediateHeight: ((((h - 1) * yStep) + (1 << SCALE_SUBPEL_BITS) - 1) >> SCALE_SUBPEL_BITS) + 8;
+		if (xStep < 0) or (yStep < 0) or (intermediateHeight > TMP_ROWS)
+			throw 'AV1: an inter block scaled further than it can be';
+		;;
+		int mi: candRow * d.MiStride + candCol;
+		int filtX: d.InterpFilters:(mi * 2 + 1);
+		int filtY: d.InterpFilters:(mi * 2);
+		if (filtX > BILINEAR) or (filtY > BILINEAR)
+			throw 'AV1: an interpolation filter that isn\'t there';
+		;;
+		if w <= 4
+			if (filtX is EIGHTTAP) or (filtX is EIGHTTAP_SHARP)
+				filtX is 4;
+			;;
+			elif filtX is EIGHTTAP_SMOOTH
+				filtX is 5;
+			;;
+		;;
+		if h <= 4
+			if (filtY is EIGHTTAP) or (filtY is EIGHTTAP_SHARP)
+				filtY is 4;
+			;;
+			elif filtY is EIGHTTAP_SMOOTH
+				filtY is 5;
+			;;
+		;;
+		int stride: refp.stride:plane;
+		ptr<u8> src: refp.plane:plane;
+		ptr<int> tmp: d.inter_tmp;
+		int round0: d.InterRound0;
+		int rnd0: 1 << (round0 - 1);
+		int round1: d.InterRound1;
+		int rnd1: 1 << (round1 - 1);
+		int y0: (y >> SCALE_SUBPEL_BITS) - 3;
+		unsafe
+			# the horizontal filter, into intermediate
+			while int r: 0; r < intermediateHeight; r++;
+				int sr: y0 + r;
+				if sr < 0
+					sr is 0;
+				;;
+				elif sr > lastY
+					sr is lastY;
+				;;
+				ptr<u8> row: src + sr * stride;
+				ptr<int> o: tmp + r * PS * 4;
+				while int c: 0; c < w; c++;
+					int p: x + xStep * c;
+					int f: (filtX * 16 + ((p >> 6) & SUBPEL_MASK)) * 8;
+					int px: (p >> SCALE_SUBPEL_BITS) - 3;
+					int s: 0;
+					if (px >= 0) and (px + 7 <= lastX)
+						ptr<u8> q: row + px;
+						s is Subpel_Filters:f * q:0 + Subpel_Filters:(f + 1) * q:1 + Subpel_Filters:(f + 2) * q:2 + Subpel_Filters:(f + 3) * q:3 + Subpel_Filters:(f + 4) * q:4 + Subpel_Filters:(f + 5) * q:5 + Subpel_Filters:(f + 6) * q:6 + Subpel_Filters:(f + 7) * q:7;
+					;;
+					else
+						while int t: 0; t < 8; t++;
+							int sx: px + t;
+							if sx < 0
+								sx is 0;
+							;;
+							elif sx > lastX
+								sx is lastX;
+							;;
+							s is s + Subpel_Filters:(f + t) * row:sx;
+						;;
+					;;
+					o:c is (s + rnd0) >> round0;
+				;;
+			;;
+			# the vertical filter, into pred
+			while int r: 0; r < h; r++;
+				int p: (y & 1023) + yStep * r;
+				int f: (filtY * 16 + ((p >> 6) & SUBPEL_MASK)) * 8;
+				ptr<int> i0: tmp + (p >> SCALE_SUBPEL_BITS) * PS * 4;
+				ptr<int> o: pred + r * PS * 4;
+				int f0: Subpel_Filters:f;
+				int f1: Subpel_Filters:(f + 1);
+				int f2: Subpel_Filters:(f + 2);
+				int f3: Subpel_Filters:(f + 3);
+				int f4: Subpel_Filters:(f + 4);
+				int f5: Subpel_Filters:(f + 5);
+				int f6: Subpel_Filters:(f + 6);
+				int f7: Subpel_Filters:(f + 7);
+				while int c: 0; c < w; c++;
+					int s: f0 * i0:c + f1 * i0:(PS + c) + f2 * i0:(2 * PS + c) + f3 * i0:(3 * PS + c) + f4 * i0:(4 * PS + c) + f5 * i0:(5 * PS + c) + f6 * i0:(6 * PS + c) + f7 * i0:(7 * PS + c);
+					o:c is (s + rnd1) >> round1;
+				;;
+			;;
+		;;
+	[end]
+
+	# 7.11.3.5: the block warp process, for the 8x8 at r8, c8 (i8, j8) of the w by h block at x, y, with the
+	# warp wp (LocalWarpParams, or gm_params[ refFrame ]) whose shear is alpha, beta, gamma, delta
+	[block_warp: ptr<MdAv1> d: 0; ptr<MdAv1Pic> refp: 0; int plane: 0; int refUpW: 0; int refH: 0; int x: 0; int y: 0; int r8: 0; int c8: 0; int w: 0; int h: 0; ptr<int> wp: 0; ptr<int> shear: 0; ptr<int> pred: 0;]
+		int intermediate[120];          # [15][8]
+		int last[2];
+		call last_xy: d refp plane refUpW refH addr last;
+		int lastX: last:0;
+		int lastY: last:1;
+		int subX: 0;
+		int subY: 0;
+		if plane > 0
+			subX is d.subsampling_x;
+			subY is d.subsampling_y;
+		;;
+		int srcX: (x + c8 * 8 + 4) << subX;
+		int srcY: (y + r8 * 8 + 4) << subY;
+		i64 dstX: (wp:2 as i64) * srcX + (wp:3 as i64) * srcY + wp:0;
+		i64 dstY: (wp:4 as i64) * srcX + (wp:5 as i64) * srcY + wp:1;
+		int alpha: shear:0;
+		int beta: shear:1;
+		int gamma: shear:2;
+		int delta: shear:3;
+		i64 x4: dstX >> subX;
+		i64 y4: dstY >> subY;
+		int ix4: (x4 >> WARPEDMODEL_PREC_BITS) as int;
+		int sx4: (x4 & ((1 << WARPEDMODEL_PREC_BITS) - 1)) as int;
+		int iy4: (y4 >> WARPEDMODEL_PREC_BITS) as int;
+		int sy4: (y4 & ((1 << WARPEDMODEL_PREC_BITS) - 1)) as int;
+		int stride: refp.stride:plane;
+		ptr<u8> src: refp.plane:plane;
+		int round0: d.InterRound0;
+		int rnd0: 1 << (round0 - 1);
+		int round1: d.InterRound1;
+		int rnd1: 1 << (round1 - 1);
+		int rndW: 1 << (WARPEDDIFF_PREC_BITS - 1);
+		int lastWarp: WARPEDPIXEL_PREC_SHIFTS * 3;
+		unsafe
+			while int i1: -7; i1 < 8; i1++;
+				int sr: iy4 + i1;
+				if sr < 0
+					sr is 0;
+				;;
+				elif sr > lastY
+					sr is lastY;
+				;;
+				ptr<u8> row: src + sr * stride;
+				while int i2: -4; i2 < 4; i2++;
+					int sx: sx4 + alpha * i2 + beta * i1;
+					int offs: ((sx + rndW) >> WARPEDDIFF_PREC_BITS) + WARPEDPIXEL_PREC_SHIFTS;
+					if offs < 0
+						offs is 0;
+					;;
+					elif offs > lastWarp
+						offs is lastWarp;
+					;;
+					int f: offs * 8;
+					int s: 0;
+					while int i3: 0; i3 < 8; i3++;
+						int sc: ix4 + i2 - 3 + i3;
+						if sc < 0
+							sc is 0;
+						;;
+						elif sc > lastX
+							sc is lastX;
+						;;
+						s is s + Warped_Filters:(f + i3) * row:sc;
+					;;
+					intermediate:((i1 + 7) * 8 + i2 + 4) is (s + rnd0) >> round0;
+				;;
+			;;
+			int endY: (MdAv1M.Min: 4 h - r8 * 8 - 4);
+			int endX: (MdAv1M.Min: 4 w - c8 * 8 - 4);
+			while int i1: -4; i1 < endY; i1++;
+				ptr<int> o: pred + (r8 * 8 + i1 + 4) * PS * 4 + (c8 * 8 + 4) * 4;
+				while int i2: -4; i2 < endX; i2++;
+					int sy: sy4 + gamma * i2 + delta * i1;
+					int offs: ((sy + rndW) >> WARPEDDIFF_PREC_BITS) + WARPEDPIXEL_PREC_SHIFTS;
+					if offs < 0
+						offs is 0;
+					;;
+					elif offs > lastWarp
+						offs is lastWarp;
+					;;
+					int f: offs * 8;
+					int s: 0;
+					while int i3: 0; i3 < 8; i3++;
+						s is s + Warped_Filters:(f + i3) * intermediate:((i1 + i3 + 4) * 8 + i2 + 4);
+					;;
+					o:i2 is (s + rnd1) >> round1;
+				;;
+			;;
+		;;
+	[end]
+
+	# 7.11.3.6: the setup shear process for the warp wp; its warpValid, and alpha, beta, gamma and
+	# delta into out (when out isn't 0)
+	[setup_shear: ptr<int> wp: 0; ptr<int> res: 0; : int]
+		int alpha0: (MdAv1M.Clip3: -32768 32767 wp:2 - (1 << WARPEDMODEL_PREC_BITS));
+		int beta0: (MdAv1M.Clip3: -32768 32767 wp:3);
+		int div[2];
+		call resolve_divisor: wp:2 addr div;
+		int divShift: div:0;
+		int divFactor: div:1;
+		i64 v: (wp:4 as i64) << WARPEDMODEL_PREC_BITS;
+		int gamma0: (Clip3L: -32768 32767 (MdAv1M.Round2SignedL: v * divFactor divShift));
+		i64 w: (wp:3 as i64) * wp:4;
+		int delta0: (Clip3L: -32768 32767 (wp:5 as i64) - (MdAv1M.Round2SignedL: w * divFactor divShift) - (1 << WARPEDMODEL_PREC_BITS));
+		int alpha: (MdAv1M.Round2Signed: alpha0 WARP_PARAM_REDUCE_BITS) * (1 << WARP_PARAM_REDUCE_BITS);
+		int beta: (MdAv1M.Round2Signed: beta0 WARP_PARAM_REDUCE_BITS) * (1 << WARP_PARAM_REDUCE_BITS);
+		int gamma: (MdAv1M.Round2Signed: gamma0 WARP_PARAM_REDUCE_BITS) * (1 << WARP_PARAM_REDUCE_BITS);
+		int delta: (MdAv1M.Round2Signed: delta0 WARP_PARAM_REDUCE_BITS) * (1 << WARP_PARAM_REDUCE_BITS);
+		if res is not 0
+			res:0 is alpha;
+			res:1 is beta;
+			res:2 is gamma;
+			res:3 is delta;
+		;;
+		if 4 * (MdAv1M.Abs: alpha) + 7 * (MdAv1M.Abs: beta) >= (1 << WARPEDMODEL_PREC_BITS)
+			return 0;
+		;;
+		if 4 * (MdAv1M.Abs: gamma) + 4 * (MdAv1M.Abs: delta) >= (1 << WARPEDMODEL_PREC_BITS)
+			return 0;
+		;;
+	[end: 1]
+
+	[Clip3L: i64 lo: 0; i64 hi: 0; i64 x: 0; : int]
+		if x < lo return lo as int;
+		if x > hi return hi as int;
+	[end: x as int]
+
+	# 7.11.3.7: the resolve divisor process for dv; out gets divShift and divFactor
+	[resolve_divisor: i64 dv: 0; ptr<int> res: 0;]
+		i64 a: dv;
+		if a < 0
+			a is 0 - a;
+		;;
+		if a is 0
+			throw 'AV1: a warp that divides by zero';
+		;;
+		int n: 0;
+		while (a >> n) > 1
+			n++;
+		;;
+		i64 one: 1;
+		i64 e: a - (one << n);
+		i64 f: 0;
+		if n > DIV_LUT_BITS
+			f is (MdAv1M.Round2L: e n - DIV_LUT_BITS);
+		;;
+		else
+			f is e << (DIV_LUT_BITS - n);
+		;;
+		res:0 is n + DIV_LUT_PREC_BITS;
+		int factor: MdAv1Tables.Div_Lut:(f as int);
+		if dv < 0
+			factor is 0 - factor;
+		;;
+		res:1 is factor;
+	[end]
+
+	# 7.11.3.8: the warp estimation process: LocalWarpParams, and LocalValid, from CandList
+	[warp_estimation: ptr<MdAv1> d: 0;]
+		if (d.NumSamples < 0) or (d.NumSamples > LEAST_SQUARES_SAMPLES_MAX)
+			throw 'AV1: more warp samples than there can be';
+		;;
+		i64 A00: 0;
+		i64 A01: 0;
+		i64 A11: 0;
+		i64 Bx0: 0;
+		i64 Bx1: 0;
+		i64 By0: 0;
+		i64 By1: 0;
+		int w4: MdAv1Tables.Num_4x4_Blocks_Wide:(d.MiSize);
+		int h4: MdAv1Tables.Num_4x4_Blocks_High:(d.MiSize);
+		int midY: d.MiRow * 4 + h4 * 2 - 1;
+		int midX: d.MiCol * 4 + w4 * 2 - 1;
+		int suy: midY * 8;
+		int sux: midX * 8;
+		int duy: suy + d.Mv:0;
+		int dux: sux + d.Mv:1;
+		while int i: 0; i < d.NumSamples; i++;
+			i64 sy: d.CandList:(i * 4) - suy;
+			i64 sx: d.CandList:(i * 4 + 1) - sux;
+			i64 dy: d.CandList:(i * 4 + 2) - duy;
+			i64 dx: d.CandList:(i * 4 + 3) - dux;
+			i64 adx: sx - dx;
+			if adx < 0
+				adx is 0 - adx;
+			;;
+			i64 ady: sy - dy;
+			if ady < 0
+				ady is 0 - ady;
+			;;
+			if (adx < LS_MV_MAX) and (ady < LS_MV_MAX)
+				A00 is A00 + (ls_product: sx sx) + 8;
+				A01 is A01 + (ls_product: sx sy) + 4;
+				A11 is A11 + (ls_product: sy sy) + 8;
+				Bx0 is Bx0 + (ls_product: sx dx) + 8;
+				Bx1 is Bx1 + (ls_product: sy dx) + 4;
+				By0 is By0 + (ls_product: sx dy) + 4;
+				By1 is By1 + (ls_product: sy dy) + 8;
+			;;
+		;;
+		i64 det: A00 * A11 - A01 * A01;
+		if det is 0
+			d.LocalValid is 0;
+			return;
+		;;
+		d.LocalValid is 1;
+		int div[2];
+		call resolve_divisor: det addr div;
+		int divShift: div:0 - WARPEDMODEL_PREC_BITS;
+		i64 divFactor: div:1;
+		if divShift < 0
+			divFactor is divFactor << (0 - divShift);
+			divShift is 0;
+		;;
+		int lo: (1 << WARPEDMODEL_PREC_BITS) - WARPEDMODEL_NONDIAGAFFINE_CLAMP + 1;
+		int hi: (1 << WARPEDMODEL_PREC_BITS) + WARPEDMODEL_NONDIAGAFFINE_CLAMP - 1;
+		int nlo: 1 - WARPEDMODEL_NONDIAGAFFINE_CLAMP;
+		int nhi: WARPEDMODEL_NONDIAGAFFINE_CLAMP - 1;
+		d.LocalWarpParams:2 is (Clip3L: lo hi (MdAv1M.Round2SignedL: (A11 * Bx0 - A01 * Bx1) * divFactor divShift));
+		d.LocalWarpParams:3 is (Clip3L: nlo nhi (MdAv1M.Round2SignedL: (A00 * Bx1 - A01 * Bx0) * divFactor divShift));
+		d.LocalWarpParams:4 is (Clip3L: nlo nhi (MdAv1M.Round2SignedL: (A11 * By0 - A01 * By1) * divFactor divShift));
+		d.LocalWarpParams:5 is (Clip3L: lo hi (MdAv1M.Round2SignedL: (A00 * By1 - A01 * By0) * divFactor divShift));
+		i64 mvx: d.Mv:1;
+		i64 mvy: d.Mv:0;
+		i64 vx: mvx * (1 << (WARPEDMODEL_PREC_BITS - 3)) - ((midX as i64) * (d.LocalWarpParams:2 - (1 << WARPEDMODEL_PREC_BITS)) + (midY as i64) * d.LocalWarpParams:3);
+		i64 vy: mvy * (1 << (WARPEDMODEL_PREC_BITS - 3)) - ((midX as i64) * d.LocalWarpParams:4 + (midY as i64) * (d.LocalWarpParams:5 - (1 << WARPEDMODEL_PREC_BITS)));
+		d.LocalWarpParams:0 is (Clip3L: 0 - WARPEDMODEL_TRANS_CLAMP WARPEDMODEL_TRANS_CLAMP - 1 vx);
+		d.LocalWarpParams:1 is (Clip3L: 0 - WARPEDMODEL_TRANS_CLAMP WARPEDMODEL_TRANS_CLAMP - 1 vy);
+	[end]
+
+	[ls_product: i64 a: 0; i64 b: 0; : i64]
+	[end: ((a * b) >> 2) + (a + b)]
+
+	# 7.11.3.9: overlapped motion compensation, for the w by h block of a plane
+	[overlapped_motion_compensation: ptr<MdAv1> d: 0; int plane: 0; int w: 0; int h: 0;]
+		int mask[32];
+		int subX: 0;
+		int subY: 0;
+		if plane > 0
+			subX is d.subsampling_x;
+			subY is d.subsampling_y;
+		;;
+		if d.AvailU is not 0
+			if (MdAv1Syn.get_plane_residual_size: d d.MiSize plane) >= BLOCK_8X8
+				int w4: MdAv1Tables.Num_4x4_Blocks_Wide:(d.MiSize);
+				int x4: d.MiCol;
+				int y4: d.MiRow;
+				int nCount: 0;
+				int nLimit: (MdAv1M.Min: 4 MdAv1Tables.Mi_Width_Log2:(d.MiSize));
+				int xEnd: (MdAv1M.Min: d.MiCols d.MiCol + w4);
+				while (nCount < nLimit) and (x4 < xEnd)
+					int candRow: d.MiRow - 1;
+					int candCol: x4 | 1;
+					int step4: (MdAv1M.Clip3: 2 16 MdAv1Tables.Num_4x4_Blocks_Wide:((cand_size: d candRow candCol)));
+					if d.RefFrames:((candRow * d.MiStride + candCol) * 2) > INTRA_FRAME
+						nCount++;
+						int predW: (MdAv1M.Min: w ((step4 * MI_SIZE) >> subX));
+						int predH: (MdAv1M.Min: (h >> 1) (32 >> subY));
+						call get_obmc_mask: predH addr mask;
+						call predict_overlap: d plane candRow candCol x4 y4 predW predH 0 addr mask;
+					;;
+					x4 is x4 + step4;
+				;;
+			;;
+		;;
+		if d.AvailL is not 0
+			int h4: MdAv1Tables.Num_4x4_Blocks_High:(d.MiSize);
+			int x4: d.MiCol;
+			int y4: d.MiRow;
+			int nCount: 0;
+			int nLimit: (MdAv1M.Min: 4 MdAv1Tables.Mi_Height_Log2:(d.MiSize));
+			int yEnd: (MdAv1M.Min: d.MiRows d.MiRow + h4);
+			while (nCount < nLimit) and (y4 < yEnd)
+				int candCol: d.MiCol - 1;
+				int candRow: y4 | 1;
+				int step4: (MdAv1M.Clip3: 2 16 MdAv1Tables.Num_4x4_Blocks_High:((cand_size: d candRow candCol)));
+				if d.RefFrames:((candRow * d.MiStride + candCol) * 2) > INTRA_FRAME
+					nCount++;
+					int predW: (MdAv1M.Min: (w >> 1) (32 >> subX));
+					int predH: (MdAv1M.Min: h ((step4 * MI_SIZE) >> subY));
+					call get_obmc_mask: predW addr mask;
+					call predict_overlap: d plane candRow candCol x4 y4 predW predH 1 addr mask;
+				;;
+				y4 is y4 + step4;
+			;;
+		;;
+	[end]
+
+	# MiSizes[ candRow ][ candCol ] of an overlapping neighbour, checked
+	[cand_size: ptr<MdAv1> d: 0; int candRow: 0; int candCol: 0; : int]
+		if (candRow < 0) or (candRow >= d.MiRows) or (candCol < 0) or (candCol >= d.MiCols)
+			throw 'AV1: an overlapped block\'s neighbour outside the frame';
+		;;
+		int sz: d.MiSizes:(candRow * d.MiStride + candCol);
+		if sz >= BLOCK_SIZES
+			throw 'AV1: a block size that isn\'t there';
+		;;
+	[end: sz]
+
+	# get_obmc_mask, into mask
+	[get_obmc_mask: int length: 0; ptr<int> mask: 0;]
+		if length is 2
+			while int i: 0; i < 2; i++;
+				mask:i is MdAv1Tables.Obmc_Mask_2:i;
+			;;
+		;;
+		elif length is 4
+			while int i: 0; i < 4; i++;
+				mask:i is MdAv1Tables.Obmc_Mask_4:i;
+			;;
+		;;
+		elif length is 8
+			while int i: 0; i < 8; i++;
+				mask:i is MdAv1Tables.Obmc_Mask_8:i;
+			;;
+		;;
+		elif length is 16
+			while int i: 0; i < 16; i++;
+				mask:i is MdAv1Tables.Obmc_Mask_16:i;
+			;;
+		;;
+		else
+			while int i: 0; i < 32; i++;
+				mask:i is MdAv1Tables.Obmc_Mask_32:i;
+			;;
+		;;
+	[end]
+
+	# predict_overlap (7.11.3.9), with the overlap blending process (7.11.3.10)
+	[predict_overlap: ptr<MdAv1> d: 0; int plane: 0; int candRow: 0; int candCol: 0; int x4: 0; int y4: 0; int predW: 0; int predH: 0; int pass: 0; ptr<int> mask: 0;]
+		int mvs[4];
+		int subX: 0;
+		int subY: 0;
+		if plane > 0
+			subX is d.subsampling_x;
+			subY is d.subsampling_y;
+		;;
+		int mi: candRow * d.MiStride + candCol;
+		int mvRow: d.Mvs:(mi * 4);
+		int mvCol: d.Mvs:(mi * 4 + 1);
+		int refFrame: d.RefFrames:(mi * 2);
+		ptr<MdAv1Pic> refp: (RefPic: d refFrame);
+		int refIdx: d.ref_frame_idx:(refFrame - LAST_FRAME);
+		int refUpW: d.RefUpscaledWidth:refIdx;
+		int refH: d.RefFrameHeight:refIdx;
+		int predX: (x4 * 4) >> subX;
+		int predY: (y4 * 4) >> subY;
+		ptr<MdAv1Pic> pic: d.cur;
+		int stride: pic.stride:plane;
+		if (predW < 1) or (predH < 1) or (predW > PS) or (predH > PS) or (predX + predW > stride) or (predY + predH > (PlaneRows: pic plane))
+			throw 'AV1: an overlapped block outside the picture';
+		;;
+		call mv_scale: d plane refUpW refH predX predY mvRow mvCol addr mvs;
+		ptr<int> obmcPred: d.inter_preds;
+		call block_inter: d refp plane refUpW refH mvs:0 mvs:1 mvs:2 mvs:3 predW predH candRow candCol obmcPred;
+		int top: (1 << d.BitDepth) - 1;
+		ptr<u8> dst: pic.plane:plane + predY * stride + predX;
+		unsafe
+			while int i: 0; i < predH; i++;
+				ptr<u8> o: dst + i * stride;
+				ptr<int> a: obmcPred + i * PS * 4;
+				while int j: 0; j < predW; j++;
+					int m: mask:j;
+					if pass is 0
+						m is mask:i;
+					;;
+					int v: a:j;
+					if v < 0
+						v is 0;
+					;;
+					elif v > top
+						v is top;
+					;;
+					o:j is ((m * o:j + (64 - m) * v + 32) >> 6) as u8;
+				;;
+			;;
+		;;
+	[end]
+
+	# WedgeMasks, made once (initialise_wedge_mask_table, 7.11.3.11)
+	[initialise_wedge_mask_table: ptr<MdAv1> d: 0;]
+		if d.WedgeMasks is not 0 return;
+		ptr<u8> master: new u8[6 * MASK_MASTER_SIZE * MASK_MASTER_SIZE];     # MasterMask[ dir ][ i ][ j ]
+		if master is 0
+			throw 'AV1: no memory for the wedge masks';
+		;;
+		ptr<u8> wm: new u8[WEDGE_SIZE];
+		if wm is 0
+			free master;
+			throw 'AV1: no memory for the wedge masks';
+		;;
+		int M: MASK_MASTER_SIZE;
+		int MM: MASK_MASTER_SIZE * MASK_MASTER_SIZE;
+		int w: M;
+		int h: M;
+		unsafe
+			while int j: 0; j < w; j++;
+				int shift: M / 4;
+				int i: 0;
+				while i < h
+					master:(WEDGE_OBLIQUE63 * MM + i * M + j) is MdAv1Tables.Wedge_Master_Oblique_Even:((MdAv1M.Clip3: 0 M - 1 j - shift));
+					shift--;
+					master:(WEDGE_OBLIQUE63 * MM + (i + 1) * M + j) is MdAv1Tables.Wedge_Master_Oblique_Odd:((MdAv1M.Clip3: 0 M - 1 j - shift));
+					master:(WEDGE_VERTICAL * MM + i * M + j) is MdAv1Tables.Wedge_Master_Vertical:j;
+					master:(WEDGE_VERTICAL * MM + (i + 1) * M + j) is MdAv1Tables.Wedge_Master_Vertical:j;
+					i is i + 2;
+				;;
+			;;
+			while int i: 0; i < h; i++;
+				while int j: 0; j < w; j++;
+					int msk: master:(WEDGE_OBLIQUE63 * MM + i * M + j);
+					master:(WEDGE_OBLIQUE27 * MM + j * M + i) is msk as u8;
+					master:(WEDGE_OBLIQUE117 * MM + i * M + w - 1 - j) is (64 - msk) as u8;
+					master:(WEDGE_OBLIQUE153 * MM + (w - 1 - j) * M + i) is (64 - msk) as u8;
+					master:(WEDGE_HORIZONTAL * MM + j * M + i) is master:(WEDGE_VERTICAL * MM + i * M + j);
+				;;
+			;;
+		;;
+		int pos: 0;
+		while int bsize: 0; bsize < BLOCK_SIZES; bsize++;
+			d.inter_wedge_at:bsize is -1;
+			if (bsize >= BLOCK_8X8) and (MdAv1Tables.Wedge_Bits:bsize > 0)
+				w is MdAv1Tables.Block_Width:bsize;
+				h is MdAv1Tables.Block_Height:bsize;
+				if pos + 2 * WEDGE_TYPES * w * h > WEDGE_SIZE
+					free master;
+					free wm;
+					throw 'AV1: the wedge masks don\'t fit';
+				;;
+				d.inter_wedge_at:bsize is pos;
+				int shape: (block_shape: bsize);
+				while int wedge: 0; wedge < WEDGE_TYPES; wedge++;
+					int cb: (shape * WEDGE_TYPES + wedge) * 3;
+					int dir: MdAv1Tables.Wedge_Codebook:cb;
+					int xoff: M / 2 - ((MdAv1Tables.Wedge_Codebook:(cb + 1) * w) >> 3);
+					int yoff: M / 2 - ((MdAv1Tables.Wedge_Codebook:(cb + 2) * h) >> 3);
+					ptr<u8> mm: master + dir * MM + yoff * M + xoff;
+					int sum: 0;
+					while int i: 0; i < w; i++;
+						sum is sum + mm:i;
+					;;
+					while int i: 1; i < h; i++;
+						sum is sum + mm:(i * M);
+					;;
+					int avg: (sum + (w + h - 1) / 2) / (w + h - 1);
+					int flipSign: 0;
+					if avg < 32
+						flipSign is 1;
+					;;
+					ptr<u8> m0: wm + pos + (flipSign * WEDGE_TYPES + wedge) * w * h;
+					ptr<u8> m1: wm + pos + ((1 - flipSign) * WEDGE_TYPES + wedge) * w * h;
+					unsafe
+						while int i: 0; i < h; i++;
+							while int j: 0; j < w; j++;
+								int v: mm:(i * M + j);
+								m0:(i * w + j) is v as u8;
+								m1:(i * w + j) is (64 - v) as u8;
+							;;
+						;;
+					;;
+				;;
+				pos is pos + 2 * WEDGE_TYPES * w * h;
+			;;
+		;;
+		free master;
+		d.WedgeMasks is wm;
+	[end]
+
+	[block_shape: int bsize: 0; : int]
+		int w4: MdAv1Tables.Num_4x4_Blocks_Wide:bsize;
+		int h4: MdAv1Tables.Num_4x4_Blocks_High:bsize;
+		if h4 > w4
+			return 0;
+		;;
+		if h4 < w4
+			return 1;
+		;;
+	[end: 2]
+
+	# 7.11.3.11: the wedge mask process
+	[wedge_mask: ptr<MdAv1> d: 0; int w: 0; int h: 0;]
+		call initialise_wedge_mask_table: d;
+		int bsize: d.MiSize;
+		if (bsize < 0) or (bsize >= BLOCK_SIZES)
+			throw 'AV1: a block size that isn\'t there';
+		;;
+		int pos: d.inter_wedge_at:bsize;
+		int bw: MdAv1Tables.Block_Width:bsize;
+		int bh: MdAv1Tables.Block_Height:bsize;
+		if (pos < 0) or (w > bw) or (h > bh) or (d.wedge_sign < 0) or (d.wedge_sign > 1) or (d.wedge_index < 0) or (d.wedge_index >= WEDGE_TYPES)
+			throw 'AV1: a wedge that isn\'t there';
+		;;
+		ptr<u8> src: d.WedgeMasks + pos + (d.wedge_sign * WEDGE_TYPES + d.wedge_index) * bw * bh;
+		unsafe
+			while int i: 0; i < h; i++;
+				call Mem.Copy: d.Mask + i * PS src + i * bw w as u32;
+			;;
+		;;
+	[end]
+
+	# 7.11.3.12: the difference weight mask process
+	[difference_weight_mask: ptr<MdAv1> d: 0; int w: 0; int h: 0;]
+		ptr<int> p0: d.inter_preds;
+		ptr<int> p1: d.inter_preds + PS * PS * 4;
+		int sh: (d.BitDepth - 8) + d.InterPostRound;
+		int rnd: 0;
+		if sh > 0
+			rnd is 1 << (sh - 1);
+		;;
+		int maskType: d.mask_type;
+		unsafe
+			while int i: 0; i < h; i++;
+				ptr<int> a: p0 + i * PS * 4;
+				ptr<int> b: p1 + i * PS * 4;
+				ptr<u8> o: d.Mask + i * PS;
+				while int j: 0; j < w; j++;
+					int diff: a:j - b:j;
+					if diff < 0
+						diff is 0 - diff;
+					;;
+					diff is (diff + rnd) >> sh;
+					int m: 38 + diff / 16;
+					if m > 64
+						m is 64;
+					;;
+					if maskType is not 0
+						m is 64 - m;
+					;;
+					o:j is m as u8;
+				;;
+			;;
+		;;
+	[end]
+
+	# 7.11.3.13: the intra mode variant mask process
+	[intra_variant_mask: ptr<MdAv1> d: 0; int w: 0; int h: 0;]
+		int sizeScale: MAX_SB_SIZE / (MdAv1M.Max: h w);
+		int mode: d.interintra_mode;
+		unsafe
+			while int i: 0; i < h; i++;
+				ptr<u8> o: d.Mask + i * PS;
+				while int j: 0; j < w; j++;
+					int m: 32;
+					if mode is II_V_PRED
+						m is MdAv1Tables.Ii_Weights_1d:(i * sizeScale);
+					;;
+					elif mode is II_H_PRED
+						m is MdAv1Tables.Ii_Weights_1d:(j * sizeScale);
+					;;
+					elif mode is II_SMOOTH_PRED
+						m is MdAv1Tables.Ii_Weights_1d:((MdAv1M.Min: i j) * sizeScale);
+					;;
+					o:j is m as u8;
+				;;
+			;;
+		;;
+	[end]
+
+	# 7.11.3.14: the mask blend process
+	[mask_blend: ptr<MdAv1> d: 0; int plane: 0; int dstX: 0; int dstY: 0; int w: 0; int h: 0;]
+		int subX: 0;
+		int subY: 0;
+		if plane > 0
+			subX is d.subsampling_x;
+			subY is d.subsampling_y;
+		;;
+		bln full: ((subX is 0) and (subY is 0)) or ((d.interintra is not 0) and (d.wedge_interintra is 0));
+		if (not full) and ((2 * w > PS) or ((subY is not 0) and (2 * h > PS)))
+			throw 'AV1: a masked block of a size that isn\'t there';
+		;;
+		ptr<MdAv1Pic> pic: d.cur;
+		int stride: pic.stride:plane;
+		ptr<u8> dst: pic.plane:plane + dstY * stride + dstX;
+		ptr<int> p0: d.inter_preds;
+		ptr<int> p1: d.inter_preds + PS * PS * 4;
+		ptr<u8> mask: d.Mask;
+		int top: (1 << d.BitDepth) - 1;
+		int post: d.InterPostRound;
+		int rndPost: 0;
+		if post > 0
+			rndPost is 1 << (post - 1);
+		;;
+		int sh: 6 + post;
+		int rnd: 1 << (sh - 1);
+		bln interintra: d.interintra is not 0;
+		unsafe
+			while int y: 0; y < h; y++;
+				ptr<u8> o: dst + y * stride;
+				ptr<int> a: p0 + y * PS * 4;
+				ptr<int> b: p1 + y * PS * 4;
+				while int x: 0; x < w; x++;
+					int m: 0;
+					if full
+						m is mask:(y * PS + x);
+					;;
+					elif (subX is not 0) and (subY is 0)
+						m is (mask:(y * PS + 2 * x) + mask:(y * PS + 2 * x + 1) + 1) >> 1;
+					;;
+					else
+						m is (mask:(2 * y * PS + 2 * x) + mask:(2 * y * PS + 2 * x + 1) + mask:((2 * y + 1) * PS + 2 * x) + mask:((2 * y + 1) * PS + 2 * x + 1) + 2) >> 2;
+					;;
+					if interintra
+						int pred0: (a:x + rndPost) >> post;
+						if pred0 < 0
+							pred0 is 0;
+						;;
+						elif pred0 > top
+							pred0 is top;
+						;;
+						int pred1: o:x;
+						o:x is ((m * pred1 + (64 - m) * pred0 + 32) >> 6) as u8;
+					;;
+					else
+						int v: (m * a:x + (64 - m) * b:x + rnd) >> sh;
+						if v < 0
+							v is 0;
+						;;
+						elif v > top
+							v is top;
+						;;
+						o:x is v as u8;
+					;;
+				;;
+			;;
+		;;
+	[end]
+
+	# 7.11.3.15: the distance weights process
+	[distance_weights: ptr<MdAv1> d: 0; int candRow: 0; int candCol: 0;]
+		int dist[2];
+		int mi: candRow * d.MiStride + candCol;
+		while int refList: 0; refList < 2; refList++;
+			int refFrame: d.RefFrames:(mi * 2 + refList);
+			if (refFrame < 0) or (refFrame > 7)
+				throw 'AV1: an inter block whose reference frame isn\'t there';
+			;;
+			int hint: d.OrderHints:refFrame;
+			dist:refList is (MdAv1M.Clip3: 0 MAX_FRAME_DISTANCE (MdAv1M.Abs: (MdAv1Syn.get_relative_dist: d hint d.OrderHint)));
+		;;
+		int d0: dist:1;
+		int d1: dist:0;
+		int order: 0;
+		if d0 <= d1
+			order is 1;
+		;;
+		if (d0 is 0) or (d1 is 0)
+			d.FwdWeight is MdAv1Tables.Quant_Dist_Lookup:(3 * 2 + order);
+			d.BckWeight is MdAv1Tables.Quant_Dist_Lookup:(3 * 2 + 1 - order);
+			return;
+		;;
+		int i: 0;
+		while i < 3
+			int c0: MdAv1Tables.Quant_Dist_Weight:(i * 2 + order);
+			int c1: MdAv1Tables.Quant_Dist_Weight:(i * 2 + 1 - order);
+			if order is 1
+				if d0 * c0 > d1 * c1
+					break;
+				;;
+			;;
+			elif d0 * c0 < d1 * c1
+				break;
+			;;
+			i++;
+		;;
+		d.FwdWeight is MdAv1Tables.Quant_Dist_Lookup:(i * 2 + order);
+		d.BckWeight is MdAv1Tables.Quant_Dist_Lookup:(i * 2 + 1 - order);
+	[end]
+
+}
