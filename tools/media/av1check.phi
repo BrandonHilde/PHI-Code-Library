@@ -2,7 +2,7 @@
 # saying the first that differs and how many are right. For working on MdAv1: build it beside a copy of
 # medialib's source (medialib.phi and medialib/), as a 64-bit Linux program, and run it:
 #   NASMENV=-O1 phi build av1check.phi --target linux64 -o out
-#   out/av1check FILE CRCS [THREADS]
+#   out/av1check FILE CRCS [THREADS]          (CRCS 'none': no checking, for timing the decoder alone)
 # With THREADS, the decoder's tiles (and other work it can split) run on that many threads more.
 use medialib;
 use data.crc32;
@@ -37,7 +37,11 @@ phi.Av1Check:Program
 	;;
 	ptr<u8> bytes: (Load: file);
 	int file_len: loaded;
-	ptr<u8> refs: (Load: crcs_path);
+	bln check: not (crcs_path is 'none');
+	ptr<u8> refs: 0;
+	if check
+		refs is (Load: crcs_path);
+	;;
 	call MediaLib.Start;
 	ptr<MdMedia> m: (MdMedia.Open: bytes file_len as u32);
 	if m is 0
@@ -70,6 +74,11 @@ phi.Av1Check:Program
 		;;
 		while (v.Peek)
 			bln took: (v.Take);
+			if not check
+				pic++;
+				good++;
+				continue;
+			;;
 			u32 cy: 0;
 			while int y: 0; y < v.h; y++;
 				call cy is Crc32.Add: cy v.out_y + y * v.ys v.w as u32;
@@ -151,6 +160,7 @@ phi.Av1Check:Program
 	[end: i]
 
 	[PoolThread: int id: 0;]
+		int idle: 0;
 		while true
 			int i: -1;
 			ptr<u8> ctx: 0;
@@ -162,9 +172,17 @@ phi.Av1Check:Program
 				;;
 			;;
 			if i < 0
-				call OS.Sleep: 1;
+				# (a frame's jobs come in quick succession: the thread waits awake for a while first)
+				idle++;
+				if idle < 2000
+					call OS.Yield;
+				;;
+				else
+					call OS.Sleep: 1;
+				;;
 				continue;
 			;;
+			idle is 0;
 			call MdAv1Dec.Job: ctx i;
 			locked jobs_lock
 				job_done++;

@@ -336,17 +336,37 @@ phi.MdAv1Frame:Library
 
 	# A picture's planes for a frame w (the most it's decoded or upscaled to) by h samples of luma.
 	[NewPic: ptr<MdAv1> d: 0; int w: 0; int h: 0; : ptr<MdAv1Pic>]
+		int aw: ((w + 127) & 0x7FFFFF80) + 32;
+		int ah: ((h + 127) & 0x7FFFFF80) + 32;
+		# a picture let go earlier, of this size and format: its planes are written before they're read
+		# (every visible sample is predicted, and nothing reads past the frame), so they needn't be cleared
+		while int k: 0; k < d.spare_n; k++;
+			ptr<MdAv1Pic> q: d.spare:k;
+			if q.stride:0 is aw and q.alloc_h is ah and q.subsampling_x is d.subsampling_x and q.subsampling_y is d.subsampling_y and d.mono_chrome is 0
+				d.spare_n--;
+				d.spare:k is d.spare:(d.spare_n);
+				q.refs is 1;
+				q.us is d.sample_us;
+				q.bit_depth is d.BitDepth;
+				q.w:0 is d.UpscaledWidth;
+				q.h:0 is d.FrameHeight;
+				q.w:1 is (d.UpscaledWidth + d.subsampling_x) >> d.subsampling_x;
+				q.h:1 is (d.FrameHeight + d.subsampling_y) >> d.subsampling_y;
+				q.w:2 is q.w:1;
+				q.h:2 is q.h:1;
+				return q;
+			;;
+		;;
 		ptr<MdAv1Pic> p: new MdAv1Pic;
 		if p is 0
 			throw 'AV1: no memory for a picture';
 		;;
+		p.alloc_h is ah;
 		p.refs is 1;
 		p.us is d.sample_us;
 		p.bit_depth is d.BitDepth;
 		p.subsampling_x is d.subsampling_x;
 		p.subsampling_y is d.subsampling_y;
-		int aw: ((w + 127) & 0x7FFFFF80) + 32;
-		int ah: ((h + 127) & 0x7FFFFF80) + 32;
 		while int k: 0; k < 3; k++;
 			int sx: 0;
 			int sy: 0;
@@ -379,6 +399,36 @@ phi.MdAv1Frame:Library
 		if p is 0 return;
 		p.refs--;
 		if p.refs > 0 return;
+		# kept for the next frame (what was saved with it for references goes)
+		if d is not 0 and d.spare_n < 4 and p.plane:0 is not 0
+			call FreeSaved: p;
+			d.spare:(d.spare_n) is p;
+			d.spare_n++;
+			return;
+		;;
+		call FreePic: p;
+	[end]
+
+	[FreeSaved: ptr<MdAv1Pic> p: 0;]
+		if p.mf_ref_frames is not 0
+			free p.mf_ref_frames;
+			p.mf_ref_frames is 0;
+		;;
+		if p.mf_mvs is not 0
+			free p.mf_mvs;
+			p.mf_mvs is 0;
+		;;
+		if p.segment_ids is not 0
+			free p.segment_ids;
+			p.segment_ids is 0;
+		;;
+		if p.cdf is not 0
+			free p.cdf;
+			p.cdf is 0;
+		;;
+	[end]
+
+	[FreePic: ptr<MdAv1Pic> p: 0;]
 		while int i: 0; i < 3; i++;
 			if p.plane:i is not 0
 				free p.plane:i;
@@ -444,29 +494,73 @@ phi.MdAv1Frame:Library
 		d.cur is 0;
 	[end: 0]
 
-	# 7.19: the motion vectors kept with the frame for later frames' motion fields
+	# 7.19: the motion vectors kept with the frame for later frames' motion fields. Whether a reference
+	# is behind this frame (get_relative_dist < 0) depends on the reference alone: worked out once.
 	[StoreMotionField: ptr<MdAv1> d: 0;]
+		while int r: MdAv1Tables.LAST_FRAME; r <= MdAv1Tables.ALTREF_FRAME; r++;
+			int refIdx: d.ref_frame_idx:(r - MdAv1Tables.LAST_FRAME);
+			d.mf_behind:r is (MdAv1Syn.get_relative_dist: d d.RefOrderHint:refIdx d.OrderHint) < 0;
+		;;
+		# each 4x4's own: rows in bands, at once when the program gives threads
+		int bands: (d.MiRows + 15) >> 4;
+		if d.run_jobs is 0 or bands < 2
+			while int b: 0; b < bands; b++;
+				call StoreBand: d b;
+			;;
+			return;
+		;;
+		d.jobs_kind is MdAv1Dec.JOB_STORE;
+		d.job_failed is false;
+		call d.run_jobs: d as ptr<u8> bands;
+		if d.job_failed
+			throw d.job_error;
+		;;
+	[end]
+
+	[Job: ptr<MdAv1> d: 0; int i: 0;]
+		if call StoreBand: d i throws err
+			call MdAv1Dec.Failed: d err.text;
+		;;
+	[end]
+
+	# rows 16 * band to 16 * band + 15
+	[StoreBand: ptr<MdAv1> d: 0; int band: 0;]
+		int row1: (MdAv1M.Min: d.MiRows band * 16 + 16);
+		ptr<bln> behind: addr d.mf_behind;
 		unsafe
-			while int row: 0; row < d.MiRows; row++;
+			while int row: band * 16; row < row1; row++;
+				int base: row * d.MiStride;
 				while int col: 0; col < d.MiCols; col++;
-					int at_: row * d.MiStride + col;
-					d.MfRefFrames:at_ is MdAv1Tables.NONE as i8;
-					d.MfMvs:(at_ * 2) is 0;
-					d.MfMvs:(at_ * 2 + 1) is 0;
-					while int list: 0; list < 2; list++;
-						int r: d.RefFrames:(at_ * 2 + list);
-						if r > MdAv1Tables.INTRA_FRAME
-							int refIdx: d.ref_frame_idx:(r - MdAv1Tables.LAST_FRAME);
-							int dist: (MdAv1Syn.get_relative_dist: d d.RefOrderHint:refIdx d.OrderHint);
-							if dist < 0
-								int mvRow: d.Mvs:((at_ * 2 + list) * 2);
-								int mvCol: d.Mvs:((at_ * 2 + list) * 2 + 1);
-								if (MdAv1M.Abs: mvRow) <= MdAv1Tables.REFMVS_LIMIT and (MdAv1M.Abs: mvCol) <= MdAv1Tables.REFMVS_LIMIT
-									d.MfRefFrames:at_ is r as i8;
-									d.MfMvs:(at_ * 2) is mvRow as i16;
-									d.MfMvs:(at_ * 2 + 1) is mvCol as i16;
-								;;
-							;;
+					int at_: base + col;
+					int r0: d.RefFrames:(at_ * 2);
+					int r1: d.RefFrames:(at_ * 2 + 1);
+					if r0 <= MdAv1Tables.INTRA_FRAME and r1 <= MdAv1Tables.INTRA_FRAME
+						d.MfRefFrames:at_ is MdAv1Tables.NONE as i8;
+						d.MfMvs:(at_ * 2) is 0;
+						d.MfMvs:(at_ * 2 + 1) is 0;
+						continue;
+					;;
+					call StoreOne: d at_ behind;
+				;;
+			;;
+		;;
+	[end]
+
+	[StoreOne: ptr<MdAv1> d: 0; int at_: 0; ptr<bln> behind: 0;]
+		unsafe
+			d.MfRefFrames:at_ is MdAv1Tables.NONE as i8;
+			d.MfMvs:(at_ * 2) is 0;
+			d.MfMvs:(at_ * 2 + 1) is 0;
+			while int list: 0; list < 2; list++;
+				int r: d.RefFrames:(at_ * 2 + list);
+				if r > MdAv1Tables.INTRA_FRAME and r <= MdAv1Tables.ALTREF_FRAME
+					if behind:r
+						int mvRow: d.Mvs:((at_ * 2 + list) * 2);
+						int mvCol: d.Mvs:((at_ * 2 + list) * 2 + 1);
+						if (MdAv1M.Abs: mvRow) <= MdAv1Tables.REFMVS_LIMIT and (MdAv1M.Abs: mvCol) <= MdAv1Tables.REFMVS_LIMIT
+							d.MfRefFrames:at_ is r as i8;
+							d.MfMvs:(at_ * 2) is mvRow as i16;
+							d.MfMvs:(at_ * 2 + 1) is mvCol as i16;
 						;;
 					;;
 				;;
