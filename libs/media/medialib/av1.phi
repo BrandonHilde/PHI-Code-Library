@@ -19,8 +19,13 @@ use medialib.av1bits;
 
 phi.MdAv1Dec:Library
 {
-	const int MOST_PIXELS: 35389440;     # 8192 x 4320: past it, a stream is refused
-	const int MOST_TILES: 4096;          # MAX_TILE_COLS by MAX_TILE_ROWS
+	# A frame may be at most MOST_WIDE by MOST_HIGH samples, and have at most d.limit pixels (the
+	# program may change it after New: MOST_PIXELS, 8192 by 4352, AV1's levels 6 to 6.3, unless it
+	# does), and MOST_TILES tiles (the specification's most, MAX_TILE_COLS by MAX_TILE_ROWS)
+	const int MOST_PIXELS: 35651584;
+	const int MOST_WIDE: 16384;
+	const int MOST_HIGH: 9216;
+	const int MOST_TILES: 4096;
 	const int JOB_TILES: 1;
 	const int JOB_FILTER: 2;             # (a filter's bands: MdAv1Filter's)
 	const int JOB_MOTION: 3;             # (the motion field's bands: MdAv1Mvp's)
@@ -31,6 +36,7 @@ phi.MdAv1Dec:Library
 	[New: : ptr<MdAv1>]
 		ptr<MdAv1> d: new MdAv1;
 		if d is 0 return 0;
+		d.limit is MOST_PIXELS as u32;
 		d.tile_cdf is new u16[MdAv1Tables.CDF_SIZE];
 		d.frame_cdf is new u16[MdAv1Tables.CDF_SIZE];
 		d.saved_cdf is new u16[MdAv1Tables.CDF_SIZE];
@@ -103,7 +109,8 @@ phi.MdAv1Dec:Library
 			else
 				size is (d.buf_bits - d.bitpos) / 8;
 			;;
-			if d.overrun or size < 0 or d.bitpos + size * 8 > d.buf_bits
+			# (size * 8 could pass what an int holds: the bytes left are compared instead)
+			if d.overrun or size < 0 or size > (d.buf_bits - d.bitpos) >> 3
 				throw 'an OBU runs past the end of its packet';
 			;;
 			int stop: d.bitpos + size * 8;
@@ -129,7 +136,15 @@ phi.MdAv1Dec:Library
 		d.buf_bits is d.bitpos + size * 8;
 		when kind
 			is MdAv1Tables.OBU_SEQUENCE_HEADER
+				# (frames wait for one it can decode)
+				d.seen_sequence is false;
 				call MdAv1Syn.sequence_header_obu: d;
+				if d.seq_profile is not 0
+					throw 'AV1: only the Main profile is decoded (4:2:0)';
+				;;
+				if d.BitDepth is not 8
+					throw 'AV1: only 8-bit streams are decoded yet';
+				;;
 				d.seen_sequence is true;
 			;;
 			is MdAv1Tables.OBU_TEMPORAL_DELIMITER
@@ -227,8 +242,12 @@ phi.MdAv1Dec:Library
 	[end]
 
 	[AddTile: ptr<MdAv1> d: 0; int tileNum: 0; int size: 0;]
-		if size <= 0 or d.bitpos + size * 8 > d.buf_bits or d.job_n >= MOST_TILES
+		if size <= 0 or size > (d.buf_bits - d.bitpos) >> 3 or d.job_n >= MOST_TILES
 			throw 'AV1: a tile runs past the end of its tile group';
+		;;
+		# (tg_start and tg_end are the stream's: a tile the frame hasn't got is refused)
+		if tileNum < 0 or tileNum >= d.TileCols * d.TileRows
+			throw 'AV1: a tile number past the frame\'s tiles';
 		;;
 		d.job_tile:(d.job_n) is tileNum;
 		d.job_pos:(d.job_n) is d.bitpos;

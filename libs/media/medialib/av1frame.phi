@@ -102,6 +102,7 @@ phi.MdAv1Frame:Library
 
 	# load_previous( ): what the primary reference frame left
 	[load_previous: ptr<MdAv1> d: 0; : int]
+		call CheckSize: d;
 		int prevFrame: d.ref_frame_idx:(d.primary_ref_frame);
 		if prevFrame < 0 or prevFrame > 7
 			throw 'AV1: a reference slot out of range';
@@ -205,9 +206,7 @@ phi.MdAv1Frame:Library
 		int rows: ((d.MiRows + 31) & 0x7FFFFFE0) + 32;
 		int cols: ((d.MiCols + 31) & 0x7FFFFFE0) + 32;
 		if d.YModes is not 0 and rows is d.MiRowsAlloc and cols is d.MiStride return;
-		if d.MiRows <= 0 or d.MiCols <= 0 or d.MiRows > 2304 or d.MiCols > 4096
-			throw 'AV1: a frame of a size this decoder doesn\'t take';
-		;;
+		call CheckSize: d;
 		call FreeArrays: d;
 		d.MiRowsAlloc is rows;
 		d.MiStride is cols;
@@ -252,6 +251,21 @@ phi.MdAv1Frame:Library
 		d.LrSgrSet is (Get: lr);
 		d.LrWiener is (Get: lr * 6) as ptr<i8>;
 		d.LrSgrXqd is (Get: lr * 2) as ptr<i8>;
+	[end]
+
+	# The frame's size, from its header, against what the decoder takes: at most MdAv1Dec.MOST_WIDE
+	# by MOST_HIGH, and d.limit pixels (before anything the size sets is made, or tiles are laid out)
+	[CheckSize: ptr<MdAv1> d: 0;]
+		int w: (MdAv1M.Max: d.FrameWidth d.UpscaledWidth);
+		if d.FrameWidth <= 0 or d.UpscaledWidth <= 0 or d.FrameHeight <= 0 or w > MdAv1Dec.MOST_WIDE or d.FrameHeight > MdAv1Dec.MOST_HIGH
+			throw 'AV1: a frame of a size this decoder doesn\'t take';
+		;;
+		if (w as i64) * d.FrameHeight > d.limit
+			throw 'AV1: a frame of more pixels than the limit';
+		;;
+		if d.MiCols <= 0 or d.MiRows <= 0 or d.MiCols > (MdAv1Dec.MOST_WIDE >> 2) or d.MiRows > (MdAv1Dec.MOST_HIGH >> 2)
+			throw 'AV1: a frame of a size this decoder doesn\'t take';
+		;;
 	[end]
 
 	[Get: int n: 0; : ptr<u8>]
@@ -326,10 +340,8 @@ phi.MdAv1Frame:Library
 			call Release: d d.cur;
 			d.cur is 0;
 		;;
+		call CheckSize: d;
 		int w: (MdAv1M.Max: d.FrameWidth d.UpscaledWidth);
-		if w <= 0 or d.FrameHeight <= 0 or w * d.FrameHeight > MdAv1Dec.MOST_PIXELS
-			throw 'AV1: a frame of a size this decoder doesn\'t take';
-		;;
 		d.cur is (NewPic: d w d.FrameHeight);
 		call Zero: d.cdef_idx as ptr<u8> d.MiRowsAlloc * d.MiStride;
 	[end]
@@ -653,7 +665,7 @@ phi.MdAv1Frame:Library
 		;;
 		call EnsureArrays: d;
 		int n: d.MiRowsAlloc * d.MiStride;
-		if p.mf_ref_frames is not 0 and p.mi_stride is d.MiStride
+		if p.mf_ref_frames is not 0 and p.mi_stride is d.MiStride and p.mi_rows is d.MiRows and p.mi_cols is d.MiCols
 			call Mem.Copy: d.MfRefFrames as ptr<u8> p.mf_ref_frames as ptr<u8> n as u32;
 			call Mem.Copy: d.MfMvs as ptr<u8> p.mf_mvs as ptr<u8> (n * 4) as u32;
 			call Mem.Copy: d.SegmentIds p.segment_ids n as u32;

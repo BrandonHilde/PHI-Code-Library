@@ -123,6 +123,21 @@ Everything else (`MdMp3Math`, `MdMp3Tables`, `MdMp3Bands`, `MdWebm`, `MdOgg`, `M
 `MdH264Sps`, `MdH264Pps`, `MdH264Pic`, `MdH264Rec`, `MdH264Loop`, `MdH264Cavlc`) is how it works, and
 may change.
 
+## Limits
+
+Each video decoder refuses a picture of more pixels than its `limit`, which a program may change
+after making it (`d.limit`, or through `MdVideo`: `v.vp8.limit`, `v.h264.limit`, `v.av1.limit`),
+so that a small file can't ask for gigabytes:
+
+| Decoder | `limit` unless changed | Also |
+|---|---|---|
+| VP8 | 16384 by 16384 (the most VP8's 14-bit sizes give) | |
+| H.264 | 8192 by 4352 (35,651,584) | at most 1024 macroblocks each way |
+| AV1 (`MdAv1Dec.MOST_PIXELS`) | 8192 by 4352 (35,651,584: AV1's levels 6 to 6.3) | at most 16384 by 9216 (`MOST_WIDE`, `MOST_HIGH`) and 4096 tiles (`MOST_TILES`, the specification's most); the widest of the frame's coded and upscaled (superres) widths counts |
+
+A frame past them is refused with a reason (the decoder's `Decode` answers -1) before anything its
+size sets is made.
+
 ## Where things come from
 
 - MP3's Huffman codes and synthesis window: PDMP3's source (public domain), read by
