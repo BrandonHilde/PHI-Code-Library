@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""av1_hbd.py: writes libs/media/medialib/av1filter16.phi and av1inter16.phi, AV1's in-loop filters
-(deblocking, CDEF, superres, loop restoration) and inter prediction for pictures of more than 8 bits,
-from av1filter.phi and av1inter.phi.
+"""av1_hbd.py: writes libs/media/medialib/av1filter16.phi, av1inter16.phi and av1grain16.phi: AV1's
+in-loop filters (deblocking, CDEF, superres, loop restoration), inter prediction and film grain for
+pictures of more than 8 bits, from av1filter.phi, av1inter.phi and av1grain.phi.
 
 The filters are written for any BitDepth (thresholds, clipping and rounding all follow it); only their
 samples' type is 8 bits. So MdAv1Filter16 is MdAv1Filter with u16 samples: every ptr<u8> to samples a
@@ -9,8 +9,9 @@ ptr<u16>, every sample stored as u16, every step through memory twice as many by
 count bytes), and buffers' sizes counted in bytes as before. MdAv1Filter's entry points pass a frame of
 more than 8 bits on to it (the lines after "# (more than 8 bits: ..." are left out here).
 
-Inter prediction is the same, but only its methods that touch a picture's samples are copied
-(MdAv1Inter16: INTER_METHODS); the rest, and the masks (u8 whatever the bit depth), stay MdAv1Inter's.
+Inter prediction and film grain are the same, but only their methods that touch a picture's samples
+are copied (INTER_METHODS, GRAIN_METHODS); the rest, and the masks (u8 whatever the bit depth), stay
+MdAv1Inter's and MdAv1Grain's.
 
 Each change below must match the 8-bit file: when one doesn't, av1filter.phi has changed there, and
 this says so rather than write a filter that's wrong. Run it again after any change to av1filter.phi:
@@ -114,37 +115,55 @@ def methods(s):
     return out
 
 
-def inter(lib):
-    src = without_marked(open(os.path.join(lib, 'av1inter.phi')).read())
+GRAIN_METHODS = ['Plane']
+
+GRAIN_CHANGES = [
+    ('ptr<u8> sp: src.plane:plane;', 'ptr<u16> sp: src.plane:plane as ptr<u16>;'),
+    ('ptr<u8> dp: dst.plane:plane;', 'ptr<u16> dp: dst.plane:plane as ptr<u16>;'),
+    ('call Mem.Copy: dp + y * ds sp + y * ss pw as u32;',
+     'call Mem.Copy: (dp + y * ds * 2) as ptr<u8> (sp + y * ss * 2) as ptr<u8> (pw * 2) as u32;'),
+    ('ptr<u8> lumaPlane: src.plane:0;', 'ptr<u16> lumaPlane: src.plane:0 as ptr<u16>;'),
+    ('ptr<u8> from: sp + y * ss;', 'ptr<u16> from: sp + y * ss * 2;'),
+    ('ptr<u8> to: dp + y * ds;', 'ptr<u16> to: dp + y * ds * 2;'),
+    ('ptr<u8> luma: lumaPlane + (y << subY) * lumaStride;', 'ptr<u16> luma: lumaPlane + (y << subY) * lumaStride * 2;'),
+    # scale_lut: between the table's entries above 8 bits
+    ('lut:orig', '(MdAv1Grain.ScaleLut: lut orig sh)'),
+    ('lut:merged', '(MdAv1Grain.ScaleLut: lut merged sh)'),
+]
+
+
+def copy_methods(lib, src_name, src_cls, out_name, out_cls, names, changes, keep, what):
+    """out_name: class out_cls, src_name's methods names with u16 samples; the rest (called from them,
+    and their constants) src_cls's. keep: lines whose ptr<u8> isn't to samples."""
+    src = without_marked(open(os.path.join(lib, src_name)).read())
     have = methods(src)
     consts = re.findall(r'^\tconst \w+ (\w+):', src, re.M)
     body = []
-    for name in INTER_METHODS:
+    for name in names:
         if name not in have:
-            sys.exit('av1_hbd: av1inter.phi has no method ' + name)
+            sys.exit('av1_hbd: %s has no method %s' % (src_name, name))
         t = have[name]
-        # what isn't copied is MdAv1Inter's
         for other in have:
-            if other not in INTER_METHODS:
-                t = re.sub(r'(call |\()%s:' % other, r'\1MdAv1Inter.%s:' % other, t)
+            if other not in names:
+                t = re.sub(r'(call |\()%s:' % other, r'\1%s.%s:' % (src_cls, other), t)
         for c in consts:
-            t = re.sub(r'(?<![\w.])%s\b' % c, 'MdAv1Inter.' + c, t)
+            t = re.sub(r'(?<![\w.])%s\b' % c, src_cls + '.' + c, t)
         body.append(t)
     s = '\n'.join(body)
-    s = change(s, INTER_CHANGES, 'av1inter.phi')
+    s = change(s, changes, src_name)
     s = s.replace(' as u8;', ' as u16;')
-    # (the masks stay u8: the one pointer to them in these methods)
-    s = s.replace('ptr<u8> mask: d.Mask;', 'ptr<u8> MASK_KEEP: d.Mask;')
-    left = [l.strip() for l in s.split('\n') if 'ptr<u8>' in l and 'as ptr<u8>' not in l and 'MASK_KEEP' not in l]
+    for k in keep:
+        s = s.replace(k, k.replace('ptr<u8>', 'ptr<KEEP>'))
+    left = [l.strip() for l in s.split('\n') if 'ptr<u8>' in l and 'as ptr<u8>' not in l]
     if left:
-        sys.exit('av1_hbd: a pointer to 8-bit samples left in av1inter16: ' + left[0])
-    s = s.replace('ptr<u8> MASK_KEEP: d.Mask;', 'ptr<u8> mask: d.Mask;')
-    head = ('# medialib: AV1\'s inter prediction for pictures of more than 8 bits (u16 samples): av1inter.phi\'s\n'
-            '# methods that touch samples, written by tools/media/av1_hbd.py from it (don\'t edit by hand: change\n'
-            '# av1inter.phi and run that). The rest, and the masks, are MdAv1Inter\'s.\n\n'
+        sys.exit('av1_hbd: a pointer to 8-bit samples left in %s: %s' % (out_name, left[0]))
+    s = s.replace('ptr<KEEP>', 'ptr<u8>')
+    head = ('# medialib: AV1\'s %s for pictures of more than 8 bits (u16 samples): %s\'s methods that\n'
+            '# touch samples, written by tools/media/av1_hbd.py from it (don\'t edit by hand: change %s\n'
+            '# and run that). The rest are %s\'s.\n\n'
             'use memory.mem;\nuse medialib.av1tables;\nuse medialib.av1state;\nuse medialib.av1bits;\n\n'
-            'phi.MdAv1Inter16:Library\n{\n')
-    path = os.path.join(lib, 'av1inter16.phi')
+            'phi.%s:Library\n{\n') % (what, src_name, src_name, src_cls, out_cls)
+    path = os.path.join(lib, out_name)
     with open(path, 'w') as f:
         f.write(head + s + '}\n')
     print('wrote', path)
@@ -172,7 +191,10 @@ def main():
     with open(path, 'w') as f:
         f.write(s)
     print('wrote', path)
-    inter(lib)
+    copy_methods(lib, 'av1inter.phi', 'MdAv1Inter', 'av1inter16.phi', 'MdAv1Inter16', INTER_METHODS,
+                 INTER_CHANGES, ['ptr<u8> mask: d.Mask;'], 'inter prediction')
+    copy_methods(lib, 'av1grain.phi', 'MdAv1Grain', 'av1grain16.phi', 'MdAv1Grain16', GRAIN_METHODS,
+                 GRAIN_CHANGES, [], 'film grain')
 
 
 if __name__ == '__main__':

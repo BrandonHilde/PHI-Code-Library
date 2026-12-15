@@ -1,0 +1,177 @@
+# medialib: AV1's film grain for pictures of more than 8 bits (u16 samples): av1grain.phi's methods that
+# touch samples, written by tools/media/av1_hbd.py from it (don't edit by hand: change av1grain.phi
+# and run that). The rest are MdAv1Grain's.
+
+use memory.mem;
+use medialib.av1tables;
+use medialib.av1state;
+use medialib.av1bits;
+
+phi.MdAv1Grain16:Library
+{
+	[Plane: ptr<MdAv1> d: 0; int plane: 0; int s0: 0; int s1: 0; ptr<i16> bufs: 0;]
+		ptr<MdAv1Pic> src: d.grain_src;
+		ptr<MdAv1Pic> dst: d.grain_dst;
+		int w: src.w:0;
+		int subX: 0;
+		int subY: 0;
+		bln grained: d.num_y_points > 0;
+		if plane > 0
+			subX is src.subsampling_x;
+			subY is src.subsampling_y;
+			if plane is 1
+				grained is d.num_cb_points > 0 or d.chroma_scaling_from_luma is not 0;
+			;;
+			else
+				grained is d.num_cr_points > 0 or d.chroma_scaling_from_luma is not 0;
+			;;
+			if plane >= d.NumPlanes or d.mono_chrome is not 0
+				grained is false;
+			;;
+		;;
+		int pw: src.w:plane;
+		int ph: src.h:plane;
+		int rows: 32 >> subY;
+		int y0: s0 * rows;
+		int y1: (MdAv1M.Min: ph s1 * rows);
+		ptr<u16> sp: src.plane:plane as ptr<u16>;
+		ptr<u16> dp: dst.plane:plane as ptr<u16>;
+		int ss: src.stride:plane;
+		int ds: dst.stride:plane;
+		if not grained
+			while int y: y0; y < y1; y++;
+				call Mem.Copy: (dp + y * ds * 2) as ptr<u8> (sp + y * ss * 2) as ptr<u8> (pw * 2) as u32;
+			;;
+			return;
+		;;
+		int nw: d.grain_nw;
+		int nrows: 34 >> subY;
+		ptr<i16> cur: bufs;
+		ptr<i16> prev: bufs + 34 * nw * 2;
+		bln overlap: d.overlap_flag is not 0;
+		# the stripe above's last rows, which its overlap with the first stripe here reads
+		if s0 > 0 and overlap
+			call MdAv1Grain.noise_stripe: d s0 - 1 plane prev rows nrows w subX subY;
+		;;
+		# the blend of the noise and the picture (7.18.3.5's last part)
+		int sh: d.BitDepth - 8;
+		int minValue: 0;
+		int maxValue: (256 << sh) - 1;
+		int top: maxValue;
+		if d.clip_to_restricted_range is not 0
+			minValue is 16 << sh;
+			maxValue is 235 << sh;
+			if plane > 0 and d.matrix_coefficients is not MdAv1Tables.MC_IDENTITY
+				maxValue is 240 << sh;
+			;;
+		;;
+		int grainLo: 0 - (128 << sh);
+		int grainHi: (128 << sh) - 1;
+		int ScalingShift: d.grain_scaling_minus_8 + 8;
+		int rnd: 1 << (ScalingShift - 1);
+		ptr<i16> lut: d.grain_buf + (MdAv1Grain.G_LUT + plane * 256) * 2;
+		int lumaMult: 0;
+		int mult: 0;
+		int offset: 0;
+		if plane is 1
+			lumaMult is d.cb_luma_mult - 128;
+			mult is d.cb_mult - 128;
+			offset is (d.cb_offset - 256) << sh;
+		;;
+		elif plane is 2
+			lumaMult is d.cr_luma_mult - 128;
+			mult is d.cr_mult - 128;
+			offset is (d.cr_offset - 256) << sh;
+		;;
+		bln fromLuma: d.chroma_scaling_from_luma is not 0;
+		int overlapRows: 2 >> subY;
+		ptr<u16> lumaPlane: src.plane:0 as ptr<u16>;
+		int lumaStride: src.stride:0;
+		while int s: s0; s < s1; s++;
+			call MdAv1Grain.noise_stripe: d s plane cur 0 nrows w subX subY;
+			int ya: s * rows;
+			int yb: (MdAv1M.Min: ph ya + rows);
+			while int y: ya; y < yb; y++;
+				int i: y - ya;
+				ptr<i16> noise: cur + i * nw * 2;
+				unsafe
+					# noiseImage's row: the stripe's, blended with the stripe above's last rows
+					if i < overlapRows and s > 0 and overlap
+						ptr<i16> old: prev + (i + rows) * nw * 2;
+						int a: 27;
+						int b: 17;
+						if subY is not 0
+							a is 23;
+							b is 22;
+						;;
+						elif i is 1
+							a is 17;
+							b is 27;
+						;;
+						while int x: 0; x < pw; x++;
+							int g: (old:x * a + noise:x * b + 16) >> 5;
+							if g < grainLo
+								g is grainLo;
+							;;
+							elif g > grainHi
+								g is grainHi;
+							;;
+							noise:x is g as i16;
+						;;
+					;;
+					ptr<u16> from: sp + y * ss * 2;
+					ptr<u16> to: dp + y * ds * 2;
+					if plane is 0
+						while int x: 0; x < pw; x++;
+							int orig: from:x;
+							int v: orig + (((MdAv1Grain.ScaleLut: lut orig sh) * noise:x + rnd) >> ScalingShift);
+							if v < minValue
+								v is minValue;
+							;;
+							elif v > maxValue
+								v is maxValue;
+							;;
+							to:x is v as u16;
+						;;
+					;;
+					else
+						ptr<u16> luma: lumaPlane + (y << subY) * lumaStride * 2;
+						while int x: 0; x < pw; x++;
+							int lumaX: x << subX;
+							int averageLuma: luma:lumaX;
+							if subX is not 0
+								int lumaNextX: lumaX + 1;
+								if lumaNextX > w - 1
+									lumaNextX is w - 1;
+								;;
+								averageLuma is (averageLuma + luma:lumaNextX + 1) >> 1;
+							;;
+							int orig: from:x;
+							int merged: averageLuma;
+							if not fromLuma
+								merged is ((averageLuma * lumaMult + orig * mult) >> 6) + offset;
+								if merged < 0
+									merged is 0;
+								;;
+								elif merged > top
+									merged is top;
+								;;
+							;;
+							int v: orig + (((MdAv1Grain.ScaleLut: lut merged sh) * noise:x + rnd) >> ScalingShift);
+							if v < minValue
+								v is minValue;
+							;;
+							elif v > maxValue
+								v is maxValue;
+							;;
+							to:x is v as u16;
+						;;
+					;;
+				;;
+			;;
+			ptr<i16> t: prev;
+			prev is cur;
+			cur is t;
+		;;
+	[end]
+}

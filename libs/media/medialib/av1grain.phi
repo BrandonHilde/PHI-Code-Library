@@ -103,12 +103,6 @@ phi.MdAv1Grain:Library
 	# The film grain synthesis process (7.18.3) on picture src (OutY, OutU, OutV, w = src.w:0 by
 	# h = src.h:0): a new picture, src with the grain added, held once (for the output queue).
 	[film_grain: ptr<MdAv1> d: 0; ptr<MdAv1Pic> src: 0; : ptr<MdAv1Pic>]
-		# (film grain on more than 8 bits isn't done yet: such a picture is shown as it's decoded,
-		# without its grain, held once more as one without grain is)
-		if src.bit_depth is not 8
-			src.refs++;
-			return src;
-		;;
 		ptr<MdAv1Pic> shown: (OutPic: d src);
 		if call Synthesis: d src shown throws err
 			call Done: d;
@@ -209,6 +203,16 @@ phi.MdAv1Grain:Library
 		;;
 	[end: q]
 
+	# scale_lut( plane, index ) (7.18.3.5) for more than 8 bits: between the table's entries of the
+	# index's top 8 bits, sh more (at 8 bits it's lut:index: av1grain16.phi's Plane uses this)
+	[ScaleLut: ptr<i16> lut: 0; int index: 0; int sh: 0; : int]
+		int x: index >> sh;
+		int rem: index - (x << sh);
+		if x >= 255 return lut:255;
+		int start: lut:x;
+		int stop: lut:(x + 1);
+	[end: start + (((stop - start) * rem + (1 << (sh - 1))) >> sh)]
+
 	# ---------------------------------------------------------------- the grain templates
 
 	# get_random_number( bits ) (7.18.3.2), on the RandomRegister at reg
@@ -225,9 +229,10 @@ phi.MdAv1Grain:Library
 		ptr<i16> cbGrain: d.grain_buf + G_PLANE * 2;
 		ptr<i16> crGrain: d.grain_buf + G_PLANE * 4;
 		int RandomRegister: d.grain_seed;
-		int shift: 12 - 8 + d.grain_scale_shift;
-		int GrainMin: -128;
-		int GrainMax: 127;
+		int shift: 12 - d.BitDepth + d.grain_scale_shift;
+		int GrainCenter: 128 << (d.BitDepth - 8);
+		int GrainMin: 0 - GrainCenter;
+		int GrainMax: (256 << (d.BitDepth - 8)) - 1 - GrainCenter;
 		ptr<int> reg: addr RandomRegister;
 		bln lumaWanted: d.num_y_points > 0;
 		call White: lumaGrain 73 82 lumaWanted reg shift;
@@ -393,6 +398,11 @@ phi.MdAv1Grain:Library
 
 	# a plane's rows of stripes s0 to s1 - 1: grained, or copied when it takes no grain
 	[Plane: ptr<MdAv1> d: 0; int plane: 0; int s0: 0; int s1: 0; ptr<i16> bufs: 0;]
+		# (more than 8 bits: av1grain16.phi's, which tools/media/av1_hbd.py makes from this file)
+		if d.grain_src.bps is 2
+			call MdAv1Grain16.Plane: d plane s0 s1 bufs;
+			return;
+		;;
 		ptr<MdAv1Pic> src: d.grain_src;
 		ptr<MdAv1Pic> dst: d.grain_dst;
 		int w: src.w:0;
@@ -437,15 +447,19 @@ phi.MdAv1Grain:Library
 			call noise_stripe: d s0 - 1 plane prev rows nrows w subX subY;
 		;;
 		# the blend of the noise and the picture (7.18.3.5's last part)
+		int sh: d.BitDepth - 8;
 		int minValue: 0;
-		int maxValue: 255;
+		int maxValue: (256 << sh) - 1;
+		int top: maxValue;
 		if d.clip_to_restricted_range is not 0
-			minValue is 16;
-			maxValue is 235;
+			minValue is 16 << sh;
+			maxValue is 235 << sh;
 			if plane > 0 and d.matrix_coefficients is not MdAv1Tables.MC_IDENTITY
-				maxValue is 240;
+				maxValue is 240 << sh;
 			;;
 		;;
+		int grainLo: 0 - (128 << sh);
+		int grainHi: (128 << sh) - 1;
 		int ScalingShift: d.grain_scaling_minus_8 + 8;
 		int rnd: 1 << (ScalingShift - 1);
 		ptr<i16> lut: d.grain_buf + (G_LUT + plane * 256) * 2;
@@ -455,12 +469,12 @@ phi.MdAv1Grain:Library
 		if plane is 1
 			lumaMult is d.cb_luma_mult - 128;
 			mult is d.cb_mult - 128;
-			offset is d.cb_offset - 256;
+			offset is (d.cb_offset - 256) << sh;
 		;;
 		elif plane is 2
 			lumaMult is d.cr_luma_mult - 128;
 			mult is d.cr_mult - 128;
-			offset is d.cr_offset - 256;
+			offset is (d.cr_offset - 256) << sh;
 		;;
 		bln fromLuma: d.chroma_scaling_from_luma is not 0;
 		int overlapRows: 2 >> subY;
@@ -489,11 +503,11 @@ phi.MdAv1Grain:Library
 						;;
 						while int x: 0; x < pw; x++;
 							int g: (old:x * a + noise:x * b + 16) >> 5;
-							if g < -128
-								g is -128;
+							if g < grainLo
+								g is grainLo;
 							;;
-							elif g > 127
-								g is 127;
+							elif g > grainHi
+								g is grainHi;
 							;;
 							noise:x is g as i16;
 						;;
@@ -532,8 +546,8 @@ phi.MdAv1Grain:Library
 								if merged < 0
 									merged is 0;
 								;;
-								elif merged > 255
-									merged is 255;
+								elif merged > top
+									merged is top;
 								;;
 							;;
 							int v: orig + ((lut:merged * noise:x + rnd) >> ScalingShift);
@@ -564,8 +578,8 @@ phi.MdAv1Grain:Library
 		int nw: d.grain_nw;
 		int cols: 34 >> subX;
 		bln overlap: d.overlap_flag is not 0;
-		int lo: -128;
-		int hi: 127;
+		int lo: 0 - (128 << (d.BitDepth - 8));
+		int hi: (128 << (d.BitDepth - 8)) - 1;
 		ptr<int> reg: addr RandomRegister;
 		int half: (w + 1) / 2;
 		unsafe
