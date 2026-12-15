@@ -33,6 +33,11 @@ phi.MdAv1Filter:Library
 	# what the decoder's own Free calls: the arrays here let go
 	# band i of the filter being run at once (MdAv1Dec.Job, for jobs_kind JOB_FILTER)
 	[Job: ptr<MdAv1> d: 0; int i: 0;]
+		# (more than 8 bits: av1filter16.phi's, which tools/media/av1_hbd.py makes from this file)
+		if d.cur is not 0 and d.cur.bps is 2
+			call MdAv1Filter16.Job: d i;
+			return;
+		;;
 		if call Band: d d.flt_plane d.flt_pass i throws err
 			call MdAv1Dec.Failed: d err.text;
 		;;
@@ -70,6 +75,11 @@ phi.MdAv1Filter:Library
 	# the loop filter process (7.14.1) over the whole frame; decode_frame_wrapup's condition (a level
 	# for luma) is checked here
 	[loop_filter: ptr<MdAv1> d: 0;]
+		# (more than 8 bits: av1filter16.phi's, which tools/media/av1_hbd.py makes from this file)
+		if d.cur is not 0 and d.cur.bps is 2
+			call MdAv1Filter16.loop_filter: d;
+			return;
+		;;
 		d.flt_pre_ok is false;
 		if d.loop_filter_level:0 is 0 and d.loop_filter_level:1 is 0 return;
 		call check_frame: d;
@@ -513,6 +523,11 @@ phi.MdAv1Filter:Library
 	# written into d.cur. With CDEF off (read_cdef never reads cdef_idx, which stays -1 everywhere),
 	# CdefFrame is CurrFrame and nothing is done.
 	[cdef: ptr<MdAv1> d: 0;]
+		# (more than 8 bits: av1filter16.phi's, which tools/media/av1_hbd.py makes from this file)
+		if d.cur is not 0 and d.cur.bps is 2
+			call MdAv1Filter16.cdef: d;
+			return;
+		;;
 		d.flt_pre_ok is false;
 		if not (cdef_on: d) return;
 		call check_frame: d;
@@ -559,6 +574,11 @@ phi.MdAv1Filter:Library
 
 	# row sb of 64x64s (MdAv1Dec.Job, for jobs_kind JOB_CDEF)
 	[CdefJob: ptr<MdAv1> d: 0; int i: 0;]
+		# (more than 8 bits: av1filter16.phi's, which tools/media/av1_hbd.py makes from this file)
+		if d.cur is not 0 and d.cur.bps is 2
+			call MdAv1Filter16.CdefJob: d i;
+			return;
+		;;
 		if call cdef_row: d i throws err
 			call MdAv1Dec.Failed: d err.text;
 		;;
@@ -900,6 +920,11 @@ phi.MdAv1Filter:Library
 	# the upscaling process (7.16), on CdefFrame (d.cur) and, when loop restoration will read it, on
 	# CurrFrame (d.flt_pre); each in place, from FrameWidth to UpscaledWidth
 	[superres: ptr<MdAv1> d: 0;]
+		# (more than 8 bits: av1filter16.phi's, which tools/media/av1_hbd.py makes from this file)
+		if d.cur is not 0 and d.cur.bps is 2
+			call MdAv1Filter16.superres: d;
+			return;
+		;;
 		if d.use_superres is 0 return;
 		call check_frame: d;
 		bln pre: ((pre_valid: d) and d.UsesLr is not 0);
@@ -986,6 +1011,11 @@ phi.MdAv1Filter:Library
 	# left); units that are filtered read a copy of it (d.flt_src) and UpscaledCurrFrame (d.flt_pre
 	# when CDEF ran, else that copy too)
 	[loop_restoration: ptr<MdAv1> d: 0;]
+		# (more than 8 bits: av1filter16.phi's, which tools/media/av1_hbd.py makes from this file)
+		if d.cur is not 0 and d.cur.bps is 2
+			call MdAv1Filter16.loop_restoration: d;
+			return;
+		;;
 		if d.UsesLr is 0
 			d.flt_pre_ok is false;
 			return;
@@ -1344,8 +1374,8 @@ phi.MdAv1Filter:Library
 		if d.MiRows <= 0 or d.MiCols <= 0 or d.MiRows > d.MiRowsAlloc or d.MiCols > d.MiStride
 			throw 'AV1: the frame\'s size is wrong';
 		;;
-		if d.BitDepth is not 8
-			throw 'AV1: only 8-bit frames are filtered so far';
+		if (d.BitDepth is 8 and d.cur.bps is not 1) or (d.BitDepth > 8 and d.cur.bps is not 2)
+			throw 'AV1: a frame whose samples aren\'t its bit depth\'s';
 		;;
 		while int plane: 0; plane < d.NumPlanes; plane++;
 			int subX: 0;

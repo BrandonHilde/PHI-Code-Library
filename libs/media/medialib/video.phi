@@ -13,6 +13,11 @@
 #   call v.Flush;                             # after the last packet: what's waiting is ready
 #   call v.Reset;                             # before a seek (decoding goes on from a key frame)
 #   call MdVideo.Free: v;
+#
+# The picture taken: planes out_y, out_u and out_v (4:2:0: U and V are (w + 1) / 2 by (h + 1) / 2),
+# rows ys (Y) and uvs (U, V) bytes apart. Its samples are bit_depth bits: 8, one u8 each; or 10 (AV1's
+# Main profile can be), one u16 each (two bytes, in the system's own order), and ys and uvs still
+# count bytes. VP8 and H.264 are always 8 bits. ToArgb and ArgbRows take either.
 
 use memory.mem;
 use medialib.media;
@@ -34,11 +39,12 @@ struct.MdVideo
 	ptr<u8> out_y;
 	ptr<u8> out_u;
 	ptr<u8> out_v;
-	int ys;
+	int ys;                     # bytes from row to row
 	int uvs;
 	int w;
 	int h;
 	i64 us;
+	int bit_depth;              # 8: u8 samples; 10: u16 samples
 	# YUV to RGB, by the stream's colours: Y's part, and Cb's and Cr's (16.16)
 	int ty[256];
 	int trv[256];
@@ -109,6 +115,7 @@ struct.MdVideo
 			out_v is vp8.out_v;
 			ys is vp8.ys;
 			uvs is vp8.uvs;
+			bit_depth is 8;
 			w is vp8.w;
 			h is vp8.h;
 			us is vp8_us;
@@ -121,6 +128,7 @@ struct.MdVideo
 			out_v is av1.out_v;
 			ys is av1.ys;
 			uvs is av1.uvs;
+			bit_depth is av1.out_bit_depth;
 			w is av1.w;
 			h is av1.h;
 			us is av1.out_us;
@@ -132,6 +140,7 @@ struct.MdVideo
 		out_v is h264.out_v;
 		ys is h264.ys;
 		uvs is h264.uvs;
+		bit_depth is 8;
 		w is h264.w;
 		h is h264.h;
 		us is h264.out_us;
@@ -228,6 +237,10 @@ struct.MdVideo
 		if row1 > h
 			row1 is h;
 		;;
+		if bit_depth > 8
+			call Argb16: pixels row0 row1;
+			return;
+		;;
 		unsafe
 			while int y: row0; y < row1; y++;
 				ptr<u8> yr: out_y + y * ys;
@@ -262,6 +275,57 @@ struct.MdVideo
 					u32 g: cl:((yy + pgu:u + pgv:v) >> 16);
 					u32 b: cl:((yy + pbu:u) >> 16);
 					o:x is 0xFF000000 | (r << 16) | (g << 8) | b;
+				;;
+			;;
+		;;
+	[end]
+
+	# ArgbRows for samples of more than 8 bits (u16): each sample's top 8 bits, rounded, through the
+	# same tables
+	[Argb16: ptr<u32> pixels: 0; int row0: 0; int row1: 0;]
+		ptr<int> py: addr ty;
+		ptr<int> prv: addr trv;
+		ptr<int> pgu: addr tgu;
+		ptr<int> pgv: addr tgv;
+		ptr<int> pbu: addr tbu;
+		ptr<u8> cl: (addr clip) + 384;
+		int sh: bit_depth - 8;
+		int rnd: 1 << (sh - 1);
+		int cw: (w + 1) >> 1;
+		unsafe
+			while int y: row0; y < row1; y++;
+				ptr<u16> yr: (out_y + y * ys) as ptr<u16>;
+				ptr<u16> ur: (out_u + (y >> 1) * uvs) as ptr<u16>;
+				ptr<u16> vr: (out_v + (y >> 1) * uvs) as ptr<u16>;
+				ptr<u32> o: pixels + y * w * 4;
+				while int k: 0; k < cw; k++;
+					int u: (ur:k + rnd) >> sh;
+					int v: (vr:k + rnd) >> sh;
+					if u > 255
+						u is 255;
+					;;
+					if v > 255
+						v is 255;
+					;;
+					int cr: prv:v;
+					int cg: pgu:u + pgv:v;
+					int cb: pbu:u;
+					int x: k << 1;
+					int n: 2;
+					if x + 1 >= w
+						n is 1;
+					;;
+					while int j: 0; j < n; j++;
+						int s8: (yr:(x + j) + rnd) >> sh;
+						if s8 > 255
+							s8 is 255;
+						;;
+						int yy: py:s8;
+						u32 r: cl:((yy + cr) >> 16);
+						u32 g: cl:((yy + cg) >> 16);
+						u32 b: cl:((yy + cb) >> 16);
+						o:(x + j) is 0xFF000000 | (r << 16) | (g << 8) | b;
+					;;
 				;;
 			;;
 		;;

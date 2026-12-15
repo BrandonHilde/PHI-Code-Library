@@ -103,8 +103,11 @@ phi.MdAv1Grain:Library
 	# The film grain synthesis process (7.18.3) on picture src (OutY, OutU, OutV, w = src.w:0 by
 	# h = src.h:0): a new picture, src with the grain added, held once (for the output queue).
 	[film_grain: ptr<MdAv1> d: 0; ptr<MdAv1Pic> src: 0; : ptr<MdAv1Pic>]
+		# (film grain on more than 8 bits isn't done yet: such a picture is shown as it's decoded,
+		# without its grain, held once more as one without grain is)
 		if src.bit_depth is not 8
-			throw 'AV1: film grain on more than 8 bits isn\'t done yet';
+			src.refs++;
+			return src;
 		;;
 		ptr<MdAv1Pic> shown: (OutPic: d src);
 		if call Synthesis: d src shown throws err
@@ -168,7 +171,7 @@ phi.MdAv1Grain:Library
 		ptr<MdAv1Pic> q: 0;
 		while int k: 0; k < d.spare_n; k++;
 			ptr<MdAv1Pic> c: d.spare:k;
-			if c.stride:0 is src.stride:0 and c.stride:1 is src.stride:1 and c.alloc_h is src.alloc_h and c.subsampling_x is src.subsampling_x and c.subsampling_y is src.subsampling_y
+			if c.stride:0 is src.stride:0 and c.stride:1 is src.stride:1 and c.alloc_h is src.alloc_h and c.bps is src.bps and c.subsampling_x is src.subsampling_x and c.subsampling_y is src.subsampling_y
 				d.spare_n--;
 				d.spare:k is d.spare:(d.spare_n);
 				q is c;
@@ -181,6 +184,7 @@ phi.MdAv1Grain:Library
 				throw 'AV1: no memory for a picture';
 			;;
 			q.alloc_h is src.alloc_h;
+			q.bps is src.bps;
 			q.subsampling_x is src.subsampling_x;
 			q.subsampling_y is src.subsampling_y;
 			while int k: 0; k < 3; k++;
@@ -189,7 +193,7 @@ phi.MdAv1Grain:Library
 					sy is src.subsampling_y;
 				;;
 				q.stride:k is src.stride:k;
-				q.plane:k is new u8[src.stride:k * (src.alloc_h >> sy)];
+				q.plane:k is new u8[src.stride:k * (src.alloc_h >> sy) * src.bps];
 				if q.plane:k is 0
 					call MdAv1Frame.FreePic: q;
 					throw 'AV1: no memory for a picture';

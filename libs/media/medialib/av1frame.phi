@@ -316,8 +316,8 @@ phi.MdAv1Frame:Library
 	# The frame's arrays and picture, once its header has been read.
 	[start_frame: ptr<MdAv1> d: 0;]
 		call EnsureArrays: d;
-		if d.BitDepth is not 8
-			throw 'AV1: only 8-bit streams are decoded yet';
+		if d.BitDepth is not 8 and d.BitDepth is not 10
+			throw 'AV1: only 8- and 10-bit streams are decoded';
 		;;
 		if d.cur is not 0
 			call Release: d d.cur;
@@ -333,11 +333,15 @@ phi.MdAv1Frame:Library
 	[NewPic: ptr<MdAv1> d: 0; int w: 0; int h: 0; : ptr<MdAv1Pic>]
 		int aw: ((w + 127) & 0x7FFFFF80) + 32;
 		int ah: ((h + 127) & 0x7FFFFF80) + 32;
+		int bps: 1;
+		if d.BitDepth > 8
+			bps is 2;
+		;;
 		# a picture let go earlier, of this size and format: its planes are written before they're read
 		# (every visible sample is predicted, and nothing reads past the frame), so they needn't be cleared
 		while int k: 0; k < d.spare_n; k++;
 			ptr<MdAv1Pic> q: d.spare:k;
-			if q.stride:0 is aw and q.alloc_h is ah and q.subsampling_x is d.subsampling_x and q.subsampling_y is d.subsampling_y and d.mono_chrome is 0
+			if q.stride:0 is aw and q.alloc_h is ah and q.bps is bps and q.subsampling_x is d.subsampling_x and q.subsampling_y is d.subsampling_y and d.mono_chrome is 0
 				d.spare_n--;
 				d.spare:k is d.spare:(d.spare_n);
 				q.refs is 1;
@@ -360,6 +364,7 @@ phi.MdAv1Frame:Library
 		p.refs is 1;
 		p.us is d.sample_us;
 		p.bit_depth is d.BitDepth;
+		p.bps is bps;
 		p.subsampling_x is d.subsampling_x;
 		p.subsampling_y is d.subsampling_y;
 		while int k: 0; k < 3; k++;
@@ -372,13 +377,18 @@ phi.MdAv1Frame:Library
 			p.stride:k is aw >> sx;
 			p.w:k is (d.UpscaledWidth + sx) >> sx;
 			p.h:k is (d.FrameHeight + sy) >> sy;
-			p.plane:k is new u8[(aw >> sx) * (ah >> sy)];
+			p.plane:k is new u8[(aw >> sx) * (ah >> sy) * bps];
 			if p.plane:k is 0
 				call Release: d p;
 				throw 'AV1: no memory for a picture';
 			;;
 			if k > 0 and d.mono_chrome is 1
-				call Mem.Fill: p.plane:k 128 ((aw >> sx) * (ah >> sy)) as u32;
+				if bps is 1
+					call Mem.Fill: p.plane:k 128 ((aw >> sx) * (ah >> sy)) as u32;
+				;;
+				else
+					call MdAv1Hbd.Fill: p.plane:k (1 << (d.BitDepth - 1)) (aw >> sx) * (ah >> sy);
+				;;
 			;;
 		;;
 	[end: p]
