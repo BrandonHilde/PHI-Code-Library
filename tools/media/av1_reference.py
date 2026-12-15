@@ -16,22 +16,29 @@ libaom for --check)."""
 import re, subprocess, sys, zlib
 
 
-def sample_bytes(path):
-    """2 for a stream of more than 8 bits (its samples are 16-bit, little-endian), else 1."""
+def stream_format(path):
+    """(bytes a sample, monochrome): 2 for a stream of more than 8 bits (its samples are 16-bit,
+    little-endian), else 1; and whether it has no colour (gray)."""
     run = subprocess.run(['ffprobe', '-v', 'error', '-select_streams', 'v:0', '-show_entries',
                           'stream=pix_fmt', '-of', 'csv=p=0', path], capture_output=True)
     fmt = run.stdout.decode(errors='replace').strip()
     if run.returncode != 0 or not fmt:
         sys.exit('ffprobe failed:\n' + run.stderr.decode(errors='replace')[-600:])
-    return 2 if re.search(r'(9|10|12|14|16)(le|be)$', fmt) else 1
+    return (2 if re.search(r'(9|10|12|14|16)(le|be)$', fmt) else 1), fmt.startswith('gray')
 
 
 def pictures(path, decoder):
     """Each picture shown, as (width, height, bytes of I420, bytes a sample)."""
-    bps = sample_bytes(path)
+    bps, gray = stream_format(path)
+    # (monochrome comes as it is, Y alone: made yuv420p, ffmpeg would take it as full range and
+    # change it; its U and V are then the middle value, as a decoder gives them)
+    if gray:
+        fmt = 'gray10le' if bps == 2 else 'gray'
+    else:
+        fmt = 'yuv420p10le' if bps == 2 else 'yuv420p'
     cmd = ['ffmpeg', '-v', 'info', '-nostdin', '-c:v', decoder, '-i', path, '-map', '0:v:0',
            '-noautoscale', '-fps_mode', 'passthrough', '-vf', 'showinfo',
-           '-pix_fmt', 'yuv420p10le' if bps == 2 else 'yuv420p', '-f', 'rawvideo', 'pipe:1']
+           '-pix_fmt', fmt, '-f', 'rawvideo', 'pipe:1']
     run = subprocess.run(cmd, capture_output=True)
     if run.returncode != 0:
         sys.exit('ffmpeg failed:\n' + run.stderr.decode(errors='replace')[-600:])
@@ -42,10 +49,14 @@ def pictures(path, decoder):
     at = 0
     for w, h in sizes:
         cw, ch = (w + 1) // 2, (h + 1) // 2
-        n = (w * h + 2 * cw * ch) * bps
+        n = (w * h if gray else w * h + 2 * cw * ch) * bps
         if at + n > len(data):
             sys.exit('ffmpeg gave fewer bytes than its pictures need')
-        out.append((w, h, data[at:at + n], bps))
+        pic = data[at:at + n]
+        if gray:
+            mid = (512).to_bytes(2, 'little') if bps == 2 else bytes([128])
+            pic += mid * (2 * cw * ch)
+        out.append((w, h, pic, bps))
         at += n
     if at != len(data):
         sys.exit('ffmpeg gave more bytes than its pictures need')

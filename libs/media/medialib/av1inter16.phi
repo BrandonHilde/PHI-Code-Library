@@ -1,0 +1,711 @@
+# medialib: AV1's inter prediction for pictures of more than 8 bits (u16 samples): av1inter.phi's
+# methods that touch samples, written by tools/media/av1_hbd.py from it (don't edit by hand: change
+# av1inter.phi and run that). The rest, and the masks, are MdAv1Inter's.
+
+use memory.mem;
+use medialib.av1tables;
+use medialib.av1state;
+use medialib.av1bits;
+
+phi.MdAv1Inter16:Library
+{
+	[predict_inter: ptr<MdAv1> d: 0; int plane: 0; int x: 0; int y: 0; int w: 0; int h: 0; int candRow: 0; int candCol: 0; : int]
+		ptr<MdAv1Pic> pic: d.cur;
+		if pic is 0
+			throw 'AV1: inter prediction without a picture';
+		;;
+		if (plane < 0) or (plane > 2)
+			throw 'AV1: inter prediction of a plane that isn\'t there';
+		;;
+		if (w < 1) or (w > MdAv1Inter.PS) or (h < 1) or (h > MdAv1Inter.PS)
+			throw 'AV1: an inter block of a size that isn\'t there';
+		;;
+		if (candRow < 0) or (candRow >= d.MiRows) or (candCol < 0) or (candCol >= d.MiCols)
+			throw 'AV1: an inter block\'s motion outside the frame';
+		;;
+		if (x < 0) or (y < 0) or (x + w > pic.stride:plane) or (y + h > (MdAv1Inter.PlaneRows: pic plane))
+			throw 'AV1: an inter block outside the picture';
+		;;
+		call MdAv1Inter.Ensure: d;
+		int mi: candRow * d.MiStride + candCol;
+		int isCompound: 0;
+		if d.RefFrames:(mi * 2 + 1) > MdAv1Tables.INTRA_FRAME
+			isCompound is 1;
+		;;
+
+		# 1 to 3: the rounding, and the local warp's parameters
+		call MdAv1Inter.rounding_variables: d isCompound;
+		if (plane is 0) and (d.motion_mode is MdAv1Tables.LOCALWARP)
+			call MdAv1Inter.warp_estimation: d;
+			if d.LocalValid is 1
+				d.LocalValid is (MdAv1Inter.setup_shear: (addr d.LocalWarpParams) 0);
+			;;
+		;;
+
+		# 4 to 14: each reference's prediction
+		int shear[4];
+		int mvs[4];
+		int globalValid: 0;
+		bln globalMode: (d.YMode is MdAv1Tables.GLOBALMV) or (d.YMode is MdAv1Tables.GLOBAL_GLOBALMV);
+		while int refList: 0; refList <= isCompound; refList++;
+			int refFrame: d.RefFrames:(mi * 2 + refList);
+			ptr<MdAv1Pic> refp: pic;
+			int refUpW: d.UpscaledWidth;
+			int refH: d.FrameHeight;
+			if d.use_intrabc is 0
+				refp is (MdAv1Inter.RefPic: d refFrame);
+				int refIdx: d.ref_frame_idx:(refFrame - MdAv1Tables.LAST_FRAME);
+				refUpW is d.RefUpscaledWidth:refIdx;
+				refH is d.RefFrameHeight:refIdx;
+			;;
+			bln globalWarp: false;
+			if globalMode and (d.use_intrabc is 0)
+				if d.GmType:refFrame > MdAv1Tables.TRANSLATION
+					globalWarp is true;
+					globalValid is (MdAv1Inter.setup_shear: (addr d.gm_params) + refFrame * 24 0);
+				;;
+			;;
+			int useWarp: 0;
+			if (w < 8) or (h < 8)
+				useWarp is 0;
+			;;
+			elif d.force_integer_mv is 1
+				useWarp is 0;
+			;;
+			elif (d.motion_mode is MdAv1Tables.LOCALWARP) and (d.LocalValid is 1)
+				useWarp is 1;
+			;;
+			elif globalWarp and (globalValid is 1)
+				if (MdAv1Inter.is_scaled: d refUpW refH) is 0
+					useWarp is 2;
+				;;
+			;;
+			int mvRow: d.Mvs:((mi * 2 + refList) * 2);
+			int mvCol: d.Mvs:((mi * 2 + refList) * 2 + 1);
+			call MdAv1Inter.mv_scale: d plane refUpW refH x y mvRow mvCol addr mvs;
+			if d.use_intrabc is not 0
+				refUpW is d.MiCols * MdAv1Tables.MI_SIZE;
+				refH is d.MiRows * MdAv1Tables.MI_SIZE;
+			;;
+			ptr<int> pred: d.inter_preds + refList * MdAv1Inter.PS * MdAv1Inter.PS * 4;
+			if useWarp is not 0
+				ptr<int> wp: addr d.LocalWarpParams;
+				if useWarp is 2
+					wp is (addr d.gm_params) + refFrame * 24;
+				;;
+				call MdAv1Inter.setup_shear: wp addr shear;
+				while int r8: 0; r8 <= ((h - 1) >> 3); r8++;
+					while int c8: 0; c8 <= ((w - 1) >> 3); c8++;
+						call block_warp: d refp plane refUpW refH x y r8 c8 w h wp addr shear pred;
+					;;
+				;;
+			;;
+			else
+				call block_inter: d refp plane refUpW refH mvs:0 mvs:1 mvs:2 mvs:3 w h candRow candCol pred;
+			;;
+		;;
+
+		# the mask, and the weights
+		if (d.compound_type is MdAv1Tables.COMPOUND_WEDGE) and (plane is 0)
+			call MdAv1Inter.wedge_mask: d w h;
+		;;
+		elif d.compound_type is MdAv1Tables.COMPOUND_INTRA
+			call MdAv1Inter.intra_variant_mask: d w h;
+		;;
+		elif (d.compound_type is MdAv1Tables.COMPOUND_DIFFWTD) and (plane is 0)
+			call MdAv1Inter.difference_weight_mask: d w h;
+		;;
+		if d.compound_type is MdAv1Tables.COMPOUND_DISTANCE
+			call MdAv1Inter.distance_weights: d candRow candCol;
+		;;
+
+		# the predicted samples
+		int stride: pic.stride:plane;
+		ptr<u16> dst: (pic.plane:plane + (y * stride + x) * 2) as ptr<u16>;
+		ptr<int> p0: d.inter_preds;
+		ptr<int> p1: d.inter_preds + MdAv1Inter.PS * MdAv1Inter.PS * 4;
+		int top: (1 << d.BitDepth) - 1;
+		if (isCompound is 0) and (d.IsInterIntra is 0)
+			unsafe
+				while int i: 0; i < h; i++;
+					ptr<u16> o: dst + i * stride * 2;
+					ptr<int> a: p0 + i * MdAv1Inter.PS * 4;
+					while int j: 0; j < w; j++;
+						int v: a:j;
+						if v < 0
+							v is 0;
+						;;
+						elif v > top
+							v is top;
+						;;
+						o:j is v as u16;
+					;;
+				;;
+			;;
+		;;
+		elif d.compound_type is MdAv1Tables.COMPOUND_AVERAGE
+			int sh: 1 + d.InterPostRound;
+			int rnd: 1 << (sh - 1);
+			unsafe
+				while int i: 0; i < h; i++;
+					ptr<u16> o: dst + i * stride * 2;
+					ptr<int> a: p0 + i * MdAv1Inter.PS * 4;
+					ptr<int> b: p1 + i * MdAv1Inter.PS * 4;
+					while int j: 0; j < w; j++;
+						int v: (a:j + b:j + rnd) >> sh;
+						if v < 0
+							v is 0;
+						;;
+						elif v > top
+							v is top;
+						;;
+						o:j is v as u16;
+					;;
+				;;
+			;;
+		;;
+		elif d.compound_type is MdAv1Tables.COMPOUND_DISTANCE
+			int sh: 4 + d.InterPostRound;
+			int rnd: 1 << (sh - 1);
+			int fw: d.FwdWeight;
+			int bw: d.BckWeight;
+			unsafe
+				while int i: 0; i < h; i++;
+					ptr<u16> o: dst + i * stride * 2;
+					ptr<int> a: p0 + i * MdAv1Inter.PS * 4;
+					ptr<int> b: p1 + i * MdAv1Inter.PS * 4;
+					while int j: 0; j < w; j++;
+						int v: (fw * a:j + bw * b:j + rnd) >> sh;
+						if v < 0
+							v is 0;
+						;;
+						elif v > top
+							v is top;
+						;;
+						o:j is v as u16;
+					;;
+				;;
+			;;
+		;;
+		else
+			call mask_blend: d plane x y w h;
+		;;
+		if d.motion_mode is MdAv1Tables.OBMC
+			call overlapped_motion_compensation: d plane w h;
+		;;
+	[end: 0]
+
+	[Unscaled: ptr<u16> src: 0; int stride: 0; int lastX: 0; int lastY: 0; int x: 0; int y: 0; int w: 0; int h: 0; int ih: 0; int filtX: 0; int filtY: 0; int round0: 0; int round1: 0; ptr<int> tmp: 0; ptr<int> pred: 0;]
+		int rnd0: 1 << (round0 - 1);
+		int rnd1: 1 << (round1 - 1);
+		int y0: (y >> MdAv1Tables.SCALE_SUBPEL_BITS) - 3;
+		int px0: (x >> MdAv1Tables.SCALE_SUBPEL_BITS) - 3;
+		int phx: (x >> 6) & MdAv1Tables.SUBPEL_MASK;
+		int phy: (y >> 6) & MdAv1Tables.SUBPEL_MASK;
+		int fx: (filtX * 16 + phx) * 8;
+		int fy: (filtY * 16 + phy) * 8;
+		int a0: MdAv1Tables.Subpel_Filters:fx;
+		int a1: MdAv1Tables.Subpel_Filters:(fx + 1);
+		int a2: MdAv1Tables.Subpel_Filters:(fx + 2);
+		int a3: MdAv1Tables.Subpel_Filters:(fx + 3);
+		int a4: MdAv1Tables.Subpel_Filters:(fx + 4);
+		int a5: MdAv1Tables.Subpel_Filters:(fx + 5);
+		int a6: MdAv1Tables.Subpel_Filters:(fx + 6);
+		int a7: MdAv1Tables.Subpel_Filters:(fx + 7);
+		bln inside: (px0 >= 0) and (px0 + w + 6 <= lastX);
+		ptr<int> sum: tmp + MdAv1Inter.TMP_ROWS * MdAv1Inter.PS * 4;
+		ptr<int> wide: sum + MdAv1Inter.PS * 4;              # (a row of samples as ints, 135 of them at most)
+		# with no vertical filtering (phase 0) only the middle tap's rows, 3 to h + 2, are read
+		int r0: 0;
+		int r1: ih;
+		if phy is 0
+			r0 is 3;
+			r1 is (MdAv1M.Min: ih h + 3);
+		;;
+		unsafe
+			while int r: r0; r < r1; r++;
+				int sr: y0 + r;
+				if sr < 0
+					sr is 0;
+				;;
+				elif sr > lastY
+					sr is lastY;
+				;;
+				ptr<u16> row: src + sr * stride * 2;
+				ptr<int> o: tmp + r * MdAv1Inter.PS * 4;
+				# the row's samples as ints first, so the taps' sums are int by int (vector code); past
+				# the reference's edges, its edge samples
+				if inside
+					ptr<u16> from: row + px0 * 2;
+					while int c: 0; c < w + 7; c++;
+						wide:c is from:c;
+					;;
+				;;
+				else
+					while int c: 0; c < w + 7; c++;
+						int sx: px0 + c;
+						if sx < 0
+							sx is 0;
+						;;
+						elif sx > lastX
+							sx is lastX;
+						;;
+						wide:c is row:sx;
+					;;
+				;;
+				ptr<int> q0: wide;
+				ptr<int> q1: q0 + 4;
+				ptr<int> q2: q0 + 8;
+				ptr<int> q3: q0 + 12;
+				ptr<int> q4: q0 + 16;
+				ptr<int> q5: q0 + 20;
+				ptr<int> q6: q0 + 24;
+				ptr<int> q7: q0 + 28;
+				if phx is 0
+					while int c: 0; c < w; c++;
+						sum:c is q3:c * 128 + rnd0;
+					;;
+				;;
+				else
+					while int c: 0; c < w; c++;
+						sum:c is a0 * q0:c + a1 * q1:c + a2 * q2:c + a3 * q3:c + a4 * q4:c + a5 * q5:c + a6 * q6:c + a7 * q7:c + rnd0;
+					;;
+				;;
+				if round0 is 3
+					while int c: 0; c < w; c++;
+						o:c is sum:c >> 3;
+					;;
+				;;
+				elif round0 is 5
+					while int c: 0; c < w; c++;
+						o:c is sum:c >> 5;
+					;;
+				;;
+				else
+					while int c: 0; c < w; c++;
+						o:c is sum:c >> round0;
+					;;
+				;;
+			;;
+			int b0: MdAv1Tables.Subpel_Filters:fy;
+			int b1: MdAv1Tables.Subpel_Filters:(fy + 1);
+			int b2: MdAv1Tables.Subpel_Filters:(fy + 2);
+			int b3: MdAv1Tables.Subpel_Filters:(fy + 3);
+			int b4: MdAv1Tables.Subpel_Filters:(fy + 4);
+			int b5: MdAv1Tables.Subpel_Filters:(fy + 5);
+			int b6: MdAv1Tables.Subpel_Filters:(fy + 6);
+			int b7: MdAv1Tables.Subpel_Filters:(fy + 7);
+			while int r: 0; r < h; r++;
+				ptr<int> i0: tmp + r * MdAv1Inter.PS * 4;
+				ptr<int> i1: i0 + MdAv1Inter.PS * 4;
+				ptr<int> i2: i1 + MdAv1Inter.PS * 4;
+				ptr<int> i3: i2 + MdAv1Inter.PS * 4;
+				ptr<int> i4: i3 + MdAv1Inter.PS * 4;
+				ptr<int> i5: i4 + MdAv1Inter.PS * 4;
+				ptr<int> i6: i5 + MdAv1Inter.PS * 4;
+				ptr<int> i7: i6 + MdAv1Inter.PS * 4;
+				ptr<int> o: pred + r * MdAv1Inter.PS * 4;
+				if phy is 0
+					while int c: 0; c < w; c++;
+						sum:c is i3:c * 128 + rnd1;
+					;;
+				;;
+				else
+					while int c: 0; c < w; c++;
+						sum:c is b0 * i0:c + b1 * i1:c + b2 * i2:c + b3 * i3:c + b4 * i4:c + b5 * i5:c + b6 * i6:c + b7 * i7:c + rnd1;
+					;;
+				;;
+				if round1 is 11
+					while int c: 0; c < w; c++;
+						o:c is sum:c >> 11;
+					;;
+				;;
+				elif round1 is 7
+					while int c: 0; c < w; c++;
+						o:c is sum:c >> 7;
+					;;
+				;;
+				elif round1 is 9
+					while int c: 0; c < w; c++;
+						o:c is sum:c >> 9;
+					;;
+				;;
+				elif round1 is 5
+					while int c: 0; c < w; c++;
+						o:c is sum:c >> 5;
+					;;
+				;;
+				else
+					while int c: 0; c < w; c++;
+						o:c is sum:c >> round1;
+					;;
+				;;
+			;;
+		;;
+	[end]
+
+	[block_inter: ptr<MdAv1> d: 0; ptr<MdAv1Pic> refp: 0; int plane: 0; int refUpW: 0; int refH: 0; int x: 0; int y: 0; int xStep: 0; int yStep: 0; int w: 0; int h: 0; int candRow: 0; int candCol: 0; ptr<int> pred: 0;]
+		int last[2];
+		call MdAv1Inter.last_xy: d refp plane refUpW refH addr last;
+		int lastX: last:0;
+		int lastY: last:1;
+		int intermediateHeight: ((((h - 1) * yStep) + (1 << MdAv1Tables.SCALE_SUBPEL_BITS) - 1) >> MdAv1Tables.SCALE_SUBPEL_BITS) + 8;
+		if (xStep < 0) or (yStep < 0) or (intermediateHeight > MdAv1Inter.TMP_ROWS)
+			throw 'AV1: an inter block scaled further than it can be';
+		;;
+		int mi: candRow * d.MiStride + candCol;
+		int filtX: d.InterpFilters:(mi * 2 + 1);
+		int filtY: d.InterpFilters:(mi * 2);
+		if (filtX > MdAv1Tables.BILINEAR) or (filtY > MdAv1Tables.BILINEAR)
+			throw 'AV1: an interpolation filter that isn\'t there';
+		;;
+		if w <= 4
+			if (filtX is MdAv1Tables.EIGHTTAP) or (filtX is MdAv1Tables.EIGHTTAP_SHARP)
+				filtX is 4;
+			;;
+			elif filtX is MdAv1Tables.EIGHTTAP_SMOOTH
+				filtX is 5;
+			;;
+		;;
+		if h <= 4
+			if (filtY is MdAv1Tables.EIGHTTAP) or (filtY is MdAv1Tables.EIGHTTAP_SHARP)
+				filtY is 4;
+			;;
+			elif filtY is MdAv1Tables.EIGHTTAP_SMOOTH
+				filtY is 5;
+			;;
+		;;
+		int stride: refp.stride:plane;
+		ptr<u16> src: refp.plane:plane as ptr<u16>;
+		ptr<int> tmp: d.inter_tmp;
+		int round0: d.InterRound0;
+		int rnd0: 1 << (round0 - 1);
+		int round1: d.InterRound1;
+		int rnd1: 1 << (round1 - 1);
+		int y0: (y >> MdAv1Tables.SCALE_SUBPEL_BITS) - 3;
+		if xStep is 1 << MdAv1Tables.SCALE_SUBPEL_BITS and yStep is 1 << MdAv1Tables.SCALE_SUBPEL_BITS
+			call Unscaled: src stride lastX lastY x y w h intermediateHeight filtX filtY round0 round1 tmp pred;
+			return;
+		;;
+		unsafe
+			# the horizontal filter, into intermediate
+			while int r: 0; r < intermediateHeight; r++;
+				int sr: y0 + r;
+				if sr < 0
+					sr is 0;
+				;;
+				elif sr > lastY
+					sr is lastY;
+				;;
+				ptr<u16> row: src + sr * stride * 2;
+				ptr<int> o: tmp + r * MdAv1Inter.PS * 4;
+				while int c: 0; c < w; c++;
+					int p: x + xStep * c;
+					int f: (filtX * 16 + ((p >> 6) & MdAv1Tables.SUBPEL_MASK)) * 8;
+					int px: (p >> MdAv1Tables.SCALE_SUBPEL_BITS) - 3;
+					int s: 0;
+					if (px >= 0) and (px + 7 <= lastX)
+						ptr<u16> q: row + px * 2;
+						s is MdAv1Tables.Subpel_Filters:f * q:0 + MdAv1Tables.Subpel_Filters:(f + 1) * q:1 + MdAv1Tables.Subpel_Filters:(f + 2) * q:2 + MdAv1Tables.Subpel_Filters:(f + 3) * q:3 + MdAv1Tables.Subpel_Filters:(f + 4) * q:4 + MdAv1Tables.Subpel_Filters:(f + 5) * q:5 + MdAv1Tables.Subpel_Filters:(f + 6) * q:6 + MdAv1Tables.Subpel_Filters:(f + 7) * q:7;
+					;;
+					else
+						while int t: 0; t < 8; t++;
+							int sx: px + t;
+							if sx < 0
+								sx is 0;
+							;;
+							elif sx > lastX
+								sx is lastX;
+							;;
+							s is s + MdAv1Tables.Subpel_Filters:(f + t) * row:sx;
+						;;
+					;;
+					o:c is (s + rnd0) >> round0;
+				;;
+			;;
+			# the vertical filter, into pred
+			while int r: 0; r < h; r++;
+				int p: (y & 1023) + yStep * r;
+				int f: (filtY * 16 + ((p >> 6) & MdAv1Tables.SUBPEL_MASK)) * 8;
+				ptr<int> i0: tmp + (p >> MdAv1Tables.SCALE_SUBPEL_BITS) * MdAv1Inter.PS * 4;
+				ptr<int> o: pred + r * MdAv1Inter.PS * 4;
+				int f0: MdAv1Tables.Subpel_Filters:f;
+				int f1: MdAv1Tables.Subpel_Filters:(f + 1);
+				int f2: MdAv1Tables.Subpel_Filters:(f + 2);
+				int f3: MdAv1Tables.Subpel_Filters:(f + 3);
+				int f4: MdAv1Tables.Subpel_Filters:(f + 4);
+				int f5: MdAv1Tables.Subpel_Filters:(f + 5);
+				int f6: MdAv1Tables.Subpel_Filters:(f + 6);
+				int f7: MdAv1Tables.Subpel_Filters:(f + 7);
+				while int c: 0; c < w; c++;
+					int s: f0 * i0:c + f1 * i0:(MdAv1Inter.PS + c) + f2 * i0:(2 * MdAv1Inter.PS + c) + f3 * i0:(3 * MdAv1Inter.PS + c) + f4 * i0:(4 * MdAv1Inter.PS + c) + f5 * i0:(5 * MdAv1Inter.PS + c) + f6 * i0:(6 * MdAv1Inter.PS + c) + f7 * i0:(7 * MdAv1Inter.PS + c);
+					o:c is (s + rnd1) >> round1;
+				;;
+			;;
+		;;
+	[end]
+
+	[block_warp: ptr<MdAv1> d: 0; ptr<MdAv1Pic> refp: 0; int plane: 0; int refUpW: 0; int refH: 0; int x: 0; int y: 0; int r8: 0; int c8: 0; int w: 0; int h: 0; ptr<int> wp: 0; ptr<int> shear: 0; ptr<int> pred: 0;]
+		int intermediate[120];          # [15][8]
+		int last[2];
+		call MdAv1Inter.last_xy: d refp plane refUpW refH addr last;
+		int lastX: last:0;
+		int lastY: last:1;
+		int subX: 0;
+		int subY: 0;
+		if plane > 0
+			subX is d.subsampling_x;
+			subY is d.subsampling_y;
+		;;
+		int srcX: (x + c8 * 8 + 4) << subX;
+		int srcY: (y + r8 * 8 + 4) << subY;
+		i64 dstX: (wp:2 as i64) * srcX + (wp:3 as i64) * srcY + wp:0;
+		i64 dstY: (wp:4 as i64) * srcX + (wp:5 as i64) * srcY + wp:1;
+		int alpha: shear:0;
+		int beta: shear:1;
+		int gamma: shear:2;
+		int delta: shear:3;
+		i64 x4: dstX >> subX;
+		i64 y4: dstY >> subY;
+		int ix4: (x4 >> MdAv1Tables.WARPEDMODEL_PREC_BITS) as int;
+		int sx4: (x4 & ((1 << MdAv1Tables.WARPEDMODEL_PREC_BITS) - 1)) as int;
+		int iy4: (y4 >> MdAv1Tables.WARPEDMODEL_PREC_BITS) as int;
+		int sy4: (y4 & ((1 << MdAv1Tables.WARPEDMODEL_PREC_BITS) - 1)) as int;
+		int stride: refp.stride:plane;
+		ptr<u16> src: refp.plane:plane as ptr<u16>;
+		int round0: d.InterRound0;
+		int rnd0: 1 << (round0 - 1);
+		int round1: d.InterRound1;
+		int rnd1: 1 << (round1 - 1);
+		int rndW: 1 << (MdAv1Tables.WARPEDDIFF_PREC_BITS - 1);
+		int lastWarp: MdAv1Tables.WARPEDPIXEL_PREC_SHIFTS * 3;
+		unsafe
+			while int i1: -7; i1 < 8; i1++;
+				int sr: iy4 + i1;
+				if sr < 0
+					sr is 0;
+				;;
+				elif sr > lastY
+					sr is lastY;
+				;;
+				ptr<u16> row: src + sr * stride * 2;
+				while int i2: -4; i2 < 4; i2++;
+					int sx: sx4 + alpha * i2 + beta * i1;
+					int offs: ((sx + rndW) >> MdAv1Tables.WARPEDDIFF_PREC_BITS) + MdAv1Tables.WARPEDPIXEL_PREC_SHIFTS;
+					if offs < 0
+						offs is 0;
+					;;
+					elif offs > lastWarp
+						offs is lastWarp;
+					;;
+					int f: offs * 8;
+					int s: 0;
+					while int i3: 0; i3 < 8; i3++;
+						int sc: ix4 + i2 - 3 + i3;
+						if sc < 0
+							sc is 0;
+						;;
+						elif sc > lastX
+							sc is lastX;
+						;;
+						s is s + MdAv1Tables.Warped_Filters:(f + i3) * row:sc;
+					;;
+					intermediate:((i1 + 7) * 8 + i2 + 4) is (s + rnd0) >> round0;
+				;;
+			;;
+			int endY: (MdAv1M.Min: 4 h - r8 * 8 - 4);
+			int endX: (MdAv1M.Min: 4 w - c8 * 8 - 4);
+			while int i1: -4; i1 < endY; i1++;
+				ptr<int> o: pred + (r8 * 8 + i1 + 4) * MdAv1Inter.PS * 4 + (c8 * 8 + 4) * 4;
+				while int i2: -4; i2 < endX; i2++;
+					int sy: sy4 + gamma * i2 + delta * i1;
+					int offs: ((sy + rndW) >> MdAv1Tables.WARPEDDIFF_PREC_BITS) + MdAv1Tables.WARPEDPIXEL_PREC_SHIFTS;
+					if offs < 0
+						offs is 0;
+					;;
+					elif offs > lastWarp
+						offs is lastWarp;
+					;;
+					int f: offs * 8;
+					int s: 0;
+					while int i3: 0; i3 < 8; i3++;
+						s is s + MdAv1Tables.Warped_Filters:(f + i3) * intermediate:((i1 + i3 + 4) * 8 + i2 + 4);
+					;;
+					o:i2 is (s + rnd1) >> round1;
+				;;
+			;;
+		;;
+	[end]
+
+	[overlapped_motion_compensation: ptr<MdAv1> d: 0; int plane: 0; int w: 0; int h: 0;]
+		int mask[32];
+		int subX: 0;
+		int subY: 0;
+		if plane > 0
+			subX is d.subsampling_x;
+			subY is d.subsampling_y;
+		;;
+		if d.AvailU is not 0
+			if (MdAv1Syn.get_plane_residual_size: d d.MiSize plane) >= MdAv1Tables.BLOCK_8X8
+				int w4: MdAv1Tables.Num_4x4_Blocks_Wide:(d.MiSize);
+				int x4: d.MiCol;
+				int y4: d.MiRow;
+				int nCount: 0;
+				int nLimit: (MdAv1M.Min: 4 MdAv1Tables.Mi_Width_Log2:(d.MiSize));
+				int xEnd: (MdAv1M.Min: d.MiCols d.MiCol + w4);
+				while (nCount < nLimit) and (x4 < xEnd)
+					int candRow: d.MiRow - 1;
+					int candCol: x4 | 1;
+					int step4: (MdAv1M.Clip3: 2 16 MdAv1Tables.Num_4x4_Blocks_Wide:((MdAv1Inter.cand_size: d candRow candCol)));
+					if d.RefFrames:((candRow * d.MiStride + candCol) * 2) > MdAv1Tables.INTRA_FRAME
+						nCount++;
+						int predW: (MdAv1M.Min: w ((step4 * MdAv1Tables.MI_SIZE) >> subX));
+						int predH: (MdAv1M.Min: (h >> 1) (32 >> subY));
+						call MdAv1Inter.get_obmc_mask: predH addr mask;
+						call predict_overlap: d plane candRow candCol x4 y4 predW predH 0 addr mask;
+					;;
+					x4 is x4 + step4;
+				;;
+			;;
+		;;
+		if d.AvailL is not 0
+			int h4: MdAv1Tables.Num_4x4_Blocks_High:(d.MiSize);
+			int x4: d.MiCol;
+			int y4: d.MiRow;
+			int nCount: 0;
+			int nLimit: (MdAv1M.Min: 4 MdAv1Tables.Mi_Height_Log2:(d.MiSize));
+			int yEnd: (MdAv1M.Min: d.MiRows d.MiRow + h4);
+			while (nCount < nLimit) and (y4 < yEnd)
+				int candCol: d.MiCol - 1;
+				int candRow: y4 | 1;
+				int step4: (MdAv1M.Clip3: 2 16 MdAv1Tables.Num_4x4_Blocks_High:((MdAv1Inter.cand_size: d candRow candCol)));
+				if d.RefFrames:((candRow * d.MiStride + candCol) * 2) > MdAv1Tables.INTRA_FRAME
+					nCount++;
+					int predW: (MdAv1M.Min: (w >> 1) (32 >> subX));
+					int predH: (MdAv1M.Min: h ((step4 * MdAv1Tables.MI_SIZE) >> subY));
+					call MdAv1Inter.get_obmc_mask: predW addr mask;
+					call predict_overlap: d plane candRow candCol x4 y4 predW predH 1 addr mask;
+				;;
+				y4 is y4 + step4;
+			;;
+		;;
+	[end]
+
+	[predict_overlap: ptr<MdAv1> d: 0; int plane: 0; int candRow: 0; int candCol: 0; int x4: 0; int y4: 0; int predW: 0; int predH: 0; int pass: 0; ptr<int> mask: 0;]
+		int mvs[4];
+		int subX: 0;
+		int subY: 0;
+		if plane > 0
+			subX is d.subsampling_x;
+			subY is d.subsampling_y;
+		;;
+		int mi: candRow * d.MiStride + candCol;
+		int mvRow: d.Mvs:(mi * 4);
+		int mvCol: d.Mvs:(mi * 4 + 1);
+		int refFrame: d.RefFrames:(mi * 2);
+		ptr<MdAv1Pic> refp: (MdAv1Inter.RefPic: d refFrame);
+		int refIdx: d.ref_frame_idx:(refFrame - MdAv1Tables.LAST_FRAME);
+		int refUpW: d.RefUpscaledWidth:refIdx;
+		int refH: d.RefFrameHeight:refIdx;
+		int predX: (x4 * 4) >> subX;
+		int predY: (y4 * 4) >> subY;
+		ptr<MdAv1Pic> pic: d.cur;
+		int stride: pic.stride:plane;
+		if (predW < 1) or (predH < 1) or (predW > MdAv1Inter.PS) or (predH > MdAv1Inter.PS) or (predX + predW > stride) or (predY + predH > (MdAv1Inter.PlaneRows: pic plane))
+			throw 'AV1: an overlapped block outside the picture';
+		;;
+		call MdAv1Inter.mv_scale: d plane refUpW refH predX predY mvRow mvCol addr mvs;
+		ptr<int> obmcPred: d.inter_preds;
+		call block_inter: d refp plane refUpW refH mvs:0 mvs:1 mvs:2 mvs:3 predW predH candRow candCol obmcPred;
+		int top: (1 << d.BitDepth) - 1;
+		ptr<u16> dst: (pic.plane:plane + (predY * stride + predX) * 2) as ptr<u16>;
+		unsafe
+			while int i: 0; i < predH; i++;
+				ptr<u16> o: dst + i * stride * 2;
+				ptr<int> a: obmcPred + i * MdAv1Inter.PS * 4;
+				while int j: 0; j < predW; j++;
+					int m: mask:j;
+					if pass is 0
+						m is mask:i;
+					;;
+					int v: a:j;
+					if v < 0
+						v is 0;
+					;;
+					elif v > top
+						v is top;
+					;;
+					o:j is ((m * o:j + (64 - m) * v + 32) >> 6) as u16;
+				;;
+			;;
+		;;
+	[end]
+
+	[mask_blend: ptr<MdAv1> d: 0; int plane: 0; int dstX: 0; int dstY: 0; int w: 0; int h: 0;]
+		int subX: 0;
+		int subY: 0;
+		if plane > 0
+			subX is d.subsampling_x;
+			subY is d.subsampling_y;
+		;;
+		bln full: ((subX is 0) and (subY is 0)) or ((d.interintra is not 0) and (d.wedge_interintra is 0));
+		if (not full) and ((2 * w > MdAv1Inter.PS) or ((subY is not 0) and (2 * h > MdAv1Inter.PS)))
+			throw 'AV1: a masked block of a size that isn\'t there';
+		;;
+		ptr<MdAv1Pic> pic: d.cur;
+		int stride: pic.stride:plane;
+		ptr<u16> dst: (pic.plane:plane + (dstY * stride + dstX) * 2) as ptr<u16>;
+		ptr<int> p0: d.inter_preds;
+		ptr<int> p1: d.inter_preds + MdAv1Inter.PS * MdAv1Inter.PS * 4;
+		ptr<u8> mask: d.Mask;
+		int top: (1 << d.BitDepth) - 1;
+		int post: d.InterPostRound;
+		int rndPost: 0;
+		if post > 0
+			rndPost is 1 << (post - 1);
+		;;
+		int sh: 6 + post;
+		int rnd: 1 << (sh - 1);
+		bln interintra: d.interintra is not 0;
+		unsafe
+			while int y: 0; y < h; y++;
+				ptr<u16> o: dst + y * stride * 2;
+				ptr<int> a: p0 + y * MdAv1Inter.PS * 4;
+				ptr<int> b: p1 + y * MdAv1Inter.PS * 4;
+				while int x: 0; x < w; x++;
+					int m: 0;
+					if full
+						m is mask:(y * MdAv1Inter.PS + x);
+					;;
+					elif (subX is not 0) and (subY is 0)
+						m is (mask:(y * MdAv1Inter.PS + 2 * x) + mask:(y * MdAv1Inter.PS + 2 * x + 1) + 1) >> 1;
+					;;
+					else
+						m is (mask:(2 * y * MdAv1Inter.PS + 2 * x) + mask:(2 * y * MdAv1Inter.PS + 2 * x + 1) + mask:((2 * y + 1) * MdAv1Inter.PS + 2 * x) + mask:((2 * y + 1) * MdAv1Inter.PS + 2 * x + 1) + 2) >> 2;
+					;;
+					if interintra
+						int pred0: (a:x + rndPost) >> post;
+						if pred0 < 0
+							pred0 is 0;
+						;;
+						elif pred0 > top
+							pred0 is top;
+						;;
+						int pred1: o:x;
+						o:x is ((m * pred1 + (64 - m) * pred0 + 32) >> 6) as u16;
+					;;
+					else
+						int v: (m * a:x + (64 - m) * b:x + rnd) >> sh;
+						if v < 0
+							v is 0;
+						;;
+						elif v > top
+							v is top;
+						;;
+						o:x is v as u16;
+					;;
+				;;
+			;;
+		;;
+	[end]
+}

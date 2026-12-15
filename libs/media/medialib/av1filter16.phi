@@ -1,0 +1,1349 @@
+# medialib: AV1's in-loop filters for pictures of more than 8 bits (u16 samples): av1filter.phi's,
+# written by tools/media/av1_hbd.py from it (don't edit by hand: change av1filter.phi and run that).
+
+use memory.mem;
+use medialib.av1tables;
+use medialib.av1state;
+use medialib.av1bits;
+
+phi.MdAv1Filter16:Library
+{
+	# loop restoration works on pieces at most 64 samples across and down (one stripe of one unit,
+	# or a part of one); its arrays, in d.flt_work, are these many ints from these places
+	const int W_WIN: 0;          # the source samples around it: 70 by 70
+	const int W_INTER: 4900;     # the Wiener filter's intermediate: 70 rows of 64
+	const int W_A: 9380;         # the box filter's A and B: 66 by 66
+	const int W_B: 13736;
+	const int W_F0: 18092;       # flt0 and flt1: 64 by 64
+	const int W_F1: 22188;
+	const int W_SIZE: 26284;
+	const int WIN_STRIDE: 70;
+
+	# what the decoder's own Free calls: the arrays here let go
+	# band i of the filter being run at once (MdAv1Dec.Job, for jobs_kind JOB_FILTER)
+	[Job: ptr<MdAv1> d: 0; int i: 0;]
+		if call Band: d d.flt_plane d.flt_pass i throws err
+			call MdAv1Dec.Failed: d err.text;
+		;;
+	[end]
+
+	[Free: ptr<MdAv1> d: 0;]
+		if d is 0 return;
+		while int i: 0; i < 3; i++;
+			if d.flt_pre:i is not 0
+				free d.flt_pre:i;
+				d.flt_pre:i is 0;
+			;;
+			d.flt_pre_size:i is 0;
+			d.flt_pre_rows:i is 0;
+			if d.flt_src:i is not 0
+				free d.flt_src:i;
+				d.flt_src:i is 0;
+			;;
+			d.flt_src_size:i is 0;
+		;;
+		if d.flt_line is not 0
+			free d.flt_line;
+			d.flt_line is 0;
+		;;
+		d.flt_line_size is 0;
+		if d.flt_work is not 0
+			free d.flt_work;
+			d.flt_work is 0;
+		;;
+		d.flt_pre_ok is false;
+	[end]
+
+	# ---------------------------------------------------------------- the loop filter (7.14)
+
+	# the loop filter process (7.14.1) over the whole frame; decode_frame_wrapup's condition (a level
+	# for luma) is checked here
+	[loop_filter: ptr<MdAv1> d: 0;]
+		d.flt_pre_ok is false;
+		if d.loop_filter_level:0 is 0 and d.loop_filter_level:1 is 0 return;
+		call check_frame: d;
+		while int plane: 0; plane < d.NumPlanes; plane++;
+			if plane is 0 or d.loop_filter_level:(1 + plane) is not 0
+				while int pass: 0; pass < 2; pass++;
+					# a pass's edges are independent across it: the vertical edges' rows, the horizontal
+					# edges' columns; so each is done in bands, at once when the program gives threads
+					d.flt_plane is plane;
+					d.flt_pass is pass;
+					d.flt_bands is BANDS;
+					if d.run_jobs is 0
+						while int band: 0; band < BANDS; band++;
+							call Band: d plane pass band;
+						;;
+					;;
+					else
+						d.jobs_kind is MdAv1Dec.JOB_FILTER;
+						d.job_failed is false;
+						call d.run_jobs: d as ptr<u8> BANDS;
+						if d.job_failed
+							throw d.job_error;
+						;;
+					;;
+				;;
+			;;
+		;;
+	[end]
+
+	const int BANDS: 32;
+
+	# band of the pass: for the vertical edges (pass 0) a band of rows, for the horizontal ones a band
+	# of columns, each of whole 4x4s of the plane (two of luma's in a subsampled direction)
+	[Band: ptr<MdAv1> d: 0; int plane: 0; int pass: 0; int band: 0;]
+		int rowStep: 1;
+		int colStep: 1;
+		if plane > 0
+			rowStep is 1 << d.subsampling_y;
+			colStep is 1 << d.subsampling_x;
+		;;
+		int row0: 0;
+		int row1: d.MiRows;
+		int col0: 0;
+		int col1: d.MiCols;
+		if pass is 0
+			int per: ((d.MiRows + BANDS - 1) / BANDS + rowStep - 1) / rowStep * rowStep;
+			row0 is band * per;
+			row1 is (MdAv1M.Min: d.MiRows row0 + per);
+		;;
+		else
+			int per2: ((d.MiCols + BANDS - 1) / BANDS + colStep - 1) / colStep * colStep;
+			col0 is band * per2;
+			col1 is (MdAv1M.Min: d.MiCols col0 + per2);
+		;;
+		while int row: row0; row < row1; row++ rowStep;
+			while int col: col0; col < col1; col++ colStep;
+				call edge: d plane pass row col;
+			;;
+		;;
+	[end]
+
+	# the edge loop filter process (7.14.2)
+	[edge: ptr<MdAv1> d: 0; int plane: 0; int pass: 0; int row: 0; int col: 0;]
+		int subX: 0;
+		int subY: 0;
+		if plane > 0
+			subX is d.subsampling_x;
+			subY is d.subsampling_y;
+		;;
+		int dx: 1;
+		int dy: 0;
+		if pass is 1
+			dx is 0;
+			dy is 1;
+		;;
+		int x: col * MdAv1Tables.MI_SIZE;
+		int y: row * MdAv1Tables.MI_SIZE;
+		row is row | subY;
+		col is col | subX;
+		# onScreen
+		if x >= d.FrameWidth return;
+		if y >= d.FrameHeight return;
+		if pass is 0 and x is 0 return;
+		if pass is 1 and y is 0 return;
+		if row >= d.MiRows or col >= d.MiCols return;
+		int xP: x >> subX;
+		int yP: y >> subY;
+		int prevRow: row - (dy << subY);
+		int prevCol: col - (dx << subX);
+		int ms: d.MiStride;
+		int mi: row * ms + col;
+		int txSz: d.LoopfilterTxSizes:((plane * d.MiRowsAlloc + (row >> subY)) * ms + (col >> subX));
+		if txSz >= MdAv1Tables.TX_SIZES_ALL
+			throw 'AV1: a block the loop filter meets is damaged';
+		;;
+		# applyFilter needs a transform's edge first (sizes are powers of two: x % size is x & (size - 1));
+		# most places aren't one, and nothing else here has an effect then
+		bln isTxEdge: false;
+		if pass is 0
+			isTxEdge is ((xP & (MdAv1Tables.Tx_Width:txSz - 1)) is 0);
+		;;
+		else
+			isTxEdge is ((yP & (MdAv1Tables.Tx_Height:txSz - 1)) is 0);
+		;;
+		if not isTxEdge return;
+		int MiSize: d.MiSizes:mi;
+		if MiSize >= MdAv1Tables.BLOCK_SIZES
+			throw 'AV1: a block the loop filter meets is damaged';
+		;;
+		int planeSize: MdAv1Tables.Subsampled_Size:((MiSize * 2 + subX) * 2 + subY);
+		if planeSize >= MdAv1Tables.BLOCK_SIZES
+			throw 'AV1: a block has no size in a chroma plane';
+		;;
+		int skip: d.Skips:mi;
+		bln isIntra: (d.RefFrames:(mi * 2) <= MdAv1Tables.INTRA_FRAME);
+		int prevTxSz: d.LoopfilterTxSizes:((plane * d.MiRowsAlloc + (prevRow >> subY)) * ms + (prevCol >> subX));
+		if prevTxSz >= MdAv1Tables.TX_SIZES_ALL
+			throw 'AV1: a block the loop filter meets is damaged';
+		;;
+		bln isBlockEdge: false;
+		int baseSize: 0;
+		if pass is 0
+			isBlockEdge is ((xP & (MdAv1Tables.Block_Width:planeSize - 1)) is 0);
+			baseSize is (MdAv1M.Min: MdAv1Tables.Tx_Width:prevTxSz MdAv1Tables.Tx_Width:txSz);
+		;;
+		else
+			isBlockEdge is ((yP & (MdAv1Tables.Block_Height:planeSize - 1)) is 0);
+			baseSize is (MdAv1M.Min: MdAv1Tables.Tx_Height:prevTxSz MdAv1Tables.Tx_Height:txSz);
+		;;
+		if not isBlockEdge and skip is not 0 and not isIntra return;
+		# the filter size process (7.14.3)
+		int filterSize: (MdAv1M.Min: 16 baseSize);
+		if plane > 0
+			filterSize is (MdAv1M.Min: 8 baseSize);
+		;;
+		int lv[4];
+		call strength: d row col plane pass addr lv;
+		if lv:0 is 0
+			call strength: d prevRow prevCol plane pass addr lv;
+		;;
+		if lv:0 is 0 return;
+		int stride: d.cur.stride:plane;
+		ptr<u16> q: (d.cur.plane:plane + (yP * stride + xP) * 2) as ptr<u16>;
+		int across: 1;
+		int along: stride;
+		if pass is 1
+			across is stride;
+			along is 1;
+		;;
+		call filter_edge: d q across along MdAv1Tables.MI_SIZE plane lv:1 lv:2 lv:3 filterSize;
+	[end]
+
+	# the adaptive filter strength process (7.14.4) and its selection process (7.14.5): lvl, limit,
+	# blimit and thresh, into res
+	[strength: ptr<MdAv1> d: 0; int row: 0; int col: 0; int plane: 0; int pass: 0; ptr<int> res: 0;]
+		int mi: row * d.MiStride + col;
+		int segment: d.SegmentIds:mi & 7;
+		int refFrame: d.RefFrames:(mi * 2);
+		int mode: d.YModes:mi;
+		int modeType: 0;
+		if mode >= MdAv1Tables.NEARESTMV and mode is not MdAv1Tables.GLOBALMV and mode is not MdAv1Tables.GLOBAL_GLOBALMV
+			modeType is 1;
+		;;
+		int i: plane + 1;
+		if plane is 0
+			i is pass;
+		;;
+		int deltaLF: d.DeltaLFs:(mi * 4);
+		if d.delta_lf_multi is not 0
+			deltaLF is d.DeltaLFs:(mi * 4 + i);
+		;;
+		# 7.14.5
+		int lvlSeg: (MdAv1M.Clip3: 0 MdAv1Tables.MAX_LOOP_FILTER deltaLF + d.loop_filter_level:i);
+		int feature: MdAv1Tables.SEG_LVL_ALT_LF_Y_V + i;
+		if d.segmentation_enabled is not 0 and d.FeatureEnabled:(segment * 8 + feature) is not 0
+			lvlSeg is (MdAv1M.Clip3: 0 MdAv1Tables.MAX_LOOP_FILTER d.FeatureData:(segment * 8 + feature) + lvlSeg);
+		;;
+		if d.loop_filter_delta_enabled is 1
+			int nShift: lvlSeg >> 5;
+			if refFrame <= MdAv1Tables.INTRA_FRAME
+				lvlSeg is lvlSeg + d.loop_filter_ref_deltas:MdAv1Tables.INTRA_FRAME * (1 << nShift);
+			;;
+			else
+				refFrame is refFrame & 7;
+				lvlSeg is lvlSeg + d.loop_filter_ref_deltas:refFrame * (1 << nShift) + d.loop_filter_mode_deltas:modeType * (1 << nShift);
+			;;
+			lvlSeg is (MdAv1M.Clip3: 0 MdAv1Tables.MAX_LOOP_FILTER lvlSeg);
+		;;
+		int lvl: lvlSeg;
+		# 7.14.4's limits
+		int shift: 0;
+		if d.loop_filter_sharpness > 4
+			shift is 2;
+		;;
+		elif d.loop_filter_sharpness > 0
+			shift is 1;
+		;;
+		int limit: (MdAv1M.Max: 1 lvl >> shift);
+		if d.loop_filter_sharpness > 0
+			limit is (MdAv1M.Clip3: 1 9 - d.loop_filter_sharpness lvl >> shift);
+		;;
+		res:0 is lvl;
+		res:1 is limit;
+		res:2 is 2 * (lvl + 2) + limit;
+		res:3 is lvl >> 4;
+	[end]
+
+	[ad: int a: 0; int b: 0; : int]
+		if a < b return b - a;
+	[end: a - b]
+
+	# the sample filtering process (7.14.6) for n samples along an edge: q is the first sample past the
+	# edge (q0), across steps across the edge (dx, dy) and along down it
+	[filter_edge: ptr<MdAv1> d: 0; ptr<u16> q: 0; int across: 1; int along: 0; int n: 4; int plane: 0; int limit: 0; int blimit: 0; int thresh: 0; int filterSize: 4;]
+		int sh: d.BitDepth - 8;
+		int threshBd: thresh << sh;
+		int limitBd: limit << sh;
+		int blimitBd: blimit << sh;
+		int thresholdBd: 1 << sh;
+		int filterLen: 16;
+		if filterSize is 4
+			filterLen is 4;
+		;;
+		elif plane is not 0
+			filterLen is 6;
+		;;
+		elif filterSize is 8
+			filterLen is 8;
+		;;
+		# v:(7 + k) is the sample k across from q0: p0 is v:6, q0 v:7
+		int v[14];
+		int lo: -4;
+		int hi: 3;
+		if filterSize >= 16
+			lo is -7;
+			hi is 6;
+		;;
+		while int i: 0; i < n; i++;
+			ptr<u16> s: q + i * along * 2;
+			unsafe
+				while int k: lo; k <= hi; k++;
+					v:(7 + k) is s:(k * across);
+				;;
+			;;
+			int p0: v:6;
+			int p1: v:5;
+			int p2: v:4;
+			int p3: v:3;
+			int q0: v:7;
+			int q1: v:8;
+			int q2: v:9;
+			int q3: v:10;
+			# the filter mask process (7.14.6.2), each absolute difference worked out in place
+			int ap1p0: p1 - p0;
+			if ap1p0 < 0
+				ap1p0 is 0 - ap1p0;
+			;;
+			int aq1q0: q1 - q0;
+			if aq1q0 < 0
+				aq1q0 is 0 - aq1q0;
+			;;
+			int ap0q0: p0 - q0;
+			if ap0q0 < 0
+				ap0q0 is 0 - ap0q0;
+			;;
+			int ap1q1: p1 - q1;
+			if ap1q1 < 0
+				ap1q1 is 0 - ap1q1;
+			;;
+			bln hevMask: (ap1p0 > threshBd or aq1q0 > threshBd);
+			if ap1p0 > limitBd or aq1q0 > limitBd
+				continue;
+			;;
+			if ap0q0 * 2 + ap1q1 / 2 > blimitBd
+				continue;
+			;;
+			int ap2p0: 0;
+			int aq2q0: 0;
+			if filterLen >= 6
+				int ap2p1: p2 - p1;
+				if ap2p1 < 0
+					ap2p1 is 0 - ap2p1;
+				;;
+				int aq2q1: q2 - q1;
+				if aq2q1 < 0
+					aq2q1 is 0 - aq2q1;
+				;;
+				if ap2p1 > limitBd or aq2q1 > limitBd
+					continue;
+				;;
+				ap2p0 is p2 - p0;
+				if ap2p0 < 0
+					ap2p0 is 0 - ap2p0;
+				;;
+				aq2q0 is q2 - q0;
+				if aq2q0 < 0
+					aq2q0 is 0 - aq2q0;
+				;;
+			;;
+			int ap3p0: 0;
+			int aq3q0: 0;
+			if filterLen >= 8
+				int ap3p2: p3 - p2;
+				if ap3p2 < 0
+					ap3p2 is 0 - ap3p2;
+				;;
+				int aq3q2: q3 - q2;
+				if aq3q2 < 0
+					aq3q2 is 0 - aq3q2;
+				;;
+				if ap3p2 > limitBd or aq3q2 > limitBd
+					continue;
+				;;
+				ap3p0 is p3 - p0;
+				if ap3p0 < 0
+					ap3p0 is 0 - ap3p0;
+				;;
+				aq3q0 is q3 - q0;
+				if aq3q0 < 0
+					aq3q0 is 0 - aq3q0;
+				;;
+			;;
+			bln flatMask: false;
+			if filterSize >= 8
+				flatMask is (ap1p0 <= thresholdBd and aq1q0 <= thresholdBd and ap2p0 <= thresholdBd and aq2q0 <= thresholdBd);
+				if filterLen >= 8 and flatMask
+					flatMask is (ap3p0 <= thresholdBd and aq3q0 <= thresholdBd);
+				;;
+			;;
+			bln flatMask2: false;
+			if filterSize >= 16
+				flatMask2 is ((ad: v:0 p0) <= thresholdBd and (ad: v:13 q0) <= thresholdBd and (ad: v:1 p0) <= thresholdBd and (ad: v:12 q0) <= thresholdBd and (ad: v:2 p0) <= thresholdBd and (ad: v:11 q0) <= thresholdBd);
+			;;
+			if filterSize is 4 or not flatMask
+				call narrow: d s across hevMask p1 p0 q0 q1;
+			;;
+			elif filterSize is 8 or not flatMask2
+				call wide: s across plane 3 addr v;
+			;;
+			else
+				call wide: s across plane 4 addr v;
+			;;
+		;;
+	[end]
+
+	# the narrow filter process (7.14.6.3)
+	[narrow: ptr<MdAv1> d: 0; ptr<u16> s: 0; int across: 1; bln hevMask: false; int p1: 0; int p0: 0; int q0: 0; int q1: 0;]
+		int half: 0x80 << (d.BitDepth - 8);
+		int lo: 0 - (1 << (d.BitDepth - 1));
+		int hi: (1 << (d.BitDepth - 1)) - 1;
+		int ps1: p1 - half;
+		int ps0: p0 - half;
+		int qs0: q0 - half;
+		int qs1: q1 - half;
+		int filter: 0;
+		if hevMask
+			filter is (MdAv1M.Clip3: lo hi ps1 - qs1);
+		;;
+		filter is (MdAv1M.Clip3: lo hi filter + 3 * (qs0 - ps0));
+		int filter1: (MdAv1M.Clip3: lo hi filter + 4) >> 3;
+		int filter2: (MdAv1M.Clip3: lo hi filter + 3) >> 3;
+		unsafe
+			s:0 is ((MdAv1M.Clip3: lo hi qs0 - filter1) + half) as u16;
+			s:(0 - across) is ((MdAv1M.Clip3: lo hi ps0 + filter2) + half) as u16;
+			if not hevMask
+				filter is (filter1 + 1) >> 1;
+				s:across is ((MdAv1M.Clip3: lo hi qs1 - filter) + half) as u16;
+				s:(0 - 2 * across) is ((MdAv1M.Clip3: lo hi ps1 + filter) + half) as u16;
+			;;
+		;;
+	[end]
+
+	# The wide filter process (7.14.6.4) for its three cases (14 taps; 8 for luma; 6 for chroma), each
+	# output's sum written out: the specification's sum over taps j = -n .. n of F[Clip3(-(n + 1), n,
+	# i + j)], those within n2 of the middle counted twice, as multiples of p(n) .. q(n). v:(7 + k) is
+	# the sample k across the edge from q0, as filter_edge gathers them.
+	[wide: ptr<u16> s: 0; int across: 1; int plane: 0; int log2Size: 3; ptr<int> v: 0;]
+		unsafe
+			if log2Size is 4
+				int p0: v:6;
+				int p1: v:5;
+				int p2: v:4;
+				int p3: v:3;
+				int p4: v:2;
+				int p5: v:1;
+				int p6: v:0;
+				int q0: v:7;
+				int q1: v:8;
+				int q2: v:9;
+				int q3: v:10;
+				int q4: v:11;
+				int q5: v:12;
+				int q6: v:13;
+				s:(0 - 6 * across) is ((7 * p6 + 2 * p5 + 2 * p4 + p3 + p2 + p1 + p0 + q0 + 8) >> 4) as u16;
+				s:(0 - 5 * across) is ((5 * p6 + 2 * p5 + 2 * p4 + 2 * p3 + p2 + p1 + p0 + q0 + q1 + 8) >> 4) as u16;
+				s:(0 - 4 * across) is ((4 * p6 + p5 + 2 * p4 + 2 * p3 + 2 * p2 + p1 + p0 + q0 + q1 + q2 + 8) >> 4) as u16;
+				s:(0 - 3 * across) is ((3 * p6 + p5 + p4 + 2 * p3 + 2 * p2 + 2 * p1 + p0 + q0 + q1 + q2 + q3 + 8) >> 4) as u16;
+				s:(0 - 2 * across) is ((2 * p6 + p5 + p4 + p3 + 2 * p2 + 2 * p1 + 2 * p0 + q0 + q1 + q2 + q3 + q4 + 8) >> 4) as u16;
+				s:(0 - across) is ((p6 + p5 + p4 + p3 + p2 + 2 * p1 + 2 * p0 + 2 * q0 + q1 + q2 + q3 + q4 + q5 + 8) >> 4) as u16;
+				s:(0) is ((p5 + p4 + p3 + p2 + p1 + 2 * p0 + 2 * q0 + 2 * q1 + q2 + q3 + q4 + q5 + q6 + 8) >> 4) as u16;
+				s:(across) is ((p4 + p3 + p2 + p1 + p0 + 2 * q0 + 2 * q1 + 2 * q2 + q3 + q4 + q5 + 2 * q6 + 8) >> 4) as u16;
+				s:(2 * across) is ((p3 + p2 + p1 + p0 + q0 + 2 * q1 + 2 * q2 + 2 * q3 + q4 + q5 + 3 * q6 + 8) >> 4) as u16;
+				s:(3 * across) is ((p2 + p1 + p0 + q0 + q1 + 2 * q2 + 2 * q3 + 2 * q4 + q5 + 4 * q6 + 8) >> 4) as u16;
+				s:(4 * across) is ((p1 + p0 + q0 + q1 + q2 + 2 * q3 + 2 * q4 + 2 * q5 + 5 * q6 + 8) >> 4) as u16;
+				s:(5 * across) is ((p0 + q0 + q1 + q2 + q3 + 2 * q4 + 2 * q5 + 7 * q6 + 8) >> 4) as u16;
+				return;
+			;;
+			if plane is 0
+				int p0: v:6;
+				int p1: v:5;
+				int p2: v:4;
+				int p3: v:3;
+				int q0: v:7;
+				int q1: v:8;
+				int q2: v:9;
+				int q3: v:10;
+				s:(0 - 3 * across) is ((3 * p3 + 2 * p2 + p1 + p0 + q0 + 4) >> 3) as u16;
+				s:(0 - 2 * across) is ((2 * p3 + p2 + 2 * p1 + p0 + q0 + q1 + 4) >> 3) as u16;
+				s:(0 - across) is ((p3 + p2 + p1 + 2 * p0 + q0 + q1 + q2 + 4) >> 3) as u16;
+				s:(0) is ((p2 + p1 + p0 + 2 * q0 + q1 + q2 + q3 + 4) >> 3) as u16;
+				s:(across) is ((p1 + p0 + q0 + 2 * q1 + q2 + 2 * q3 + 4) >> 3) as u16;
+				s:(2 * across) is ((p0 + q0 + q1 + 2 * q2 + 3 * q3 + 4) >> 3) as u16;
+				return;
+			;;
+			int p0: v:6;
+			int p1: v:5;
+			int p2: v:4;
+			int q0: v:7;
+			int q1: v:8;
+			int q2: v:9;
+			s:(0 - 2 * across) is ((3 * p2 + 2 * p1 + 2 * p0 + q0 + 4) >> 3) as u16;
+			s:(0 - across) is ((p2 + 2 * p1 + 2 * p0 + 2 * q0 + q1 + 4) >> 3) as u16;
+			s:(0) is ((p1 + 2 * p0 + 2 * q0 + 2 * q1 + q2 + 4) >> 3) as u16;
+			s:(across) is ((p0 + 2 * q0 + 2 * q1 + 3 * q2 + 4) >> 3) as u16;
+		;;
+	[end]
+
+	# ---------------------------------------------------------------- CDEF (7.15)
+
+	# the CDEF process (7.15) over the whole frame: CurrFrame is kept in d.flt_pre and CdefFrame is
+	# written into d.cur. With CDEF off (read_cdef never reads cdef_idx, which stays -1 everywhere),
+	# CdefFrame is CurrFrame and nothing is done.
+	[cdef: ptr<MdAv1> d: 0;]
+		d.flt_pre_ok is false;
+		if not (cdef_on: d) return;
+		call check_frame: d;
+		# CurrFrame, kept: its samples are what every block reads
+		while int plane: 0; plane < d.NumPlanes; plane++;
+			int subY: 0;
+			if plane > 0
+				subY is d.subsampling_y;
+			;;
+			int rows: (d.MiRows * MdAv1Tables.MI_SIZE) >> subY;
+			int size: (plane_bytes: d.cur.stride:plane rows);
+			if d.flt_pre_size:plane < size
+				if d.flt_pre:plane is not 0
+					free d.flt_pre:plane;
+				;;
+				d.flt_pre_size:plane is 0;
+				d.flt_pre:plane is new u8[size];
+				if d.flt_pre:plane is 0
+					throw 'AV1: no memory for CDEF';
+				;;
+				d.flt_pre_size:plane is size;
+			;;
+			call Mem.Copy: d.flt_pre:plane d.cur.plane:plane size as u32;
+			d.flt_pre_rows:plane is rows;
+		;;
+		d.flt_pre_ok is true;
+		# each 8x8 reads only CurrFrame and writes only its own samples: a row of 64x64s at a time,
+		# at once when the program gives threads
+		int sbRows: (d.MiRows + 15) >> 4;
+		if d.run_jobs is 0
+			while int sb: 0; sb < sbRows; sb++;
+				call cdef_row: d sb;
+			;;
+		;;
+		else
+			d.jobs_kind is MdAv1Dec.JOB_CDEF;
+			d.job_failed is false;
+			call d.run_jobs: d as ptr<u8> sbRows;
+			if d.job_failed
+				throw d.job_error;
+			;;
+		;;
+	[end]
+
+	# row sb of 64x64s (MdAv1Dec.Job, for jobs_kind JOB_CDEF)
+	[CdefJob: ptr<MdAv1> d: 0; int i: 0;]
+		if call cdef_row: d i throws err
+			call MdAv1Dec.Failed: d err.text;
+		;;
+	[end]
+
+	[cdef_row: ptr<MdAv1> d: 0; int sb: 0;]
+		int step4: MdAv1Tables.Num_4x4_Blocks_Wide:MdAv1Tables.BLOCK_8X8;
+		int cdefSize4: MdAv1Tables.Num_4x4_Blocks_Wide:MdAv1Tables.BLOCK_64X64;
+		int cdefMask4: ~(cdefSize4 - 1);
+		int r1: (MdAv1M.Min: d.MiRows (sb + 1) * cdefSize4);
+		while int r: sb * cdefSize4; r < r1; r++ step4;
+			while int c: 0; c < d.MiCols; c++ step4;
+				int baseR: r & cdefMask4;
+				int baseC: c & cdefMask4;
+				int idx: d.cdef_idx:(baseR * d.MiStride + baseC);
+				if idx is not -1
+					call cdef_block: d r c (idx & 7);
+				;;
+			;;
+		;;
+	[end]
+
+	# whether CDEF can change the frame (cdef_params: off when CodedLossless, allow_intrabc, or not
+	# enable_cdef)
+	[cdef_on: ptr<MdAv1> d: 0; : bln]
+	[end: (d.enable_cdef is not 0 and d.CodedLossless is 0 and d.allow_intrabc is 0)]
+
+	# the CDEF block process (7.15.1); the copy into CdefFrame is already there (d.cur)
+	[cdef_block: ptr<MdAv1> d: 0; int r: 0; int c: 0; int idx: 0;]
+		int ms: d.MiStride;
+		if r + 1 >= d.MiRows or c + 1 >= d.MiCols return;
+		if d.Skips:(r * ms + c) is not 0 and d.Skips:((r + 1) * ms + c) is not 0 and d.Skips:(r * ms + c + 1) is not 0 and d.Skips:((r + 1) * ms + c + 1) is not 0 return;
+		int dv[2];
+		call cdef_direction: d r c addr dv;
+		int yDir: dv:0;
+		int variance: dv:1;
+		int coeffShift: d.BitDepth - 8;
+		int priStr: d.cdef_y_pri_strength:idx << coeffShift;
+		int secStr: d.cdef_y_sec_strength:idx << coeffShift;
+		int dir: 0;
+		if priStr is not 0
+			dir is yDir;
+		;;
+		int varStr: 0;
+		if (variance >> 6) is not 0
+			varStr is (MdAv1M.Min: (MdAv1M.FloorLog2: variance >> 6) 12);
+		;;
+		if variance is not 0
+			priStr is (priStr * (4 + varStr) + 8) >> 4;
+		;;
+		else
+			priStr is 0;
+		;;
+		int damping: d.CdefDamping + coeffShift;
+		call cdef_filter: d 0 r c priStr secStr damping dir;
+		if d.NumPlanes is 1 return;
+		priStr is d.cdef_uv_pri_strength:idx << coeffShift;
+		secStr is d.cdef_uv_sec_strength:idx << coeffShift;
+		dir is 0;
+		if priStr is not 0
+			dir is MdAv1Tables.Cdef_Uv_Dir:(((d.subsampling_x & 1) * 2 + (d.subsampling_y & 1)) * 8 + yDir);
+		;;
+		damping is d.CdefDamping + coeffShift - 1;
+		call cdef_filter: d 1 r c priStr secStr damping dir;
+		call cdef_filter: d 2 r c priStr secStr damping dir;
+	[end]
+
+	# the CDEF direction process (7.15.2): yDir and var into res
+	[cdef_direction: ptr<MdAv1> d: 0; int r: 0; int c: 0; ptr<int> res: 0;]
+		i64 cost[8];
+		int partial[120];      # [8][15]
+		unsafe
+			while int i: 0; i < 120; i++;
+				partial:i is 0;
+			;;
+			int stride: d.cur.stride:0;
+			ptr<u16> src: (d.flt_pre:0 + ((r << MdAv1Tables.MI_SIZE_LOG2) * stride + (c << MdAv1Tables.MI_SIZE_LOG2)) * 2) as ptr<u16>;
+			int sh: d.BitDepth - 8;
+			while int i: 0; i < 8; i++;
+				ptr<u16> line: src + i * stride * 2;
+				while int j: 0; j < 8; j++;
+					int x: (line:j >> sh) - 128;
+					partial:(i + j) is partial:(i + j) + x;
+					partial:(15 + i + j / 2) is partial:(15 + i + j / 2) + x;
+					partial:(30 + i) is partial:(30 + i) + x;
+					partial:(45 + 3 + i - j / 2) is partial:(45 + 3 + i - j / 2) + x;
+					partial:(60 + 7 + i - j) is partial:(60 + 7 + i - j) + x;
+					partial:(75 + 3 - i / 2 + j) is partial:(75 + 3 - i / 2 + j) + x;
+					partial:(90 + j) is partial:(90 + j) + x;
+					partial:(105 + i / 2 + j) is partial:(105 + i / 2 + j) + x;
+				;;
+			;;
+			while int i: 0; i < 8; i++;
+				cost:i is 0;
+			;;
+			while int i: 0; i < 8; i++;
+				cost:2 is cost:2 + (partial:(30 + i) * partial:(30 + i)) as i64;
+				cost:6 is cost:6 + (partial:(90 + i) * partial:(90 + i)) as i64;
+			;;
+			cost:2 is cost:2 * MdAv1Tables.Div_Table:8;
+			cost:6 is cost:6 * MdAv1Tables.Div_Table:8;
+			while int i: 0; i < 7; i++;
+				cost:0 is cost:0 + ((partial:i * partial:i + partial:(14 - i) * partial:(14 - i)) as i64) * MdAv1Tables.Div_Table:(i + 1);
+				cost:4 is cost:4 + ((partial:(60 + i) * partial:(60 + i) + partial:(60 + 14 - i) * partial:(60 + 14 - i)) as i64) * MdAv1Tables.Div_Table:(i + 1);
+			;;
+			cost:0 is cost:0 + ((partial:7 * partial:7) as i64) * MdAv1Tables.Div_Table:8;
+			cost:4 is cost:4 + ((partial:(60 + 7) * partial:(60 + 7)) as i64) * MdAv1Tables.Div_Table:8;
+			while int i: 1; i < 8; i++ 2;
+				int b: i * 15;
+				while int j: 0; j < 5; j++;
+					cost:i is cost:i + (partial:(b + 3 + j) * partial:(b + 3 + j)) as i64;
+				;;
+				cost:i is cost:i * MdAv1Tables.Div_Table:8;
+				while int j: 0; j < 3; j++;
+					cost:i is cost:i + ((partial:(b + j) * partial:(b + j) + partial:(b + 10 - j) * partial:(b + 10 - j)) as i64) * MdAv1Tables.Div_Table:(2 * j + 2);
+				;;
+			;;
+		;;
+		i64 bestCost: 0;
+		int yDir: 0;
+		while int i: 0; i < 8; i++;
+			if cost:i > bestCost
+				bestCost is cost:i;
+				yDir is i;
+			;;
+		;;
+		res:0 is yDir;
+		res:1 is ((bestCost - cost:((yDir + 4) & 7)) >> 10) as int;
+	[end]
+
+	# constrain (7.15.3), its damping shift worked out once (dampingAdj)
+	[constrain: int diff: 0; int threshold: 0; int dampingAdj: 0; : int]
+		if threshold is 0 return 0;
+		int a: diff;
+		if a < 0
+			a is 0 - a;
+		;;
+		int v: (MdAv1M.Clip3: 0 a threshold - (a >> dampingAdj));
+		if diff < 0 return 0 - v;
+	[end: v]
+
+	# the CDEF filter process (7.15.3): from CurrFrame (d.flt_pre) into CdefFrame (d.cur)
+	[cdef_filter: ptr<MdAv1> d: 0; int plane: 0; int r: 0; int c: 0; int priStr: 0; int secStr: 0; int damping: 0; int dir: 0;]
+		int coeffShift: d.BitDepth - 8;
+		int subX: 0;
+		int subY: 0;
+		if plane > 0
+			subX is d.subsampling_x;
+			subY is d.subsampling_y;
+		;;
+		int x0: (c * MdAv1Tables.MI_SIZE) >> subX;
+		int y0: (r * MdAv1Tables.MI_SIZE) >> subY;
+		int w: 8 >> subX;
+		int h: 8 >> subY;
+		# is_inside_filter_region, in this plane's samples
+		int rows: (d.MiRows * MdAv1Tables.MI_SIZE) >> subY;
+		int cols: (d.MiCols * MdAv1Tables.MI_SIZE) >> subX;
+		int stride: d.cur.stride:plane;
+		ptr<u16> src: d.flt_pre:plane as ptr<u16>;
+		ptr<u16> dst: d.cur.plane:plane as ptr<u16>;
+		int t: (priStr >> coeffShift) & 1;
+		int priTap[2];
+		int secTap[2];
+		priTap:0 is MdAv1Tables.Cdef_Pri_Taps:(t * 2);
+		priTap:1 is MdAv1Tables.Cdef_Pri_Taps:(t * 2 + 1);
+		secTap:0 is MdAv1Tables.Cdef_Sec_Taps:(t * 2);
+		secTap:1 is MdAv1Tables.Cdef_Sec_Taps:(t * 2 + 1);
+		int priAdj: 0;
+		if priStr is not 0
+			priAdj is (MdAv1M.Max: 0 damping - (MdAv1M.FloorLog2: priStr));
+		;;
+		int secAdj: 0;
+		if secStr is not 0
+			secAdj is (MdAv1M.Max: 0 damping - (MdAv1M.FloorLog2: secStr));
+		;;
+		# the taps' offsets (dy, dx): [k][which] for the primary direction and the two secondary ones
+		int oy[6];
+		int ox[6];
+		int d2: (dir + 2) & 7;
+		int d6: (dir - 2) & 7;
+		while int k: 0; k < 2; k++;
+			oy:(k * 3) is MdAv1Tables.Cdef_Directions:((dir * 2 + k) * 2);
+			ox:(k * 3) is MdAv1Tables.Cdef_Directions:((dir * 2 + k) * 2 + 1);
+			oy:(k * 3 + 1) is MdAv1Tables.Cdef_Directions:((d6 * 2 + k) * 2);
+			ox:(k * 3 + 1) is MdAv1Tables.Cdef_Directions:((d6 * 2 + k) * 2 + 1);
+			oy:(k * 3 + 2) is MdAv1Tables.Cdef_Directions:((d2 * 2 + k) * 2);
+			ox:(k * 3 + 2) is MdAv1Tables.Cdef_Directions:((d2 * 2 + k) * 2 + 1);
+		;;
+		# every tap inside the frame (they reach 2 samples out): the same sums, with no tests of
+		# where a tap is and constrain worked out in place
+		if y0 >= 2 and y0 + h + 2 <= rows and x0 >= 2 and x0 + w + 2 <= cols
+			call cdef_inside: src + (y0 * stride + x0) * 2 dst + (y0 * stride + x0) * 2 stride w h priStr secStr priAdj secAdj priTap:0 priTap:1 secTap:0 secTap:1 addr oy addr ox;
+			return;
+		;;
+		while int i: 0; i < h; i++;
+			while int j: 0; j < w; j++;
+				int x: src:((y0 + i) * stride + x0 + j);
+				int sum: 0;
+				int most: x;
+				int least: x;
+				while int k: 0; k < 2; k++;
+					while int sign: -1; sign <= 1; sign++ 2;
+						while int m: 0; m < 3; m++;
+							int yy: y0 + i + sign * oy:(k * 3 + m);
+							int xx: x0 + j + sign * ox:(k * 3 + m);
+							if yy >= 0 and yy < rows and xx >= 0 and xx < cols
+								int p: src:(yy * stride + xx);
+								if m is 0
+									sum is sum + priTap:k * (constrain: p - x priStr priAdj);
+								;;
+								else
+									sum is sum + secTap:k * (constrain: p - x secStr secAdj);
+								;;
+								if p > most
+									most is p;
+								;;
+								if p < least
+									least is p;
+								;;
+							;;
+						;;
+					;;
+				;;
+				int neg: 0;
+				if sum < 0
+					neg is 1;
+				;;
+				dst:((y0 + i) * stride + x0 + j) is (MdAv1M.Clip3: least most x + ((8 + sum - neg) >> 4)) as u16;
+			;;
+		;;
+	[end]
+
+	# cdef_filter for a block whose every tap is inside the frame: src and dst at its top left
+	[cdef_inside: ptr<u16> src: 0; ptr<u16> dst: 0; int stride: 0; int w: 0; int h: 0; int priStr: 0; int secStr: 0; int priAdj: 0; int secAdj: 0; int pt0: 0; int pt1: 0; int st0: 0; int st1: 0; ptr<int> oy: 0; ptr<int> ox: 0;]
+		int off[6];
+		int tap[6];
+		int thr[6];
+		int adj[6];
+		unsafe
+			while int n: 0; n < 6; n++;
+				off:n is oy:n * stride + ox:n;
+			;;
+			tap:0 is pt0;
+			tap:1 is st0;
+			tap:2 is st0;
+			tap:3 is pt1;
+			tap:4 is st1;
+			tap:5 is st1;
+			while int n: 0; n < 6; n++;
+				thr:n is secStr;
+				adj:n is secAdj;
+			;;
+			thr:0 is priStr;
+			thr:3 is priStr;
+			adj:0 is priAdj;
+			adj:3 is priAdj;
+			while int i: 0; i < h; i++;
+				ptr<u16> s: src + i * stride * 2;
+				ptr<u16> o: dst + i * stride * 2;
+				while int j: 0; j < w; j++;
+					ptr<u16> at_: s + j * 2;
+					int x: at_:0;
+					int sum: 0;
+					int most: x;
+					int least: x;
+					while int n: 0; n < 6; n++;
+						int on: off:n;
+						int th: thr:n;
+						int ad: adj:n;
+						int tp: tap:n;
+						int p: at_:on;
+						int q: at_:(0 - on);
+						if p > most
+							most is p;
+						;;
+						if p < least
+							least is p;
+						;;
+						if q > most
+							most is q;
+						;;
+						if q < least
+							least is q;
+						;;
+						if th is not 0
+							# constrain(p - x) and constrain(q - x)
+							int dp: p - x;
+							int a: dp;
+							if a < 0
+								a is 0 - a;
+							;;
+							int v: th - (a >> ad);
+							if v < 0
+								v is 0;
+							;;
+							if v > a
+								v is a;
+							;;
+							if dp < 0
+								v is 0 - v;
+							;;
+							int dq: q - x;
+							int b: dq;
+							if b < 0
+								b is 0 - b;
+							;;
+							int u: th - (b >> ad);
+							if u < 0
+								u is 0;
+							;;
+							if u > b
+								u is b;
+							;;
+							if dq < 0
+								u is 0 - u;
+							;;
+							sum is sum + tp * (v + u);
+						;;
+					;;
+					int neg: 0;
+					if sum < 0
+						neg is 1;
+					;;
+					int y: x + ((8 + sum - neg) >> 4);
+					if y < least
+						y is least;
+					;;
+					if y > most
+						y is most;
+					;;
+					o:j is y as u16;
+				;;
+			;;
+		;;
+	[end]
+
+	# ---------------------------------------------------------------- superres (7.16)
+
+	# the upscaling process (7.16), on CdefFrame (d.cur) and, when loop restoration will read it, on
+	# CurrFrame (d.flt_pre); each in place, from FrameWidth to UpscaledWidth
+	[superres: ptr<MdAv1> d: 0;]
+		if d.use_superres is 0 return;
+		call check_frame: d;
+		bln pre: ((pre_valid: d) and d.UsesLr is not 0);
+		while int plane: 0; plane < d.NumPlanes; plane++;
+			int subX: 0;
+			int subY: 0;
+			if plane > 0
+				subX is d.subsampling_x;
+				subY is d.subsampling_y;
+			;;
+			int downscaledPlaneW: (MdAv1M.Round2: d.FrameWidth subX);
+			int upscaledPlaneW: (MdAv1M.Round2: d.UpscaledWidth subX);
+			int planeH: (MdAv1M.Round2: d.FrameHeight subY);
+			int stride: d.cur.stride:plane;
+			int miW: d.MiCols >> subX;
+			int maxX: miW * MdAv1Tables.MI_SIZE - 1;
+			if upscaledPlaneW <= downscaledPlaneW or upscaledPlaneW > stride or maxX >= stride or maxX < 0
+				throw 'AV1: superres has sizes it can\'t have';
+			;;
+			i64 up: upscaledPlaneW;
+			i64 down: downscaledPlaneW;
+			i64 stepX: ((down << MdAv1Tables.SUPERRES_SCALE_BITS) + up / 2) / up;
+			i64 err: up * stepX - (down << MdAv1Tables.SUPERRES_SCALE_BITS);
+			i64 initialSubpelX: ((0 - ((up - down) << (MdAv1Tables.SUPERRES_SCALE_BITS - 1))) + up / 2) / up + (1 << (MdAv1Tables.SUPERRES_EXTRA_BITS - 1)) - err / 2;
+			initialSubpelX is initialSubpelX & MdAv1Tables.SUPERRES_SCALE_MASK;
+			if d.flt_line_size < (maxX + 1) * 2
+				if d.flt_line is not 0
+					free d.flt_line;
+				;;
+				d.flt_line_size is 0;
+				d.flt_line is new u8[(maxX + 1) * 2];
+				if d.flt_line is 0
+					throw 'AV1: no memory for superres';
+				;;
+				d.flt_line_size is (maxX + 1) * 2;
+			;;
+			while int y: 0; y < planeH; y++;
+				call upscale_row: d (d.cur.plane:plane + y * stride * 2) as ptr<u16> maxX upscaledPlaneW initialSubpelX stepX;
+				if pre
+					call upscale_row: d (d.flt_pre:plane + y * stride * 2) as ptr<u16> maxX upscaledPlaneW initialSubpelX stepX;
+				;;
+			;;
+		;;
+	[end]
+
+	# one row of the upscaling process, in place: its samples 0 to maxX in, upscaledPlaneW out
+	[upscale_row: ptr<MdAv1> d: 0; ptr<u16> row: 0; int maxX: 0; int upscaledPlaneW: 0; i64 initialSubpelX: 0; i64 stepX: 0;]
+		ptr<u16> line: d.flt_line as ptr<u16>;
+		int top: (1 << d.BitDepth) - 1;
+		call Mem.Copy: line as ptr<u8> row as ptr<u8> ((maxX + 1) * 2) as u32;
+		unsafe
+			i64 srcX: initialSubpelX - (1 << MdAv1Tables.SUPERRES_SCALE_BITS);
+			while int x: 0; x < upscaledPlaneW; x++;
+				int srcXPx: (srcX >> MdAv1Tables.SUPERRES_SCALE_BITS) as int;
+				int srcXSubpel: ((srcX & MdAv1Tables.SUPERRES_SCALE_MASK) >> MdAv1Tables.SUPERRES_EXTRA_BITS) as int;
+				int f: srcXSubpel * MdAv1Tables.SUPERRES_FILTER_TAPS;
+				int sum: 0;
+				while int k: 0; k < MdAv1Tables.SUPERRES_FILTER_TAPS; k++;
+					int sampleX: srcXPx + (k - MdAv1Tables.SUPERRES_FILTER_OFFSET);
+					if sampleX < 0
+						sampleX is 0;
+					;;
+					if sampleX > maxX
+						sampleX is maxX;
+					;;
+					sum is sum + line:sampleX * MdAv1Tables.Upscale_Filter:(f + k);
+				;;
+				int v: (sum + (1 << (MdAv1Tables.FILTER_BITS - 1))) >> MdAv1Tables.FILTER_BITS;
+				if v < 0
+					v is 0;
+				;;
+				if v > top
+					v is top;
+				;;
+				row:x is v as u16;
+				srcX is srcX + stepX;
+			;;
+		;;
+	[end]
+
+	# ---------------------------------------------------------------- loop restoration (7.17)
+
+	# the loop restoration process (7.17): LrFrame starts as UpscaledCdefFrame (d.cur, where it's
+	# left); units that are filtered read a copy of it (d.flt_src) and UpscaledCurrFrame (d.flt_pre
+	# when CDEF ran, else that copy too)
+	[loop_restoration: ptr<MdAv1> d: 0;]
+		if d.UsesLr is 0
+			d.flt_pre_ok is false;
+			return;
+		;;
+		call check_frame: d;
+		bln pre: (pre_valid: d);
+		if d.flt_work is 0
+			d.flt_work is new int[W_SIZE];
+			if d.flt_work is 0
+				throw 'AV1: no memory for loop restoration';
+			;;
+		;;
+		while int plane: 0; plane < d.NumPlanes; plane++;
+			if d.FrameRestorationType:plane is not MdAv1Tables.RESTORE_NONE
+				call lr_plane: d plane pre;
+			;;
+		;;
+		d.flt_pre_ok is false;
+	[end]
+
+	# count_units_in_frame
+	[count_units: int unitSize: 0; int frameSize: 0; : int]
+	[end: (MdAv1M.Max: (frameSize + (unitSize >> 1)) / unitSize 1)]
+
+	# loop restoration over one plane: the loop restore block process (7.17.1) for every block, a
+	# stripe of a unit at a time (a stripe lies within one row of units, so every block of one has the
+	# same stripe and unit)
+	[lr_plane: ptr<MdAv1> d: 0; int plane: 0; bln pre: false;]
+		int subX: 0;
+		int subY: 0;
+		if plane > 0
+			subX is d.subsampling_x;
+			subY is d.subsampling_y;
+		;;
+		int unitSize: d.LoopRestorationSize:plane;
+		if unitSize < 32 or unitSize > 256
+			throw 'AV1: a restoration unit\'s size is wrong';
+		;;
+		int planeW: (MdAv1M.Round2: d.UpscaledWidth subX);
+		int planeH: (MdAv1M.Round2: d.FrameHeight subY);
+		int unitRows: (count_units: unitSize planeH);
+		int unitCols: (count_units: unitSize planeW);
+		if unitRows > d.LrRowsAlloc or unitCols > d.LrStride
+			throw 'AV1: more restoration units than there\'s room for';
+		;;
+		int stride: d.cur.stride:plane;
+		if planeW > stride
+			throw 'AV1: loop restoration\'s frame is bigger than its planes';
+		;;
+		if pre and planeH > d.flt_pre_rows:plane
+			throw 'AV1: loop restoration\'s frame is bigger than its planes';
+		;;
+		# UpscaledCdefFrame, kept, as LrFrame is written over it
+		int size: (plane_bytes: stride planeH);
+		if d.flt_src_size:plane < size
+			if d.flt_src:plane is not 0
+				free d.flt_src:plane;
+			;;
+			d.flt_src_size:plane is 0;
+			d.flt_src:plane is new u8[size];
+			if d.flt_src:plane is 0
+				throw 'AV1: no memory for loop restoration';
+			;;
+			d.flt_src_size:plane is size;
+		;;
+		call Mem.Copy: d.flt_src:plane d.cur.plane:plane size as u32;
+		ptr<u16> cdefF: d.flt_src:plane as ptr<u16>;
+		ptr<u16> currF: cdefF;
+		if pre
+			currF is d.flt_pre:plane as ptr<u16>;
+		;;
+		d.PlaneEndX is planeW - 1;
+		d.PlaneEndY is planeH - 1;
+		int stripeNum: 0;
+		while stripeNum * 64 - 8 < d.FrameHeight
+			int lumaStart: (MdAv1M.Max: 0 stripeNum * 64 - 8);
+			int y0: lumaStart >> subY;
+			int y1: (MdAv1M.Min: (stripeNum * 64 + 56) >> subY planeH);
+			d.StripeStartY is (-8 + stripeNum * 64) >> subY;
+			d.StripeEndY is d.StripeStartY + (64 >> subY) - 1;
+			int unitRow: (MdAv1M.Min: unitRows - 1 ((lumaStart + 8) >> subY) / unitSize);
+			while int unitCol: 0; unitCol < unitCols; unitCol++;
+				int ux0: unitCol * unitSize;
+				int ux1: (MdAv1M.Min: ux0 + unitSize planeW);
+				if unitCol is unitCols - 1
+					ux1 is planeW;
+				;;
+				int unit: (plane * d.LrRowsAlloc + unitRow) * d.LrStride + unitCol;
+				int rType: d.LrType:unit;
+				if rType is MdAv1Tables.RESTORE_WIENER or rType is MdAv1Tables.RESTORE_SGRPROJ
+					while int cx: ux0; cx < ux1; cx++ 64;
+						int cw: (MdAv1M.Min: 64 ux1 - cx);
+						call lr_window: d cx y0 cw y1 - y0 cdefF currF stride;
+						if rType is MdAv1Tables.RESTORE_WIENER
+							call lr_wiener: d unit cx y0 cw y1 - y0 d.cur.plane:plane as ptr<u16> stride;
+						;;
+						else
+							call lr_sgr: d unit cx y0 cw y1 - y0 d.cur.plane:plane as ptr<u16> stride;
+						;;
+					;;
+				;;
+			;;
+			stripeNum++;
+		;;
+	[end]
+
+	# the source samples (7.17.6, get source sample) from 3 before to 3 past a piece x, y, w by h,
+	# into the window (row r, column c is the sample at x - 3 + c, y - 3 + r)
+	[lr_window: ptr<MdAv1> d: 0; int x: 0; int y: 0; int w: 0; int h: 0; ptr<u16> cdefF: 0; ptr<u16> currF: 0; int stride: 0;]
+		ptr<int> win: d.flt_work + W_WIN * 4;
+		unsafe
+			while int r: 0; r < h + 6; r++;
+				int yy: (MdAv1M.Max: 0 (MdAv1M.Min: d.PlaneEndY y - 3 + r));
+				ptr<u16> line: cdefF;
+				if yy < d.StripeStartY
+					yy is (MdAv1M.Max: d.StripeStartY - 2 yy);
+					line is currF;
+				;;
+				elif yy > d.StripeEndY
+					yy is (MdAv1M.Min: d.StripeEndY + 2 yy);
+					line is currF;
+				;;
+				line is line + yy * stride * 2;
+				ptr<int> res: win + r * WIN_STRIDE * 4;
+				while int c: 0; c < w + 6; c++;
+					int xx: x - 3 + c;
+					if xx < 0
+						xx is 0;
+					;;
+					if xx > d.PlaneEndX
+						xx is d.PlaneEndX;
+					;;
+					res:c is line:xx;
+				;;
+			;;
+		;;
+	[end]
+
+	# the Wiener filter process (7.17.4) for a piece, its window made
+	[lr_wiener: ptr<MdAv1> d: 0; int unit: 0; int x: 0; int y: 0; int w: 0; int h: 0; ptr<u16> dst: 0; int stride: 0;]
+		# the rounding variables derivation process (7.11.3.2), isCompound 0
+		int InterRound0: 3;
+		int InterRound1: 11;
+		if d.BitDepth is 12
+			InterRound0 is 5;
+			InterRound1 is 9;
+		;;
+		# the Wiener coefficient process (7.17.5)
+		int vfilter[7];
+		int hfilter[7];
+		vfilter:3 is 128;
+		hfilter:3 is 128;
+		while int i: 0; i < 3; i++;
+			int cv: d.LrWiener:(unit * 6 + i);
+			vfilter:i is cv;
+			vfilter:(6 - i) is cv;
+			vfilter:3 is vfilter:3 - 2 * cv;
+			int ch: d.LrWiener:(unit * 6 + 3 + i);
+			hfilter:i is ch;
+			hfilter:(6 - i) is ch;
+			hfilter:3 is hfilter:3 - 2 * ch;
+		;;
+		ptr<int> win: d.flt_work + W_WIN * 4;
+		ptr<int> inter: d.flt_work + W_INTER * 4;
+		int offset: 1 << (d.BitDepth + MdAv1Tables.FILTER_BITS - InterRound0 - 1);
+		int limit: (1 << (d.BitDepth + 1 + MdAv1Tables.FILTER_BITS - InterRound0)) - 1;
+		int top: (1 << d.BitDepth) - 1;
+		unsafe
+			while int r: 0; r < h + 6; r++;
+				ptr<int> s0: win + r * WIN_STRIDE * 4;
+				while int c: 0; c < w; c++;
+					int s: 0;
+					while int t: 0; t < 7; t++;
+						s is s + hfilter:t * s0:(c + t);
+					;;
+					int v: (s + (1 << (InterRound0 - 1))) >> InterRound0;
+					inter:(r * 64 + c) is (MdAv1M.Clip3: 0 - offset limit - offset v);
+				;;
+			;;
+			while int r: 0; r < h; r++;
+				ptr<u16> res: dst + ((y + r) * stride + x) * 2;
+				while int c: 0; c < w; c++;
+					int s: 0;
+					while int t: 0; t < 7; t++;
+						s is s + vfilter:t * inter:((r + t) * 64 + c);
+					;;
+					int v: (s + (1 << (InterRound1 - 1))) >> InterRound1;
+					if v < 0
+						v is 0;
+					;;
+					if v > top
+						v is top;
+					;;
+					res:c is v as u16;
+				;;
+			;;
+		;;
+	[end]
+
+	# the self guided filter process (7.17.2) for a piece, its window made
+	[lr_sgr: ptr<MdAv1> d: 0; int unit: 0; int x: 0; int y: 0; int w: 0; int h: 0; ptr<u16> dst: 0; int stride: 0;]
+		int set: d.LrSgrSet:unit & 15;
+		ptr<int> flt0: d.flt_work + W_F0 * 4;
+		ptr<int> flt1: d.flt_work + W_F1 * 4;
+		call lr_box: d w h set 0 flt0;
+		call lr_box: d w h set 1 flt1;
+		int w0: d.LrSgrXqd:(unit * 2);
+		int w1: d.LrSgrXqd:(unit * 2 + 1);
+		int w2: (1 << MdAv1Tables.SGRPROJ_PRJ_BITS) - w0 - w1;
+		int r0: MdAv1Tables.Sgr_Params:(set * 4);
+		int r1: MdAv1Tables.Sgr_Params:(set * 4 + 2);
+		ptr<int> win: d.flt_work + W_WIN * 4;
+		int top: (1 << d.BitDepth) - 1;
+		int sh: MdAv1Tables.SGRPROJ_RST_BITS + MdAv1Tables.SGRPROJ_PRJ_BITS;
+		unsafe
+			while int i: 0; i < h; i++;
+				ptr<int> s0: win + ((i + 3) * WIN_STRIDE + 3) * 4;
+				ptr<u16> res: dst + ((y + i) * stride + x) * 2;
+				while int j: 0; j < w; j++;
+					int u: s0:j << MdAv1Tables.SGRPROJ_RST_BITS;
+					int v: w1 * u;
+					if r0 is not 0
+						v is v + w0 * flt0:(i * 64 + j);
+					;;
+					else
+						v is v + w0 * u;
+					;;
+					if r1 is not 0
+						v is v + w2 * flt1:(i * 64 + j);
+					;;
+					else
+						v is v + w2 * u;
+					;;
+					int s: (v + (1 << (sh - 1))) >> sh;
+					if s < 0
+						s is 0;
+					;;
+					if s > top
+						s is top;
+					;;
+					res:j is s as u16;
+				;;
+			;;
+		;;
+	[end]
+
+	# the box filter process (7.17.3) for a piece w by h, its window made: F, 64 a row
+	[lr_box: ptr<MdAv1> d: 0; int w: 0; int h: 0; int set: 0; int pass: 0; ptr<int> F: 0;]
+		int r: MdAv1Tables.Sgr_Params:(set * 4 + pass * 2);
+		if r is 0 return;
+		int eps: MdAv1Tables.Sgr_Params:(set * 4 + pass * 2 + 1);
+		ptr<int> win: d.flt_work + W_WIN * 4;
+		ptr<int> A: d.flt_work + W_A * 4;
+		ptr<int> B: d.flt_work + W_B * 4;
+		int n: (2 * r + 1) * (2 * r + 1);
+		int n2e: n * n * eps;
+		i64 s: (((1 << MdAv1Tables.SGRPROJ_MTABLE_BITS) + n2e / 2) / n2e) as i64;
+		int oneOverN: ((1 << MdAv1Tables.SGRPROJ_RECIP_BITS) + (n / 2)) / n;
+		int bd2: 2 * (d.BitDepth - 8);
+		int bd1: d.BitDepth - 8;
+		unsafe
+			while int i: -1; i < h + 1; i++;
+				# (pass 0 uses only the odd rows)
+				if pass is 0 and (i & 1) is 0
+					continue;
+				;;
+				while int j: -1; j < w + 1; j++;
+					int a: 0;
+					int b: 0;
+					while int dy: 0 - r; dy <= r; dy++;
+						ptr<int> line: win + ((i + dy + 3) * WIN_STRIDE + j + 3) * 4;
+						while int dx: 0 - r; dx <= r; dx++;
+							int c: line:dx;
+							a is a + c * c;
+							b is b + c;
+						;;
+					;;
+					a is (MdAv1M.Round2: a bd2);
+					int dd: (MdAv1M.Round2: b bd1);
+					int p: (MdAv1M.Max: 0 a * n - dd * dd);
+					i64 z: (MdAv1M.Round2L: p as i64 * s MdAv1Tables.SGRPROJ_MTABLE_BITS);
+					int a2: 0;
+					if z >= 255
+						a2 is 256;
+					;;
+					elif z is 0
+						a2 is 1;
+					;;
+					else
+						int zi: z as int;
+						a2 is ((zi << MdAv1Tables.SGRPROJ_SGR_BITS) + (zi / 2)) / (zi + 1);
+					;;
+					i64 b2: (((1 << MdAv1Tables.SGRPROJ_SGR_BITS) - a2) as i64) * b * oneOverN;
+					A:((i + 1) * 66 + j + 1) is a2;
+					B:((i + 1) * 66 + j + 1) is (MdAv1M.Round2L: b2 MdAv1Tables.SGRPROJ_RECIP_BITS) as int;
+				;;
+			;;
+			while int i: 0; i < h; i++;
+				int shift: 5;
+				if pass is 0 and (i & 1) is not 0
+					shift is 4;
+				;;
+				ptr<int> s0: win + ((i + 3) * WIN_STRIDE + 3) * 4;
+				while int j: 0; j < w; j++;
+					int a: 0;
+					int b: 0;
+					while int dy: -1; dy <= 1; dy++;
+						while int dx: -1; dx <= 1; dx++;
+							int weight: 0;
+							if pass is 0
+								if ((i + dy) & 1) is not 0
+									weight is 5;
+									if dx is 0
+										weight is 6;
+									;;
+								;;
+							;;
+							else
+								weight is 3;
+								if dx is 0 or dy is 0
+									weight is 4;
+								;;
+							;;
+							int at_: (i + dy + 1) * 66 + j + dx + 1;
+							a is a + weight * A:at_;
+							b is b + weight * B:at_;
+						;;
+					;;
+					int v: a * s0:j + b;
+					int sh: MdAv1Tables.SGRPROJ_SGR_BITS + shift - MdAv1Tables.SGRPROJ_RST_BITS;
+					F:(i * 64 + j) is (v + (1 << (sh - 1))) >> sh;
+				;;
+			;;
+		;;
+	[end]
+
+	# ---------------------------------------------------------------- the decoder's own
+
+	# whether d.flt_pre holds this frame's CurrFrame (cdef ran on it)
+	[pre_valid: ptr<MdAv1> d: 0; : bln]
+	[end: (d.flt_pre_ok and (cdef_on: d))]
+
+	# rows of a plane, in bytes, refused past what a frame can be
+	[plane_bytes: int stride: 0; int rows: 0; : int]
+		i64 n: (stride as i64) * rows * 2;
+		if stride <= 0 or rows <= 0 or n > 0x40000000
+			throw 'AV1: a frame too big to filter';
+		;;
+	[end: n as int]
+
+	# what the filters count on before they touch the frame
+	[check_frame: ptr<MdAv1> d: 0;]
+		if d.cur is 0 or d.NumPlanes < 1 or d.NumPlanes > 3
+			throw 'AV1: no frame to filter';
+		;;
+		if d.MiRows <= 0 or d.MiCols <= 0 or d.MiRows > d.MiRowsAlloc or d.MiCols > d.MiStride
+			throw 'AV1: the frame\'s size is wrong';
+		;;
+		if (d.BitDepth is 8 and d.cur.bps is not 1) or (d.BitDepth > 8 and d.cur.bps is not 2)
+			throw 'AV1: a frame whose samples aren\'t its bit depth\'s';
+		;;
+		while int plane: 0; plane < d.NumPlanes; plane++;
+			int subX: 0;
+			if plane > 0
+				subX is d.subsampling_x;
+			;;
+			if d.cur.plane:plane is 0 or d.cur.stride:plane < ((d.MiCols * MdAv1Tables.MI_SIZE) >> subX) or d.cur.stride:plane < (MdAv1M.Round2: d.UpscaledWidth subX)
+				throw 'AV1: the frame\'s planes are too small to filter';
+			;;
+		;;
+	[end]
+}
