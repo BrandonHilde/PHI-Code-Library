@@ -1040,28 +1040,53 @@ phi.MdAv1Cdf:Library
 		int txClass: (get_tx_class: d.PlaneTxType);
 		int row: pos >> bwl;
 		int col: pos - (row << bwl);
+		# the neighbours' magnitudes, each at most 3 (the offsets are never negative, so a neighbour is
+		# inside when it's before the block's last row and column; Min and Abs worked out in place)
 		int mag: 0;
 		int base: txClass * MdAv1Tables.Sig_Ref_Diff_Offset_D2 * MdAv1Tables.Sig_Ref_Diff_Offset_D3;
-		while int idx: 0; idx < MdAv1Tables.SIG_REF_DIFF_OFFSET_NUM; idx++;
-			int refRow: row + MdAv1Tables.Sig_Ref_Diff_Offset:(base + idx * 2);
-			int refCol: col + MdAv1Tables.Sig_Ref_Diff_Offset:(base + idx * 2 + 1);
-			if (refRow >= 0) and (refCol >= 0) and (refRow < height) and (refCol < width)
-				mag is mag + (MdAv1M.Min: (MdAv1M.Abs: d.Quant:((refRow << bwl) + refCol)) 3);
+		unsafe
+			while int idx: 0; idx < MdAv1Tables.SIG_REF_DIFF_OFFSET_NUM; idx++;
+				int refRow: row + MdAv1Tables.Sig_Ref_Diff_Offset:(base + idx * 2);
+				int refCol: col + MdAv1Tables.Sig_Ref_Diff_Offset:(base + idx * 2 + 1);
+				if (refRow < height) and (refCol < width)
+					int v: d.Quant:((refRow << bwl) + refCol);
+					if v < 0
+						v is 0 - v;
+					;;
+					if v > 3
+						v is 3;
+					;;
+					mag is mag + v;
+				;;
 			;;
 		;;
-		int ctx: (MdAv1M.Min: (mag + 1) >> 1 4);
+		int ctx: (mag + 1) >> 1;
+		if ctx > 4
+			ctx is 4;
+		;;
 		if txClass is MdAv1Tables.TX_CLASS_2D
 			if (row is 0) and (col is 0)
 				return 0;
 			;;
-			int o: (txSz * MdAv1Tables.Coeff_Base_Ctx_Offset_D2 + (MdAv1M.Min: row 4)) * MdAv1Tables.Coeff_Base_Ctx_Offset_D3 + (MdAv1M.Min: col 4);
+			int r4: row;
+			if r4 > 4
+				r4 is 4;
+			;;
+			int c4: col;
+			if c4 > 4
+				c4 is 4;
+			;;
+			int o: (txSz * MdAv1Tables.Coeff_Base_Ctx_Offset_D2 + r4) * MdAv1Tables.Coeff_Base_Ctx_Offset_D3 + c4;
 			return ctx + MdAv1Tables.Coeff_Base_Ctx_Offset:(o);
 		;;
 		int along: col;
 		if txClass is MdAv1Tables.TX_CLASS_VERT
 			along is row;
 		;;
-	[end: ctx + MdAv1Tables.Coeff_Base_Pos_Ctx_Offset:((MdAv1M.Min: along 2))]
+		if along > 2
+			along is 2;
+		;;
+	[end: ctx + MdAv1Tables.Coeff_Base_Pos_Ctx_Offset:along]
 
 	[coeff_base_eob: ptr<MdAv1> d: 0; int plane: 0; int txSz: 0; int c: 0; : int]
 		int ctx: (get_coeff_base_ctx: d txSz 0 c 1) - MdAv1Tables.SIG_COEF_CONTEXTS + MdAv1Tables.SIG_COEF_CONTEXTS_EOB;
@@ -1083,14 +1108,25 @@ phi.MdAv1Cdf:Library
 		int mag: 0;
 		int txClass: (get_tx_class: d.PlaneTxType);
 		int base: txClass * MdAv1Tables.Mag_Ref_Offset_With_Tx_Class_D2 * MdAv1Tables.Mag_Ref_Offset_With_Tx_Class_D3;
-		while int idx: 0; idx < 3; idx++;
-			int refRow: row + MdAv1Tables.Mag_Ref_Offset_With_Tx_Class:(base + idx * 2);
-			int refCol: col + MdAv1Tables.Mag_Ref_Offset_With_Tx_Class:(base + idx * 2 + 1);
-			if (refRow >= 0) and (refCol >= 0) and (refRow < txh) and (refCol < (1 << bwl))
-				mag is mag + (MdAv1M.Min: d.Quant:(refRow * txw + refCol) (MdAv1Tables.COEFF_BASE_RANGE + MdAv1Tables.NUM_BASE_LEVELS + 1));
+		# (the offsets are never negative; Min worked out in place)
+		int most: MdAv1Tables.COEFF_BASE_RANGE + MdAv1Tables.NUM_BASE_LEVELS + 1;
+		unsafe
+			while int idx: 0; idx < 3; idx++;
+				int refRow: row + MdAv1Tables.Mag_Ref_Offset_With_Tx_Class:(base + idx * 2);
+				int refCol: col + MdAv1Tables.Mag_Ref_Offset_With_Tx_Class:(base + idx * 2 + 1);
+				if (refRow < txh) and (refCol < (1 << bwl))
+					int v: d.Quant:(refRow * txw + refCol);
+					if v > most
+						v is most;
+					;;
+					mag is mag + v;
+				;;
 			;;
 		;;
-		mag is (MdAv1M.Min: (mag + 1) >> 1 6);
+		mag is (mag + 1) >> 1;
+		if mag > 6
+			mag is 6;
+		;;
 		int ctx: mag + 14;
 		if pos is 0
 			ctx is mag;

@@ -689,6 +689,131 @@ phi.MdAv1Frame:Library
 		;;
 	[end]
 
+	# decode_block's storing of a block's mode info in every 4x4 it covers (bw4 by bh4 at r, c): the
+	# specification's loops, a row at a time (av1syntax's decode_block calls these, by post.py)
+	[StoreModes: ptr<MdAv1> d: 0; int r: 0; int c: 0; int bw4: 0; int bh4: 0; int isCompound: 0;]
+		int ms: d.MiStride;
+		u8 yMode: d.YMode as u8;
+		u8 uvMode: d.UVMode as u8;
+		bln uv: (d.RefFrame:0 is MdAv1Tables.INTRA_FRAME) and (d.HasChroma is not 0);
+		bln inter: d.is_inter is not 0;
+		bln comp: inter and (d.use_intrabc is 0);
+		u8 cgi: d.comp_group_idx as u8;
+		u8 ci: d.compound_idx as u8;
+		i8 rf0: d.RefFrame:0 as i8;
+		i8 rf1: d.RefFrame:1 as i8;
+		u8 f0: d.interp_filter:0 as u8;
+		u8 f1: d.interp_filter:1 as u8;
+		i16 m0: d.Mv:0 as i16;
+		i16 m1: d.Mv:1 as i16;
+		i16 m2: d.Mv:2 as i16;
+		i16 m3: d.Mv:3 as i16;
+		unsafe
+			while int y: 0; y < bh4; y++;
+				int base: (r + y) * ms + c;
+				ptr<u8> ym: d.YModes + base;
+				while int x: 0; x < bw4; x++;
+					ym:x is yMode;
+				;;
+				if uv
+					ptr<u8> um: d.UVModes + base;
+					while int x: 0; x < bw4; x++;
+						um:x is uvMode;
+					;;
+				;;
+				ptr<i8> rf: d.RefFrames + base * 2;
+				while int x: 0; x < bw4; x++;
+					rf:(x * 2) is rf0;
+					rf:(x * 2 + 1) is rf1;
+				;;
+				if inter
+					if comp
+						ptr<u8> g: d.CompGroupIdxs + base;
+						ptr<u8> o: d.CompoundIdxs + base;
+						while int x: 0; x < bw4; x++;
+							g:x is cgi;
+							o:x is ci;
+						;;
+					;;
+					ptr<u8> fl: d.InterpFilters + base * 2;
+					ptr<i16> mv: d.Mvs + base * 8;
+					while int x: 0; x < bw4; x++;
+						fl:(x * 2) is f0;
+						fl:(x * 2 + 1) is f1;
+						mv:(x * 4) is m0;
+						mv:(x * 4 + 1) is m1;
+					;;
+					if isCompound is not 0
+						while int x: 0; x < bw4; x++;
+							mv:(x * 4 + 2) is m2;
+							mv:(x * 4 + 3) is m3;
+						;;
+					;;
+				;;
+			;;
+		;;
+	[end]
+
+	# and what it stores after the block's prediction and residual
+	[StoreInfo: ptr<MdAv1> d: 0; int r: 0; int c: 0; int bw4: 0; int bh4: 0;]
+		int ms: d.MiStride;
+		u8 isInter: d.is_inter as u8;
+		u8 skipMode: d.skip_mode as u8;
+		u8 skip: d.skip as u8;
+		u8 txSize: d.TxSize as u8;
+		u8 miSize: d.MiSize as u8;
+		u8 seg: d.segment_id as u8;
+		u8 palY: d.PaletteSizeY as u8;
+		u8 palUV: d.PaletteSizeUV as u8;
+		i8 lf0: d.DeltaLF:0 as i8;
+		i8 lf1: d.DeltaLF:1 as i8;
+		i8 lf2: d.DeltaLF:2 as i8;
+		i8 lf3: d.DeltaLF:3 as i8;
+		int planeRows: d.MiRowsAlloc * ms;
+		unsafe
+			while int y: 0; y < bh4; y++;
+				int base: (r + y) * ms + c;
+				ptr<u8> a: d.IsInters + base;
+				ptr<u8> b: d.SkipModes + base;
+				ptr<u8> e: d.Skips + base;
+				ptr<u8> t: d.TxSizes + base;
+				ptr<u8> m: d.MiSizes + base;
+				ptr<u8> g: d.SegmentIds + base;
+				ptr<u8> py: d.PaletteSizes + base;
+				ptr<u8> puv: d.PaletteSizes + planeRows + base;
+				while int x: 0; x < bw4; x++;
+					a:x is isInter;
+					b:x is skipMode;
+					e:x is skip;
+					t:x is txSize;
+					m:x is miSize;
+					g:x is seg;
+					py:x is palY;
+					puv:x is palUV;
+				;;
+				if palY > 0 or palUV > 0
+					while int x: 0; x < bw4; x++;
+						ptr<u16> cy: d.PaletteColors + (base + x) * 16;
+						ptr<u16> cu: d.PaletteColors + (planeRows + base + x) * 16;
+						while int i: 0; i < palY; i++;
+							cy:i is d.palette_colors_y:i as u16;
+						;;
+						while int i: 0; i < palUV; i++;
+							cu:i is d.palette_colors_u:i as u16;
+						;;
+					;;
+				;;
+				ptr<i8> lf: d.DeltaLFs + base * 4;
+				while int x: 0; x < bw4; x++;
+					lf:(x * 4) is lf0;
+					lf:(x * 4 + 1) is lf1;
+					lf:(x * 4 + 2) is lf2;
+					lf:(x * 4 + 3) is lf3;
+				;;
+			;;
+		;;
+	[end]
+
 	# 7.18: the frame shown goes to the queue Take takes from (with film grain, a copy of it grained:
 	# the frame itself stays as it is, for the frames that predict from it)
 	[Output: ptr<MdAv1> d: 0;]
