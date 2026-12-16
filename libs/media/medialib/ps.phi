@@ -1,0 +1,826 @@
+# Parametric stereo (ISO/IEC 14496-3, 8.6.4): what makes HE-AAC version 2. The stream is mono; a few
+# bits say, at up to four times a block and in up to 34 bands, how much louder one side is than the
+# other (IID) and how alike they are (ICC). The second signal those are mixed from is the first put
+# through delays and all-pass filters, which sounds as loud and not the same; what starts suddenly is
+# kept out of it. The lowest bands of SBR's bank are split further, as hearing tells low ones apart.
+#
+#   MdPs.New -> ptr<MdPs>
+#   ps.Read: bits end_        the data, in SBR's: whether it's on
+#   ps.Apply: left right      32 samples of 64 bands (pairs; left has 6 samples more, of the low bands)
+#
+# The phase differences (IPD and OPD) some streams add aren't applied, as a baseline decoder's aren't.
+
+use memory.mem;
+use medialib.bits;
+use medialib.sbrtables;
+
+phi.MdPs:Library
+{
+	const int BOOKS: 10;        # in MdSbrTables.book_at: IID in time and frequency, ICC, fine IID
+
+	int bands_of: 10 20 34;
+	int envs_of: 0 1 2 4 1 2 3 4;
+	int links: 3 4 5;           # the all-pass filters' delays
+	f64 iid_db: 2.0 4.0 7.0 10.0 14.0 18.0 25.0;
+	f64 iid_fine: 2.0 4.0 6.0 8.0 10.0 13.0 16.0 19.0 22.0 25.0 30.0 35.0 40.0 45.0 50.0;
+	f64 alike: 1.0 0.937 0.84118 0.60092 0.36764 0.0 -0.589 -1.0;
+
+	# the filters that split a band in 8, 2, 12, 8 and 4: their first 7 of 13 values, the rest the same
+	# backwards
+	f64 split8: 0.00746082949812 0.02270420949825 0.04546865930473 0.07266113929591 0.09885108575264 0.11793710567217 0.125;
+	f64 split2: 0.0 0.01899487526049 0.0 -0.07293139167538 0.0 0.30596630545168 0.5;
+	f64 fine12: 0.04081179924692 0.03812810994926 0.05144908135699 0.06399831151592 0.07428313801106 0.08100347892914 0.08333333333333;
+	f64 fine8: 0.01565675600122 0.03752716391991 0.05417891378782 0.08417044116767 0.10307344158036 0.12222452249753 0.125;
+	f64 fine4: -0.05908211155639 -0.04871498374946 0.0 0.07778723915851 0.16486303567403 0.23279856662996 0.25;
+
+	# what each split band is the middle of, in bands (20 and 34 band streams), in eighths and twelfths
+	f64 centre20: -3.0 -1.0 1.0 3.0 5.0 7.0 10.0 14.0 18.0 22.0;
+	f64 centre34:
+		1.0 3.0 5.0 7.0 9.0 11.0 13.0 15.0 17.0 -5.0 -3.0 -1.0
+		25.5 28.5 7.5 10.5 13.5 16.5 19.5 22.5
+		27.0 33.0 39.0 21.0 51.0 33.0 39.0 45.0 51.0 57.0 63.0 45.0;
+	# and which parameter band it's in
+	int bin20: 1 0 0 1 2 3 4 5 6 7;
+	int bin34: 0 1 2 3 4 5 6 6 7 2 1 0 10 10 4 5 6 7 8 9 10 11 12 9 14 11 12 13 14 15 16 13;
+	# where the whole bands' parameter bands start (from the 8th and the 16th on)
+	int whole20: 3 4 5 6 7 8 9 11 14 18 23 35 64;
+	int whole34: 5 6 7 8 9 10 11 13 15 17 19 21 24 27 30 33 37 41 64;
+
+	bln started: false;
+	ptr<f64> turn20: 0;         # each channel's phase turn: before the links, and at each of the 3: 4 pairs
+	ptr<f64> turn34: 0;         # (split bands, then whole ones from the first that isn't split)
+	ptr<f64> mod8: 0;           # e^(2 pi i / n (q + 1/2) (6 - j)) for q < n and j < 13
+	ptr<f64> mod12: 0;
+	ptr<f64> mod4: 0;
+
+	[New]
+		call Start;
+		ptr<MdPs> p: new MdPs;
+		if p is 0 return p;
+		call Mem.Fill: p as ptr<u8> 0 sizeof MdPs;
+		call p.Clear;
+	[end: p]
+
+	[Start]
+		if started return;
+		started is true;
+		turn20 is new f64[96 * 8];
+		turn34 is new f64[96 * 8];
+		while int i: 0; i < 96; i++;
+			f64 c: 0.0;
+			if i < 10
+				c is centre20:i / 8.0;
+			;;
+			else
+				c is ((i - 10 + 3) as f64) + 0.5;
+			;;
+			call Turns: turn20 + i * 64 c;
+			if i < 32
+				c is centre34:i / 12.0;
+			;;
+			else
+				c is ((i - 32 + 5) as f64) + 0.5;
+			;;
+			call Turns: turn34 + i * 64 c;
+		;;
+		mod8 is (Mod: 8);
+		mod12 is (Mod: 12);
+		mod4 is (Mod: 4);
+	[end]
+
+	[Turns: ptr<f64> t: 0; f64 c: 0.0;]
+		f64 q[4];
+		q:0 is 0.39;
+		q:1 is 0.43;
+		q:2 is 0.75;
+		q:3 is 0.347;
+		while int i: 0; i < 4; i++;
+			f64 a: 3.14159265358979323846 * q:i * c;
+			t:(i * 2) is (Float.Cos: a);
+			t:(i * 2 + 1) is 0.0 - (Float.Sin: a);
+		;;
+	[end]
+
+	[Mod: int n: 0; : ptr<f64>]
+		ptr<f64> t: new f64[n * 26];
+		while int q: 0; q < n; q++;
+			while int j: 0; j < 13; j++;
+				f64 a: 2.0 * 3.14159265358979323846 / (n as f64) * ((q as f64) + 0.5) * ((6 - j) as f64);
+				t:(q * 26 + j * 2) is (Float.Cos: a);
+				t:(q * 26 + j * 2 + 1) is (Float.Sin: a);
+			;;
+		;;
+	[end: t]
+}
+
+struct.MdPs
+{
+	bln on;                     # a header came
+	bln iid_on;
+	bln icc_on;
+	bln ext_on;
+	int iid_mode;
+	int icc_mode;
+	int envs;
+	int edge[6];                # the envelopes' borders, in samples
+	int iid[170];               # [envelope][band 34]
+	int icc[170];
+	int last_iid[34];           # (as coded, 34 bands)
+	int last_icc[34];
+	bln fine;                   # 34 bands, not 20
+	bln now_fine;               # (as the state below is)
+	int splits;                 # how many split bands: 10 or 32
+	int whole;                  # the first band that isn't
+	# what the mix was at the last envelope's end, a parameter band each
+	f64 mix[136];               # [4][34]: left's and right's share of each signal
+	# the sudden: each parameter band's
+	f64 peak[34];
+	f64 power[34];
+	f64 excess[34];
+	# signals, by channel: the split bands, then the whole ones: 96 at most
+	f64 past[130];              # [band 5][13]: the last 6 samples' room, in pairs (see Split)
+	f64 delay[2688];            # [channel 96][14], pairs
+	f64 link[2880];             # [channel 96][link 3][5], pairs
+	int clock;                  # samples so far
+	f64 s[2048];                # [split band 32][sample 32], pairs
+	f64 d[2048];
+	f64 duck[1088];             # [sample 32][parameter band 34]: how much of the second signal's kept
+
+	[Clear]
+		call Mem.Fill: addr mix as ptr<u8> 0 136 * 8;
+		call Mem.Fill: addr peak as ptr<u8> 0 34 * 8;
+		call Mem.Fill: addr power as ptr<u8> 0 34 * 8;
+		call Mem.Fill: addr excess as ptr<u8> 0 34 * 8;
+		call Mem.Fill: addr past as ptr<u8> 0 130 * 8;
+		call Mem.Fill: addr last_iid as ptr<u8> 0 34 * 4;
+		call Mem.Fill: addr last_icc as ptr<u8> 0 34 * 4;
+		while int i: 0; i < 68; i++;
+			mix:i is 1.0;
+		;;
+		call Quiet;
+	[end]
+
+	[Quiet]
+		call Mem.Fill: addr delay as ptr<u8> 0 2688 * 8;
+		call Mem.Fill: addr link as ptr<u8> 0 2880 * 8;
+		clock is 0;
+	[end]
+
+	# ---- the data
+
+	# reads it, to at most end_: false if there's been no header yet
+	[Read: ptr<MdBits> r: 0; int end_: 0; : bln]
+		if (r.Flag)
+			iid_on is (r.Flag);
+			if iid_on
+				iid_mode is (r.Get: 3) as int;
+			;;
+			icc_on is (r.Flag);
+			if icc_on
+				icc_mode is (r.Get: 3) as int;
+			;;
+			ext_on is (r.Flag);
+			on is (iid_mode < 6 and icc_mode < 6);
+		;;
+		if not on
+			envs is 0;
+			return false;
+		;;
+		int class: (r.Get: 1) as int;
+		envs is MdPs.envs_of:(class * 4 + (r.Get: 2) as int);
+		edge:0 is 0;
+		while int e: 1; e <= envs; e++;
+			if class is 1
+				edge:e is (r.Get: 5) as int + 1;
+			;;
+			else
+				edge:e is 32 * e / envs;
+			;;
+		;;
+		if iid_on
+			int book: MdPs.BOOKS;
+			int most: 7;
+			if iid_mode > 2
+				book++ 4;
+				most is 15;
+			;;
+			call Parameters: r addr iid addr last_iid MdPs.bands_of:(iid_mode % 3) book 0 - most most;
+		;;
+		else
+			call Mem.Fill: addr iid as ptr<u8> 0 170 * 4;
+			call Mem.Fill: addr last_iid as ptr<u8> 0 34 * 4;
+		;;
+		if icc_on
+			call Parameters: r addr icc addr last_icc MdPs.bands_of:(icc_mode % 3) MdPs.BOOKS + 2 0 7;
+		;;
+		else
+			call Mem.Fill: addr icc as ptr<u8> 0 170 * 4;
+			call Mem.Fill: addr last_icc as ptr<u8> 0 34 * 4;
+		;;
+		if r.over or (r.Pos) > end_
+			# (damaged: as it was)
+			envs is 0;
+		;;
+	[end: true]
+
+	# each envelope's values, coded from the band below or the envelope before, n of them
+	[Parameters: ptr<MdBits> r: 0; ptr<int> v: 0; ptr<int> last: 0; int n: 0; int book: 0; int least: 0; int most: 0;]
+		while int e: 0; e < envs; e++;
+			bln time: (r.Flag);
+			ptr<int> row: v + e * 34 * 4;
+			int use_: book + 1;
+			if time
+				use_ is book;
+			;;
+			int at_: MdSbrTables.book_at:use_;
+			int prev: 0;
+			while int i: 0; i < n; i++;
+				int node: 0;
+				while node >= 0
+					node is MdSbrTables.tree:(at_ + node * 2 + (r.Get: 1) as int) as int;
+				;;
+				int x: node + 64;
+				if time
+					x is x + last:i;
+				;;
+				else
+					x is x + prev;
+				;;
+				if x < least
+					x is least;
+				;;
+				if x > most
+					x is most;
+				;;
+				row:i is x;
+				last:i is x;
+				prev is x;
+			;;
+		;;
+	[end]
+
+	# n values made 20 or 34
+	[Spread: ptr<int> v: 0; int n: 0; int to_: 0;]
+		if n is 10
+			int i: 19;
+			while i >= 0
+				v:i is v:(i / 2);
+				i--;
+			;;
+		;;
+		if n is 34 or to_ is 20 return;
+		int o[20];
+		while int i: 0; i < 20; i++;
+			o:i is v:i;
+		;;
+		v:0 is o:0;
+		v:1 is (o:0 + o:1) / 2;
+		v:2 is o:1;
+		v:3 is o:2;
+		v:4 is (o:2 + o:3) / 2;
+		v:5 is o:3;
+		v:6 is o:4;
+		v:7 is o:4;
+		v:8 is o:5;
+		v:9 is o:5;
+		v:10 is o:6;
+		v:11 is o:7;
+		v:12 is o:8;
+		v:13 is o:8;
+		v:14 is o:9;
+		v:15 is o:9;
+		v:16 is o:10;
+		v:17 is o:11;
+		v:18 is o:12;
+		v:19 is o:13;
+		while int i: 0; i < 4; i++;
+			v:(20 + i * 2) is o:(14 + i);
+			v:(21 + i * 2) is o:(14 + i);
+		;;
+		while int i: 28; i < 32; i++;
+			v:i is o:18;
+		;;
+		v:32 is o:19;
+		v:33 is o:19;
+	[end]
+
+	# ---- the signal
+
+	# 32 samples of 64 bands: left, mono, made the left; right, the right
+	[Apply: ptr<f64> left: 0; ptr<f64> right: 0;]
+		int n_iid: MdPs.bands_of:(iid_mode % 3);
+		int n_icc: MdPs.bands_of:(icc_mode % 3);
+		fine is ((iid_on and n_iid is 34) or (icc_on and n_icc is 34));
+		int bins: 20;
+		splits is 10;
+		whole is 3;
+		if fine
+			bins is 34;
+			splits is 32;
+			whole is 5;
+		;;
+		# no envelope, or one that stops short: the last values go on
+		if envs is 0
+			envs is 1;
+			edge:0 is 0;
+			edge:1 is 32;
+			while int i: 0; i < 34; i++;
+				iid:i is last_iid:i;
+				icc:i is last_icc:i;
+			;;
+		;;
+		elif edge:envs < 32
+			while int i: 0; i < 34; i++;
+				iid:(envs * 34 + i) is iid:((envs - 1) * 34 + i);
+				icc:(envs * 34 + i) is icc:((envs - 1) * 34 + i);
+			;;
+			envs++;
+			edge:envs is 32;
+		;;
+		while int e: 1; e < envs; e++;
+			if edge:e > 32 - (envs - e)
+				edge:e is 32 - (envs - e);
+			;;
+			if edge:e <= edge:(e - 1)
+				edge:e is edge:(e - 1) + 1;
+			;;
+		;;
+		if fine is not now_fine
+			call Remap;
+			call Quiet;
+			now_fine is fine;
+		;;
+		call Split: left;
+		call Duck: left bins;
+		call Second: left right;
+		call Mix: left right bins;
+		call Join: left addr s;
+		call Join: right addr d;
+		envs is 0;
+	[end]
+
+	# the last mix, in the other number of bands
+	[Remap]
+		while int m: 0; m < 4; m++;
+			ptr<f64> v: (addr mix) + m * 34 * 8;
+			f64 o[34];
+			while int i: 0; i < 34; i++;
+				o:i is v:i;
+			;;
+			if fine
+				int idx[34];
+				while int i: 0; i < 20; i++;
+					idx:i is i;
+				;;
+				call Spread: addr idx 20 34;
+				while int i: 0; i < 34; i++;
+					v:i is o:(idx:i);
+				;;
+				v:1 is (o:0 + o:1) / 2.0;
+				v:4 is (o:2 + o:3) / 2.0;
+			;;
+			else
+				v:0 is (2.0 * o:0 + o:1) / 3.0;
+				v:1 is (o:1 + 2.0 * o:2) / 3.0;
+				v:2 is (2.0 * o:3 + o:4) / 3.0;
+				v:3 is (o:4 + 2.0 * o:5) / 3.0;
+				v:4 is (o:6 + o:7) / 2.0;
+				v:5 is (o:8 + o:9) / 2.0;
+				v:6 is o:10;
+				v:7 is o:11;
+				v:8 is (o:12 + o:13) / 2.0;
+				v:9 is (o:14 + o:15) / 2.0;
+				v:10 is o:16;
+				v:11 is o:17;
+				v:12 is o:18;
+				v:13 is o:19;
+				while int i: 0; i < 4; i++;
+					v:(14 + i) is (o:(20 + i * 2) + o:(21 + i * 2)) / 2.0;
+				;;
+				v:18 is (o:28 + o:29 + o:30 + o:31) / 4.0;
+				v:19 is (o:32 + o:33) / 2.0;
+			;;
+		;;
+	[end]
+
+	# the lowest bands split: each filter has 13 values, so it needs the 6 samples before and after
+	[Split: ptr<f64> left: 0;]
+		f64 run[88];                # 44 samples
+		int at_: 0;
+		unsafe
+			while int b: 0; b < 5; b++;
+				ptr<f64> keep: (addr past) + b * 26 * 8;
+				while int i: 0; i < 12; i++;
+					run:i is keep:i;
+				;;
+				while int i: 0; i < 38; i++;
+					run:(12 + i * 2) is left:(i * 128 + b * 2);
+					run:(12 + i * 2 + 1) is left:(i * 128 + b * 2 + 1);
+				;;
+				# (the 6 before the next block's first)
+				while int i: 0; i < 12; i++;
+					keep:i is run:(64 + i);
+				;;
+				if b >= whole
+					continue;
+				;;
+				int n: 2;
+				ptr<f64> g: addr MdPs.split2;
+				ptr<f64> t: MdPs.mod8;
+				if fine
+					n is 4;
+					g is addr MdPs.fine4;
+					t is MdPs.mod4;
+					if b is 0
+						n is 12;
+						g is addr MdPs.fine12;
+						t is MdPs.mod12;
+					;;
+					elif b is 1
+						n is 8;
+						g is addr MdPs.fine8;
+						t is MdPs.mod8;
+					;;
+				;;
+				elif b is 0
+					n is 8;
+					g is addr MdPs.split8;
+				;;
+				while int q: 0; q < n; q++;
+					ptr<f64> row: (addr s) + (at_ + q) * 512;
+					bln add: false;
+					if not fine
+						if b is 0
+							# (8 made 6: the last two, -3/8 and -1/8 of a band, put first; the third and
+							# fourth, past the filter's edge, with the ones they mirror)
+							int to_: q + 2;
+							if q is 4
+								to_ is 5;
+								add is true;
+							;;
+							elif q is 5
+								to_ is 4;
+								add is true;
+							;;
+							elif q > 5
+								to_ is q - 6;
+							;;
+							row is (addr s) + to_ * 512;
+						;;
+						elif b is 1
+							# (its two the other way round, as odd bands run backwards)
+							row is (addr s) + (at_ + 1 - q) * 512;
+						;;
+					;;
+					while int i: 0; i < 32; i++;
+						f64 re: 0.0;
+						f64 im: 0.0;
+						ptr<f64> x: (addr run) + i * 16;
+						while int j: 0; j < 13; j++;
+							f64 w: 0.0;
+							if j < 7
+								w is g:j;
+							;;
+							else
+								w is g:(12 - j);
+							;;
+							f64 xr: x:(j * 2) * w;
+							f64 xi: x:(j * 2 + 1) * w;
+							if n is 2
+								if q is 1 and (j & 1) is 1
+									xr is 0.0 - xr;
+									xi is 0.0 - xi;
+								;;
+								re is re + xr;
+								im is im + xi;
+							;;
+							else
+								f64 c: t:(q * 26 + j * 2);
+								f64 k: t:(q * 26 + j * 2 + 1);
+								re is re + xr * c - xi * k;
+								im is im + xr * k + xi * c;
+							;;
+						;;
+						if add
+							row:(i * 2) is row:(i * 2) + re;
+							row:(i * 2 + 1) is row:(i * 2 + 1) + im;
+						;;
+						else
+							row:(i * 2) is re;
+							row:(i * 2 + 1) is im;
+						;;
+					;;
+				;;
+				if n is 8 and not fine
+					at_++ 6;
+				;;
+				else
+					at_++ n;
+				;;
+			;;
+		;;
+	[end]
+
+	[Join: ptr<f64> bands: 0; ptr<f64> parts: 0;]
+		unsafe
+			int at_: 0;
+			while int b: 0; b < whole; b++;
+				int n: 2;
+				if fine
+					n is 4;
+					if b is 0
+						n is 12;
+					;;
+					elif b is 1
+						n is 8;
+					;;
+				;;
+				elif b is 0
+					n is 6;
+				;;
+				while int i: 0; i < 32; i++;
+					f64 re: 0.0;
+					f64 im: 0.0;
+					while int q: at_; q < at_ + n; q++;
+						re is re + parts:(q * 64 + i * 2);
+						im is im + parts:(q * 64 + i * 2 + 1);
+					;;
+					bands:(i * 128 + b * 2) is re;
+					bands:(i * 128 + b * 2 + 1) is im;
+				;;
+				at_++ n;
+			;;
+		;;
+	[end]
+
+	# a channel's parameter band
+	[Bin: int ch: 0; : int]
+		if fine
+			if ch < 32 return MdPs.bin34:ch;
+			int b: ch - 32 + 5;
+			int k: 0;
+			while b >= MdPs.whole34:(k + 1)
+				k++;
+			;;
+			return 16 + k;
+		;;
+		if ch < 10 return MdPs.bin20:ch;
+		int b: ch - 10 + 3;
+		int k: 0;
+		while b >= MdPs.whole20:(k + 1)
+			k++;
+		;;
+	[end: 8 + k]
+
+	# how much each parameter band falls from a peak: what the second signal's turned down by
+	[Duck: ptr<f64> left: 0; int bins: 0;]
+		unsafe
+			call Mem.Fill: addr duck as ptr<u8> 0 1088 * 8;
+			while int ch: 0; ch < splits + 64 - whole; ch++;
+				int k: (Bin: ch);
+				ptr<f64> x: 0;
+				int hop: 2;
+				if ch < splits
+					x is (addr s) + ch * 512;
+				;;
+				else
+					x is left + (ch - splits + whole) * 16;
+					hop is 128;
+				;;
+				while int i: 0; i < 32; i++;
+					f64 re: x:(i * hop);
+					f64 im: x:(i * hop + 1);
+					duck:(i * 34 + k) is duck:(i * 34 + k) + re * re + im * im;
+				;;
+			;;
+			while int k: 0; k < bins; k++;
+				while int i: 0; i < 32; i++;
+					f64 p: duck:(i * 34 + k);
+					f64 pk: peak:k * 0.76592833836465;
+					if pk < p
+						pk is p;
+					;;
+					peak:k is pk;
+					f64 ab: excess:k + 0.25 * (pk - p - excess:k);
+					excess:k is ab;
+					f64 pw: power:k + 0.25 * (p - power:k);
+					power:k is pw;
+					f64 g: 1.0;
+					if 1.5 * ab > pw
+						g is pw / (1.5 * ab);
+					;;
+					duck:(i * 34 + k) is g;
+				;;
+			;;
+		;;
+	[end]
+
+	# the second signal: each channel delayed, and to the 23rd band through three all-pass filters
+	[Second: ptr<f64> left: 0; ptr<f64> right: 0;]
+		ptr<f64> turns: MdPs.turn20;
+		if fine
+			turns is MdPs.turn34;
+		;;
+		unsafe
+			while int ch: 0; ch < splits + 64 - whole; ch++;
+				int k: (Bin: ch);
+				ptr<f64> x: 0;
+				ptr<f64> y: 0;
+				int hop: 2;
+				int band: 0;
+				f64 slope: 1.0;
+				if ch < splits
+					x is (addr s) + ch * 512;
+					y is (addr d) + ch * 512;
+				;;
+				else
+					band is ch - splits + whole;
+					x is left + band * 16;
+					y is right + band * 16;
+					hop is 128;
+					if band > whole
+						slope is 1.0 - 0.05 * ((band - whole) as f64);
+						if slope < 0.0
+							slope is 0.0;
+						;;
+					;;
+				;;
+				ptr<f64> dl: (addr delay) + ch * 28 * 8;
+				if band >= 23
+					# the high ones: only delayed
+					int by: 14;
+					if band >= 35
+						by is 1;
+					;;
+					while int i: 0; i < 32; i++;
+						int q: (clock + i) % by * 2;
+						f64 g: duck:(i * 34 + k);
+						f64 re: dl:q;
+						f64 im: dl:(q + 1);
+						dl:q is x:(i * hop);
+						dl:(q + 1) is x:(i * hop + 1);
+						y:(i * hop) is re * g;
+						y:(i * hop + 1) is im * g;
+					;;
+					continue;
+				;;
+				ptr<f64> t: turns + ch * 64;
+				ptr<f64> ln: (addr link) + ch * 30 * 8;
+				f64 g0: 0.65143905753106 * slope;
+				f64 g1: 0.56471812200776 * slope;
+				f64 g2: 0.48954165955695 * slope;
+				while int i: 0; i < 32; i++;
+					int now: clock + i;
+					int q: (now & 1) * 2;
+					f64 ar: dl:q;
+					f64 ai: dl:(q + 1);
+					dl:q is x:(i * hop);
+					dl:(q + 1) is x:(i * hop + 1);
+					f64 re: ar * t:0 - ai * t:1;
+					f64 im: ar * t:1 + ai * t:0;
+					while int m: 0; m < 3; m++;
+						f64 gm: g0;
+						if m is 1
+							gm is g1;
+						;;
+						elif m is 2
+							gm is g2;
+						;;
+						ptr<f64> o: ln + (m * 10 + now % (3 + m) * 2) * 8;
+						f64 cr: t:(m * 2 + 2);
+						f64 ci: t:(m * 2 + 3);
+						f64 br: o:0 * cr - o:1 * ci - gm * re;
+						f64 bi: o:0 * ci + o:1 * cr - gm * im;
+						o:0 is re + gm * br;
+						o:1 is im + gm * bi;
+						re is br;
+						im is bi;
+					;;
+					f64 g: duck:(i * 34 + k);
+					y:(i * hop) is re * g;
+					y:(i * hop + 1) is im * g;
+				;;
+			;;
+		;;
+		clock is clock + 32;
+		if clock >= 840 * 32
+			clock is clock - 840 * 32;          # (a whole number of every delay's turns)
+		;;
+	[end]
+
+	# the two mixed as each envelope says, sliding from the one before
+	[Mix: ptr<f64> left: 0; ptr<f64> right: 0; int bins: 0;]
+		int n_iid: MdPs.bands_of:(iid_mode % 3);
+		int n_icc: MdPs.bands_of:(icc_mode % 3);
+		f64 next_[136];
+		f64 half_pi: 1.57079632679489661923;
+		while int e: 0; e < envs; e++;
+			ptr<int> vi: (addr iid) + e * 34 * 4;
+			ptr<int> vc: (addr icc) + e * 34 * 4;
+			call Spread: vi n_iid bins;
+			call Spread: vc n_icc bins;
+			while int k: 0; k < bins; k++;
+				int i: vi:k;
+				f64 db: 0.0;
+				int size: i;
+				if size < 0
+					size is 0 - size;
+				;;
+				if size > 0
+					if iid_mode > 2
+						db is MdPs.iid_fine:(size - 1);
+					;;
+					else
+						db is MdPs.iid_db:(size - 1);
+					;;
+				;;
+				if i < 0
+					db is 0.0 - db;
+				;;
+				f64 c: (Float.Pow: 10.0 db / 20.0);
+				f64 rho: MdPs.alike:(vc:k);
+				f64 h11: 0.0;
+				f64 h12: 0.0;
+				f64 h21: 0.0;
+				f64 h22: 0.0;
+				if icc_mode < 3
+					f64 cr: (Float.Sqrt: 2.0 / (1.0 + c * c));
+					f64 cl: c * cr;
+					f64 al: 0.5 * (Float.Acos: rho);
+					f64 be: al * (cr - cl) / 1.41421356237309504880;
+					h11 is cl * (Float.Cos: be + al);
+					h12 is cr * (Float.Cos: be - al);
+					h21 is cl * (Float.Sin: be + al);
+					h22 is cr * (Float.Sin: be - al);
+				;;
+				else
+					if rho < 0.05
+						rho is 0.05;
+					;;
+					f64 al: 0.5 * (Float.Atan2: 2.0 * c * rho c * c - 1.0);
+					f64 mu: c + 1.0 / c;
+					mu is 1.0 + (4.0 * rho * rho - 4.0) / (mu * mu);
+					if mu < 0.0
+						mu is 0.0;
+					;;
+					f64 sq: (Float.Sqrt: mu);
+					f64 ga: (Float.Atan: (Float.Sqrt: (1.0 - sq) / (1.0 + sq)));
+					f64 two: 1.41421356237309504880;
+					h11 is two * (Float.Cos: al) * (Float.Cos: ga);
+					h12 is two * (Float.Sin: al) * (Float.Cos: ga);
+					h21 is 0.0 - two * (Float.Sin: al) * (Float.Sin: ga);
+					h22 is two * (Float.Cos: al) * (Float.Sin: ga);
+				;;
+				next_:k is h11;
+				next_:(34 + k) is h12;
+				next_:(68 + k) is h21;
+				next_:(102 + k) is h22;
+			;;
+			int from: edge:e;
+			int until_: edge:(e + 1);
+			f64 size: (until_ - from) as f64;
+			unsafe
+				while int ch: 0; ch < splits + 64 - whole; ch++;
+					int k: (Bin: ch);
+					ptr<f64> x: 0;
+					ptr<f64> y: 0;
+					int hop: 2;
+					if ch < splits
+						x is (addr s) + ch * 512;
+						y is (addr d) + ch * 512;
+					;;
+					else
+						x is left + (ch - splits + whole) * 16;
+						y is right + (ch - splits + whole) * 16;
+						hop is 128;
+					;;
+					f64 a: mix:k;
+					f64 b: mix:(34 + k);
+					f64 c: mix:(68 + k);
+					f64 f: mix:(102 + k);
+					f64 da: (next_:k - a) / size;
+					f64 db: (next_:(34 + k) - b) / size;
+					f64 dc: (next_:(68 + k) - c) / size;
+					f64 df: (next_:(102 + k) - f) / size;
+					while int i: from; i < until_; i++;
+						a is a + da;
+						b is b + db;
+						c is c + dc;
+						f is f + df;
+						f64 sr: x:(i * hop);
+						f64 si: x:(i * hop + 1);
+						f64 tr: y:(i * hop);
+						f64 ti: y:(i * hop + 1);
+						x:(i * hop) is a * sr + c * tr;
+						x:(i * hop + 1) is a * si + c * ti;
+						y:(i * hop) is b * sr + f * tr;
+						y:(i * hop + 1) is b * si + f * ti;
+					;;
+				;;
+			;;
+			while int i: 0; i < 136; i++;
+				mix:i is next_:i;
+			;;
+		;;
+	[end]
+}

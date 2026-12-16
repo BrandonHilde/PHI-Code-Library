@@ -50,6 +50,7 @@ struct.MdMedia
 	i64 skip;
 	i64 total;              # samples there are, all told, after skipping; -1 if not known
 	i64 lead;               # how many the file has before its first (what skip began as)
+	bln a_exact;            # (those are counted at the rate that comes out: iTunes's note)
 	i64 given;              # samples given since the start (or since a seek)
 	ptr<u8> a_priv;         # the sound's codec data from the container (Vorbis's headers, say), in data
 	u32 a_priv_len;
@@ -257,6 +258,10 @@ struct.MdMedia
 
 	[DecodeAac: ptr<MdPacket> p: 0;]
 		if aac is 0 return 0;
+		if p.flags is not 0
+			# (a stream whose every frame says how many channels it has)
+			call aac.Now: p.flags as int - 1;
+		;;
 		int n: (aac.Decode: (Bytes: p) p.size as int);
 		if n <= 0 return 0;
 		call Mem.Copy: addr pcm as ptr<u8> (addr aac.pcm) as ptr<u8> (n * 4) as u32;
@@ -407,6 +412,17 @@ struct.MdMedia
 				from is 0;
 			;;
 		;;
+		if codec is MdMedia.CODEC_AAC and aac is not 0
+			call aac.Reset;
+			if aac.sbr > 0
+				# (SBR's numbers go on from the block before's, until one starts again)
+				int back: 7;
+				while back > 0 and from > 1
+					from--;
+					back--;
+				;;
+			;;
+		;;
 		if (codec is MdMedia.CODEC_AAC or codec is MdMedia.CODEC_AC3 or codec is MdMedia.CODEC_EAC3) and from > 0
 			# (each packet's start is mixed with the end of the one before)
 			from--;
@@ -507,6 +523,7 @@ phi.MdMedia:Library
 	const int CODEC_ALAC: 7;
 	const int CODEC_AC3: 9;
 	const int CODEC_EAC3: 10;
+	const int CODEC_LATM: 11;   # (AAC as DVB wraps it: only until its container's read)
 	const int CODEC_MP2: 8;     # (and MP1: MPEG audio's Layers I and II)
 	const int CODEC_VP8: 20;
 	const int CODEC_VP9: 21;
@@ -524,7 +541,7 @@ phi.MdMedia:Library
 	# whether medialib decodes a codec (a container's track of one it doesn't is passed over)
 	[Decodes: int codec: 0;]
 		if any_codec return codec is not CODEC_NONE;
-	[end: codec is CODEC_MP3 or codec is CODEC_PCM or codec is CODEC_VP8 or codec is CODEC_VORBIS or codec is CODEC_AAC or codec is CODEC_H264 or codec is CODEC_OPUS or codec is CODEC_AV1 or codec is CODEC_FLAC or codec is CODEC_ALAC or codec is CODEC_MP2 or codec is CODEC_AC3 or codec is CODEC_EAC3]
+	[end: codec is CODEC_MP3 or codec is CODEC_PCM or codec is CODEC_VP8 or codec is CODEC_VORBIS or codec is CODEC_AAC or codec is CODEC_H264 or codec is CODEC_OPUS or codec is CODEC_AV1 or codec is CODEC_FLAC or codec is CODEC_ALAC or codec is CODEC_MP2 or codec is CODEC_AC3 or codec is CODEC_EAC3 or codec is CODEC_LATM]
 
 	# Vorbis's three headers, Xiph-laced as Matroska and MP4 keep them (a count less one, then all
 	# but the last's sizes as runs of 255 and the rest): a decoder set up from them, or 0
@@ -576,8 +593,7 @@ phi.MdMedia:Library
 				m.has_audio is false;
 			;;
 			else
-				m.rate is m.aac.rate;
-				m.channels is m.aac.channels;
+				call AacRate: m;
 			;;
 		;;
 		if m.has_audio and m.codec is CODEC_VORBIS and m.vorbis is 0
@@ -618,6 +634,29 @@ phi.MdMedia:Library
 			m.quiet is m.a_start_us * m.rate as i64 / 1000000;
 		;;
 	[end: m]
+
+	# AAC's rate and channels, which only its first blocks may say (MdAac.Sniff), and what the container
+	# counts in samples made the same rate's: HE-AAC's comes out at twice the rate its core has, and an
+	# MP4 may give either
+	[AacRate: ptr<MdMedia> m: 0;]
+		while u32 k: 0; k < 4 and k < m.packet_count; k++;
+			ptr<MdPacket> p: m.packets + k * sizeof MdPacket;
+			if p.flags is 0 or p.flags as int - 1 is m.aac.layout
+				call m.aac.Sniff: (m.Bytes: p) p.size as int;
+			;;
+		;;
+		i64 to_: m.aac.rate as i64;
+		if m.rate > 0 and m.rate is not m.aac.rate and not m.a_exact
+			i64 from: m.rate as i64;
+			m.skip is m.skip * to_ / from;
+			m.lead is m.lead * to_ / from;
+			if m.total > 0
+				m.total is m.total * to_ / from;
+			;;
+		;;
+		m.rate is m.aac.rate;
+		m.channels is m.aac.channels;
+	[end]
 
 	# Opus's decoder, from the header the container keeps (WebM's OpusHead, MP4's dOps; Ogg's made
 	# it already), and its packets' times worked out from their lengths: from the start of what's
@@ -739,6 +778,9 @@ phi.MdMedia:Library
 			ok is true;
 		;;
 		elif (MdEs.OpenSound: m CODEC_AAC (Id3: data length))
+			ok is true;
+		;;
+		elif length > 4 and (MdLatm.Size: data length) > 3 and (MdEs.OpenSound: m CODEC_LATM 0)
 			ok is true;
 		;;
 		else

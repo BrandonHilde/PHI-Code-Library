@@ -28,7 +28,7 @@ os.makedirs(tmp, exist_ok=True)
 LETTERS = {'mono': 'M', 'stereo': 'LR', '3.0': 'LRC', '3.0(back)': 'LRc', '2.1': 'LRE', '4.0': 'LRCc', 'quad': 'LRlr',
            'quad(side)': 'LRlr', '5.0': 'LRClr', '5.0(side)': 'LRClr', '5.1': 'LRCElr', '5.1(side)': 'LRCElr',
            '6.1': 'LRCEclr', '6.1(back)': 'LRCElrc', '7.1': 'LRCElrlr', '7.1(wide)': 'LRCElrLR', '3.1': 'LRCE',
-           '4.1': 'LRCEc'}
+           '4.1': 'LRCEc', '6 channels (FL+FR+FC+LFE+FLC+FRC)': 'LRCELR'}
 FF_LAYOUT = {1: 'mono', 2: 'stereo', 3: '3.0', 4: 'quad', 5: '5.0', 6: '5.1', 7: '6.1', 8: '7.1'}
 
 
@@ -106,9 +106,15 @@ def reference(path, args=()):
     channels = int(probe(path, 'channels'))
     letters = LETTERS.get(probe(path, 'channel_layout')) or LETTERS[FF_LAYOUT[channels]]
     out = os.path.join(tmp, 'ref.raw')
+    w = shares(letters)
+    if probe(path, 'codec_name') == 'aac' and channels > 2:
+        # (its channels can go past full scale, and only the mix is cut to it: so ffmpeg's uncut ones)
+        ff(*args, '-i', path, '-map', '0:a:0', '-f', 'f32le', out)
+        x = np.fromfile(out, '<f4').reshape(-1, channels).astype(np.float64) * 32768
+        mix = np.stack([sum(x[:, c] * w[c][s] for c in range(channels)) / 16384 for s in (0, 1)], 1)
+        return np.clip(np.rint(mix), -32768, 32767).astype(np.int64)
     ff(*args, '-i', path, '-map', '0:a:0', '-f', 's32le', out)
     x = np.fromfile(out, '<i4').reshape(-1, channels).astype(np.int64) >> 16
-    w = shares(letters)
     return np.stack([sum(x[:, c] * w[c][s] for c in range(channels)) >> 14 for s in (0, 1)], 1)
 
 
@@ -253,6 +259,9 @@ def aac():
         cases.append(('%d.%d.m4a' % (rate, ch), rate, ch, ['-c:a', 'aac', '-b:a', '%dk' % kbps, '-aac_pns', '0']))
     for ext in ('aac', 'mka', 'ts', 'mov'):
         cases.append(('in.%s' % ext, 48000, 2, ['-c:a', 'aac', '-b:a', '128k', '-aac_pns', '0']))
+    for ch in (3, 4, 5, 6, 8):           # (not 7: ffmpeg's encoder writes its LFE as a channel like the others)
+        for ext in ('m4a', 'aac'):
+            cases.append(('ch%d.%s' % (ch, ext), 48000, ch, ['-c:a', 'aac', '-b:a', '%dk' % (64 * ch), '-aac_pns', '0']))
     return 60.0, cases
 
 

@@ -1,0 +1,1575 @@
+# Spectral band replication (ISO/IEC 14496-3, 4.6.18): what makes AAC HE-AAC. The AAC stream inside
+# holds only the low frequencies, at half the sample rate; SBR's few bits in each block's fill element
+# say how to make the high ones from them. It runs on 64 bands (a QMF bank): the core's 32 bands are
+# copied up in patches, flattened by a filter that takes their tones out, given the energies the
+# stream says (its envelopes, so many times and bands), and noise and single tones added where it says.
+#
+#   MdSbr.New: twice the core's rate, whether the output stays at the core's -> ptr<MdSbr>
+#   s.Read: bits bytes crc pair           a block's SBR data
+#   s.Run: channel in out                 1024 samples of the core -> 2048 at twice the rate
+#
+# One MdSbr is one channel element, mono or a pair. With parametric stereo (MdPs) in its data, a mono
+# one gives two channels: s.stereo says, and s.Run2 gives the second. Samples in and out are 16-bit
+# full scale times 32, as MdAac's are.
+#
+# In floating point (f64), unlike medialib's other decoders: an envelope's energies span more than
+# 64-bit whole numbers hold comfortably, and every gain is a quotient and a square root.
+
+use memory.mem;
+use medialib.bits;
+use medialib.sbrtables;
+use medialib.ps;
+
+phi.MdSbr:Library
+{
+	const f64 PI: 3.14159265358979323846;
+
+	# Huffman codebooks, as MdSbrTables.book_at has them: an envelope's at time, then at frequency
+	const int ENV15: 0;         # 1.5 dB steps
+	const int BAL15: 2;         # a pair's balance, coded as such
+	const int ENV30: 4;         # 3 dB
+	const int BAL30: 6;
+	const int NOISE: 8;
+	const int NOISE_BAL: 9;
+
+	# where the high band may start, from the lowest start: a row for output rates to 16000, 22050,
+	# 24000, 32000, 64000 and above
+	int start_offset:
+		-8 -7 -6 -5 -4 -3 -2 -1 0 1 2 3 4 5 6 7
+		-5 -4 -3 -2 -1 0 1 2 3 4 5 6 7 9 11 13
+		-5 -3 -2 -1 0 1 2 3 4 5 6 7 9 11 13 16
+		-6 -4 -2 -1 0 1 2 3 4 5 6 7 9 11 13 16
+		-4 -2 -1 0 1 2 3 4 5 6 7 9 11 13 16 20
+		-2 -1 0 1 2 3 4 5 6 7 9 11 13 16 20 24;
+
+	f64 smooth: 0.33333333333333 0.30150283239582 0.21816949906249 0.11516383427084 0.03183050093751;
+	f64 limits: 0.70794578438414 1.0 1.41253754462275 10000000000.0;
+	f64 per_octave: 0.0 1.2 2.0 3.0;
+
+	bln started: false;
+	ptr<f64> window: 0;         # the prototype filter, 640
+	ptr<f64> turn: 0;           # e^(2 pi i k / 128), 64 pairs
+	ptr<f64> ana_pre: 0;        # e^(pi i n / 64), 64 pairs
+	ptr<f64> ana_post: 0;       # 2 e^(-pi i (2k + 1) / 256), 32 pairs
+	ptr<f64> syn_pre: 0;        # e^(-pi i 255 k / 128), 64 pairs
+	ptr<f64> syn_post: 0;       # e^(pi i (n - 127.5) / 128) / 64, 128 pairs
+	ptr<f64> half_pre: 0;       # the same for 32 bands out
+	ptr<f64> half_post: 0;
+	ptr<f64> noise: 0;          # 512 pairs
+	ptr<f64> root: 0;           # 2^((i - 256) / 2) for i < 512
+
+	[New: int rate_: 0; bln half_: false; : ptr<MdSbr>]
+		call Start;
+		ptr<MdSbr> s: new MdSbr;
+		if s is 0 return s;
+		call Mem.Fill: s as ptr<u8> 0 sizeof MdSbr;
+		s.rate is rate_;
+		s.half is half_;
+		s.a is new MdSbrChannel;
+		s.b is new MdSbrChannel;
+		s.x is new f64[38 * 128];
+		if s.a is 0 or s.b is 0 or s.x is 0
+			call Free: s;
+			return 0 as ptr<MdSbr>;
+		;;
+		call s.Reset;
+	[end: s]
+
+	[Free: ptr<MdSbr> s: 0;]
+		if s is 0 return;
+		if s.a is not 0
+			free s.a;
+		;;
+		if s.b is not 0
+			free s.b;
+		;;
+		if s.x is not 0
+			free s.x;
+		;;
+		if s.x2 is not 0
+			free s.x2;
+		;;
+		if s.right_v is not 0
+			free s.right_v;
+		;;
+		if s.ps is not 0
+			free s.ps;
+		;;
+		free s;
+	[end]
+
+	[Start]
+		if started return;
+		started is true;
+		window is new f64[640];
+		while int i: 0; i < 640; i++;
+			window:i is (MdSbrTables.window:i as f64) / 2147483648.0;
+		;;
+		noise is new f64[1024];
+		while int i: 0; i < 1024; i++;
+			noise:i is (MdSbrTables.noise:i as f64) / 32768.0;
+		;;
+		root is new f64[512];
+		while int i: 0; i < 512; i++;
+			root:i is (Float.Pow: 2.0 ((i as f64) - 256.0) / 2.0);
+		;;
+		turn is (Turns: 64 0.0 2.0 / 128.0 1.0);
+		ana_pre is (Turns: 64 0.0 1.0 / 64.0 1.0);
+		ana_post is (Turns: 32 0.0 - 1.0 / 256.0 0.0 - 2.0 / 256.0 2.0);
+		syn_pre is (Turns: 64 0.0 0.0 - 255.0 / 128.0 1.0);
+		syn_post is (Turns: 128 0.0 - 127.5 / 128.0 1.0 / 128.0 1.0 / 64.0);
+		half_pre is (Turns: 32 0.0 0.0 - 127.5 / 64.0 1.0);
+		half_post is (Turns: 64 0.0 - 63.75 / 64.0 1.0 / 64.0 1.0 / 64.0);
+	[end]
+
+	# n pairs: size e^(pi i (from + k step))
+	[Turns: int n: 0; f64 from: 0.0; f64 step: 0.0; f64 size: 0.0; : ptr<f64>]
+		ptr<f64> t: new f64[n * 2];
+		while int k: 0; k < n; k++;
+			f64 a: PI * (from + (k as f64) * step);
+			t:(k * 2) is size * (Float.Cos: a);
+			t:(k * 2 + 1) is size * (Float.Sin: a);
+		;;
+	[end: t]
+
+	# the sum over n of x(n) e^(2 pi i k n / size), in place: size 64 or 128
+	[Fft: ptr<f64> x: 0; int size: 0;]
+		unsafe
+			int j: 0;
+			while int i: 1; i < size; i++;
+				int bit: size >> 1;
+				while (j & bit) is not 0
+					j is j ^ bit;
+					bit is bit >> 1;
+				;;
+				j is j | bit;
+				if i < j
+					f64 tr: x:(i * 2);
+					f64 ti: x:(i * 2 + 1);
+					x:(i * 2) is x:(j * 2);
+					x:(i * 2 + 1) is x:(j * 2 + 1);
+					x:(j * 2) is tr;
+					x:(j * 2 + 1) is ti;
+				;;
+			;;
+			int half: 1;
+			int stride: 64;
+			while half < size
+				while int k: 0; k < half; k++;
+					f64 wr: turn:(k * stride * 2);
+					f64 wi: turn:(k * stride * 2 + 1);
+					int a: k;
+					while a < size
+						int b: a + half;
+						f64 br: x:(b * 2);
+						f64 bi: x:(b * 2 + 1);
+						f64 pr: br * wr - bi * wi;
+						f64 pi_: br * wi + bi * wr;
+						f64 ar: x:(a * 2);
+						f64 ai: x:(a * 2 + 1);
+						x:(a * 2) is ar + pr;
+						x:(a * 2 + 1) is ai + pi_;
+						x:(b * 2) is ar - pr;
+						x:(b * 2 + 1) is ai - pi_;
+						a++ half * 2;
+					;;
+				;;
+				half is half * 2;
+				stride is stride >> 1;
+			;;
+		;;
+	[end]
+
+	[Sort: ptr<int> v: 0; int n: 0;]
+		while int i: 1; i < n; i++;
+			int x: v:i;
+			int j: i - 1;
+			while j >= 0
+				if v:j <= x
+					break;
+				;;
+				v:(j + 1) is v:j;
+				j--;
+			;;
+			v:(j + 1) is x;
+		;;
+	[end]
+
+	[Nearest: f64 x: 0.0; : int]
+	[end: (Float.Floor: x + 0.5) as int]
+
+	# 2^(half / 2)
+	[Power: int half: 0; : f64]
+		int i: half + 256;
+		if i < 0
+			i is 0;
+		;;
+		if i > 511
+			i is 511;
+		;;
+	[end: root:i]
+}
+
+# One channel's SBR
+struct.MdSbrChannel
+{
+	# this block's data
+	int envs;                   # 0: no data
+	int t_env[6];               # the envelopes' borders, in slots of two QMF samples
+	int res[5];                 # each one's bands: 0 the low resolution's, 1 the high's
+	int noises;
+	int t_noise[3];
+	int attack;                 # the envelope a transient starts, or -1
+	bln amp30;                  # (3 dB steps)
+	int class;                  # (how its borders were coded)
+	int dt_env[5];
+	int dt_noise[2];
+	int invf[5];
+	int env[240];               # [envelope][band]
+	int floor_[10];             # [noise floor][band]
+	u8 tones[48];               # a tone in a (high resolution) band
+	# dequantized
+	f64 level[240];
+	f64 hiss[10];
+	# what the next block goes on from
+	int last_env[48];           # (by high resolution band)
+	int last_floor[5];
+	int last_invf[5];
+	f64 chirp[5];
+	u8 last_tones[64];          # tones in the last envelope, by QMF band
+	bln last_short;             # the last block's transient was at its end: the first envelope here is its
+	int tail;                   # how many samples of y past the 32nd are the next block's
+	int noise_at;
+	int tone_at;
+	bln fresh;                  # nothing to smooth with
+	f64 gains[192];             # the last 4 samples' gains and noise levels
+	f64 hisses[192];
+	# signals
+	f64 core[1312];             # the bank's last 288 samples, and 1024 new
+	f64 low[2560];              # [band 32][sample 40]: 8 old, 32 new, in pairs
+	f64 high[5376];             # [sample 42][band 64]: made and adjusted, in pairs
+	f64 old[1280];              # (the last block's past its 32nd: 10)
+	f64 out_v[5376];            # the synthesis bank's
+}
+
+struct.MdSbr
+{
+	int rate;                   # twice the core's
+	bln half;                   # the output at the core's rate: only 32 bands of it made
+	bln ready;                  # a header came, and its bands make sense
+	bln got;                    # this block had data
+	bln pair;
+	bln coupled;
+	# the header
+	int amp;
+	int start_band;
+	int stop_band;
+	int xover;
+	int freq_scale;
+	int alter;
+	int noise_bands;
+	int lim_bands;
+	int lim_gains;
+	int interpolate;
+	int smoothing;
+	bln reset;                  # (bands changed in this block)
+	# the bands
+	int k0;
+	int kx;
+	int top;                    # (kx + M)
+	int last_kx;
+	int last_top;
+	int masters;
+	int master[65];
+	int n_high;
+	int f_high[65];
+	int n_low;
+	int f_low[65];
+	int n_noise;
+	int f_noise[6];
+	int patches;
+	int patch_at[8];            # the first band copied
+	int patch_n[8];
+	int n_lim;
+	int f_lim[48];
+	ptr<MdSbrChannel> a;
+	ptr<MdSbrChannel> b;
+	ptr<MdPs> ps;
+	bln stereo;                 # parametric stereo's on
+	ptr<f64> x;                 # [sample 38][band 64] pairs, for the synthesis bank
+	ptr<f64> x2;                # (and the right, with parametric stereo)
+	ptr<f64> right_v;           # (its bank)
+	f64 alpha[128];             # [band 32][2] pairs: the filters that flatten
+	f64 fft[256];
+
+	# forgets what came before (after a seek), but for the header
+	[Reset]
+		call Mem.Fill: a as ptr<u8> 0 sizeof MdSbrChannel;
+		call Mem.Fill: b as ptr<u8> 0 sizeof MdSbrChannel;
+		a.fresh is true;
+		b.fresh is true;
+		last_kx is 32;
+		last_top is 32;
+		got is false;
+		if right_v is not 0
+			call Mem.Fill: right_v as ptr<u8> 0 5376 * 8;
+		;;
+		if ps is not 0
+			call ps.Clear;
+		;;
+	[end]
+
+	# ---- the data
+
+	# a fill element's, after its type: n bits
+	[Read: ptr<MdBits> r: 0; int n: 0; bln crc: false; bln two: false;]
+		int from: (r.Pos);
+		got is false;
+		if crc
+			call r.Skip: 10;
+		;;
+		if (r.Flag)
+			call Header: r;
+		;;
+		if not ready return;
+		pair is two;
+		bln good: true;
+		if call good is Data: r from + n throws err
+			good is false;
+		;;
+		if r.over or (r.Pos) > from + n
+			good is false;
+		;;
+		got is good;
+	[end]
+
+	[Header: ptr<MdBits> r: 0;]
+		int o_start: start_band;
+		int o_stop: stop_band;
+		int o_xover: xover;
+		int o_scale: freq_scale;
+		int o_alter: alter;
+		int o_noise: noise_bands;
+		amp is (r.Get: 1) as int;
+		start_band is (r.Get: 4) as int;
+		stop_band is (r.Get: 4) as int;
+		xover is (r.Get: 3) as int;
+		call r.Skip: 2;
+		bln extra1: (r.Flag);
+		bln extra2: (r.Flag);
+		freq_scale is 2;
+		alter is 1;
+		noise_bands is 2;
+		lim_bands is 2;
+		lim_gains is 2;
+		interpolate is 1;
+		smoothing is 1;
+		if extra1
+			freq_scale is (r.Get: 2) as int;
+			alter is (r.Get: 1) as int;
+			noise_bands is (r.Get: 2) as int;
+		;;
+		if extra2
+			lim_bands is (r.Get: 2) as int;
+			lim_gains is (r.Get: 2) as int;
+			interpolate is (r.Get: 1) as int;
+			smoothing is (r.Get: 1) as int;
+		;;
+		if not ready or start_band is not o_start or stop_band is not o_stop or xover is not o_xover or freq_scale is not o_scale or alter is not o_alter or noise_bands is not o_noise
+			ready is (Bands);
+			reset is true;
+		;;
+		if ready
+			call Limiter;
+		;;
+	[end]
+
+	# the bands a header asks for: false if they make no sense
+	[Bands: : bln]
+		f64 unit: 128.0 / (rate as f64);
+		int row: 5;
+		f64 lowest: 5000.0;
+		f64 least: 10000.0;
+		if rate <= 64000
+			row is 4;
+		;;
+		if rate < 64000
+			lowest is 4000.0;
+			least is 8000.0;
+		;;
+		if rate <= 32000
+			row is 3;
+		;;
+		if rate < 32000
+			lowest is 3000.0;
+			least is 6000.0;
+		;;
+		if rate <= 24000
+			row is 2;
+		;;
+		if rate <= 22050
+			row is 1;
+		;;
+		if rate <= 16000
+			row is 0;
+		;;
+		k0 is (MdSbr.Nearest: lowest * unit) + MdSbr.start_offset:(row * 16 + start_band);
+		int k2: 0;
+		if stop_band < 14
+			int stop_min: (MdSbr.Nearest: least * unit);
+			int steps[13];
+			f64 ratio: 64.0 / (stop_min as f64);
+			int prev: stop_min;
+			while int p: 0; p < 13; p++;
+				int v: (MdSbr.Nearest: (stop_min as f64) * (Float.Pow: ratio ((p + 1) as f64) / 13.0));
+				steps:p is v - prev;
+				prev is v;
+			;;
+			call MdSbr.Sort: addr steps 13;
+			k2 is stop_min;
+			while int p: 0; p < stop_band; p++;
+				k2++ steps:p;
+			;;
+		;;
+		elif stop_band is 14
+			k2 is k0 * 2;
+		;;
+		else
+			k2 is k0 * 3;
+		;;
+		if k2 > 64
+			k2 is 64;
+		;;
+		int widest: 48;
+		if rate > 32000
+			widest is 35;
+		;;
+		if rate >= 48000
+			widest is 32;
+		;;
+		if k0 < 1 or k2 <= k0 or k2 - k0 > widest return false;
+		if not (Master: k2) return false;
+		# the envelopes' bands, both resolutions
+		if xover >= masters return false;
+		n_high is masters - xover;
+		while int i: 0; i <= n_high; i++;
+			f_high:i is master:(i + xover);
+		;;
+		kx is f_high:0;
+		top is f_high:n_high;
+		if kx > 32 or top > 64 or top <= kx return false;
+		n_low is (n_high + 1) >> 1;
+		int odd: n_high & 1;
+		f_low:0 is f_high:0;
+		while int i: 1; i <= n_low; i++;
+			f_low:i is f_high:(i * 2 - odd);
+		;;
+		# the noise floors'
+		n_noise is 1;
+		if noise_bands > 0
+			n_noise is (MdSbr.Nearest: (noise_bands as f64) * (Float.Log2: (top as f64) / (kx as f64)));
+			if n_noise < 1
+				n_noise is 1;
+			;;
+		;;
+		if n_noise > 5 return false;
+		int at_: 0;
+		f_noise:0 is f_low:0;
+		while int i: 1; i <= n_noise; i++;
+			at_++ (n_low - at_) / (n_noise + 1 - i);
+			f_noise:i is f_low:at_;
+		;;
+	[end: (Patches)]
+
+	# the master frequency table: bands from k0 to k2, even or an octave's share each
+	[Master: int k2: 0; : bln]
+		int d[65];
+		int d2[65];
+		master:0 is k0;
+		if freq_scale is 0
+			int dk: 1;
+			int n: ((k2 - k0) >> 1) * 2;
+			if alter is 1
+				dk is 2;
+				n is ((k2 - k0 + 2) >> 2) * 2;
+			;;
+			if n < 1 return false;
+			int diff: k2 - (k0 + n * dk);
+			while int i: 0; i < n; i++;
+				d:i is dk;
+			;;
+			int step: 1;
+			int k: 0;
+			if diff > 0
+				step is -1;
+				k is n - 1;
+			;;
+			while diff is not 0 and k >= 0 and k < n
+				d:k is d:k - step;
+				k++ step;
+				diff++ step;
+			;;
+			masters is n;
+		;;
+		else
+			int bands: 14 - freq_scale * 2;
+			bln two: ((k2 as f64) / (k0 as f64) > 2.2449);
+			int k1: k2;
+			if two
+				k1 is k0 * 2;
+			;;
+			int n: 2 * (MdSbr.Nearest: (bands as f64) * (Float.Log2: (k1 as f64) / (k0 as f64)) / 2.0);
+			if n < 1 or n > 60 return false;
+			call Share: addr d k0 k1 n;
+			call MdSbr.Sort: addr d n;
+			masters is n;
+			if two
+				f64 warp: 1.0;
+				if alter is 1
+					warp is 1.3;
+				;;
+				int m: 2 * (MdSbr.Nearest: (bands as f64) * (Float.Log2: (k2 as f64) / (k1 as f64)) / (2.0 * warp));
+				if m < 1 or n + m > 64 return false;
+				call Share: addr d2 k1 k2 m;
+				call MdSbr.Sort: addr d2 m;
+				if d2:0 < d:(n - 1)
+					int change: d:(n - 1) - d2:0;
+					int most: (d2:(m - 1) - d2:0) / 2;
+					if change > most
+						change is most;
+					;;
+					d2:0 is d2:0 + change;
+					d2:(m - 1) is d2:(m - 1) - change;
+					call MdSbr.Sort: addr d2 m;
+				;;
+				while int i: 0; i < m; i++;
+					d:(n + i) is d2:i;
+				;;
+				masters is n + m;
+			;;
+		;;
+		while int i: 0; i < masters; i++;
+			if d:i < 1 return false;
+			master:(i + 1) is master:i + d:i;
+		;;
+	[end: true]
+
+	# n bands from lo to hi of the same ratio each: their widths
+	[Share: ptr<int> d: 0; int lo: 0; int hi: 0; int n: 0;]
+		int prev: lo;
+		f64 ratio: (hi as f64) / (lo as f64);
+		while int i: 0; i < n; i++;
+			int v: (MdSbr.Nearest: (lo as f64) * (Float.Pow: ratio ((i + 1) as f64) / (n as f64)));
+			d:i is v - prev;
+			prev is v;
+		;;
+	[end]
+
+	# which of the core's bands are copied where
+	[Patches: : bln]
+		int msb: k0;
+		int usb: kx;
+		int goal: (MdSbr.Nearest: 2048000.0 / (rate as f64));
+		int k: masters;
+		if goal < top
+			k is 0;
+			while k < masters and master:k < goal
+				k++;
+			;;
+		;;
+		patches is 0;
+		int sb: 0;
+		int guard: 0;
+		while sb is not top
+			guard++;
+			if guard > 40 return false;
+			int j: k;
+			int odd: 0;
+			while true
+				sb is master:j;
+				odd is (sb - 2 + k0) & 1;
+				if sb <= k0 - 1 + msb - odd
+					break;
+				;;
+				j--;
+				if j < 0 return false;
+			;;
+			int n: sb - usb;
+			if n > 0
+				if patches >= 6 return false;
+				patch_n:patches is n;
+				patch_at:patches is k0 - odd - n;
+				if patch_at:patches < 0 return false;
+				usb is sb;
+				msb is sb;
+				patches++;
+			;;
+			else
+				msb is kx;
+			;;
+			if master:k - sb < 3
+				k is masters;
+			;;
+		;;
+		if patches > 1
+			if patch_n:(patches - 1) < 3
+				patches--;
+			;;
+		;;
+	[end: patches > 0]
+
+	# the bands the gains are limited in
+	[Limiter]
+		f_lim:0 is kx;
+		f_lim:1 is top;
+		n_lim is 1;
+		if lim_bands is 0 return;
+		int edge[8];
+		edge:0 is kx;
+		while int i: 0; i < patches; i++;
+			edge:(i + 1) is edge:i + patch_n:i;
+		;;
+		int n: 0;
+		while int i: 0; i <= n_low; i++;
+			f_lim:n is f_low:i;
+			n++;
+		;;
+		while int i: 1; i < patches; i++;
+			f_lim:n is edge:i;
+			n++;
+		;;
+		call MdSbr.Sort: addr f_lim n;
+		f64 each_: MdSbr.per_octave:lim_bands;
+		int k: 1;
+		while k < n
+			bln keep: ((Float.Log2: (f_lim:k as f64) / (f_lim:(k - 1) as f64)) * each_ >= 0.49);
+			if keep
+				k++;
+				continue;
+			;;
+			int gone: k;
+			if f_lim:k is not f_lim:(k - 1)
+				bln here: false;
+				bln before: false;
+				while int i: 0; i <= patches; i++;
+					if edge:i is f_lim:k
+						here is true;
+					;;
+					if edge:i is f_lim:(k - 1)
+						before is true;
+					;;
+				;;
+				if here and before
+					k++;
+					continue;
+				;;
+				if here
+					gone is k - 1;
+				;;
+			;;
+			while int i: gone; i + 1 < n; i++;
+				f_lim:i is f_lim:(i + 1);
+			;;
+			n--;
+			if k > 1 and gone < k
+				k--;
+			;;
+		;;
+		n_lim is n - 1;
+	[end]
+
+	[Data: ptr<MdBits> r: 0; int stop: 0; : bln]
+		coupled is false;
+		if (r.Flag)
+			call r.Skip: 4;
+			if pair
+				call r.Skip: 4;
+			;;
+		;;
+		if pair
+			coupled is (r.Flag);
+		;;
+		call Grid: r a;
+		if pair
+			if coupled
+				call SameGrid;
+			;;
+			else
+				call Grid: r b;
+			;;
+		;;
+		call Directions: r a;
+		if pair
+			call Directions: r b;
+		;;
+		call Filters: r a;
+		if pair
+			if coupled
+				while int i: 0; i < 5; i++;
+					b.last_invf:i is b.invf:i;
+					b.invf:i is a.invf:i;
+				;;
+			;;
+			else
+				call Filters: r b;
+			;;
+		;;
+		call Envelope: r a false;
+		if pair and not coupled
+			call Envelope: r b false;
+		;;
+		call Floors: r a false;
+		if pair
+			if coupled
+				call Envelope: r b true;
+			;;
+			call Floors: r b coupled;
+		;;
+		call Tones: r a;
+		if pair
+			call Tones: r b;
+		;;
+		if (r.Flag)
+			int size: (r.Get: 4) as int;
+			if size is 15
+				size++ (r.Get: 8) as int;
+			;;
+			int ends: (r.Pos) + size * 8;
+			if ends > stop return false;
+			while ends - (r.Pos) > 7
+				int id: (r.Get: 2) as int;
+				if id is 2 and not pair
+					call Stereo: r ends;
+					break;
+				;;
+				# (nothing else is defined, so nothing says how long it is)
+				break;
+			;;
+			call r.Seek: ends;
+		;;
+		if r.over return false;
+		call Levels;
+	[end: true]
+
+	[Stereo: ptr<MdBits> r: 0; int ends: 0;]
+		if ps is 0
+			ps is (MdPs.New);
+			x2 is new f64[38 * 128];
+			right_v is new f64[5376];
+			if ps is 0 or x2 is 0 or right_v is 0 return;
+			call Mem.Fill: right_v as ptr<u8> 0 5376 * 8;
+		;;
+		if (ps.Read: r ends)
+			stereo is true;
+		;;
+	[end]
+
+	# when the envelopes and noise floors start and stop
+	[Grid: ptr<MdBits> r: 0; ptr<MdSbrChannel> c: 0;]
+		c.class is (r.Get: 2) as int;
+		c.amp30 is (amp is 1);
+		int first: 0;
+		int last: 16;
+		int n: 0;
+		int pointer: 0;
+		int lead[4];
+		int trail[4];
+		int n_lead: 0;
+		int n_trail: 0;
+		if c.class is 0
+			n is 1 << (r.Get: 2) as int;
+			if n is 1
+				c.amp30 is false;
+			;;
+			int res_: (r.Get: 1) as int;
+			if n > 4
+				throw 'SBR with too many envelopes';
+			;;
+			while int i: 0; i < n; i++;
+				c.res:i is res_;
+			;;
+		;;
+		else
+			if c.class is not 1
+				first is (r.Get: 2) as int;
+			;;
+			if c.class is not 2
+				last is 16 + (r.Get: 2) as int;
+			;;
+			if c.class is not 1
+				n_lead is (r.Get: 2) as int;
+			;;
+			if c.class is not 2
+				n_trail is (r.Get: 2) as int;
+			;;
+			while int i: 0; i < n_lead; i++;
+				lead:i is (r.Get: 2) as int * 2 + 2;
+			;;
+			while int i: 0; i < n_trail; i++;
+				trail:i is (r.Get: 2) as int * 2 + 2;
+			;;
+			n is n_lead + n_trail + 1;
+			if n > 5
+				throw 'SBR with too many envelopes';
+			;;
+			int bits: 1;
+			while (1 << bits) < n + 1
+				bits++;
+			;;
+			pointer is (r.Get: bits) as int;
+			if pointer > n + 1
+				throw 'damaged SBR';
+			;;
+			while int i: 0; i < n; i++;
+				int k: i;
+				if c.class is 1
+					k is n - 1 - i;
+				;;
+				c.res:k is (r.Get: 1) as int;
+			;;
+		;;
+		c.t_env:0 is first;
+		c.t_env:n is last;
+		c.attack is -1;
+		int middle: n / 2;
+		if c.class is 0
+			int wide: 16 / n;
+			while int i: 1; i < n; i++;
+				c.t_env:i is i * wide;
+			;;
+		;;
+		else
+			while int i: 0; i < n_lead; i++;
+				c.t_env:(i + 1) is c.t_env:i + lead:i;
+			;;
+			while int i: 0; i < n_trail; i++;
+				c.t_env:(n - 1 - i) is c.t_env:(n - i) - trail:i;
+			;;
+			if c.class is 2
+				middle is 1;
+				if pointer is 1
+					middle is n - 1;
+				;;
+				elif pointer > 1
+					middle is pointer - 1;
+					c.attack is pointer - 1;
+				;;
+			;;
+			else
+				middle is n - 1;
+				if pointer > 1
+					middle is n + 1 - pointer;
+				;;
+				if pointer > 0
+					c.attack is n + 1 - pointer;
+				;;
+			;;
+		;;
+		while int i: 0; i < n; i++;
+			if c.t_env:(i + 1) <= c.t_env:i
+				throw 'SBR envelopes out of order';
+			;;
+		;;
+		c.envs is n;
+		c.noises is 1;
+		c.t_noise:0 is first;
+		c.t_noise:1 is last;
+		if n > 1
+			if middle < 1 or middle >= n
+				throw 'damaged SBR';
+			;;
+			c.noises is 2;
+			c.t_noise:1 is c.t_env:middle;
+			c.t_noise:2 is last;
+		;;
+	[end]
+
+	[SameGrid]
+		b.class is a.class;
+		b.amp30 is a.amp30;
+		b.envs is a.envs;
+		b.noises is a.noises;
+		b.attack is a.attack;
+		while int i: 0; i < 6; i++;
+			b.t_env:i is a.t_env:i;
+		;;
+		while int i: 0; i < 5; i++;
+			b.res:i is a.res:i;
+		;;
+		while int i: 0; i < 3; i++;
+			b.t_noise:i is a.t_noise:i;
+		;;
+	[end]
+
+	# which way each envelope and noise floor is coded: 1 from the one before, 0 from the band below
+	[Directions: ptr<MdBits> r: 0; ptr<MdSbrChannel> c: 0;]
+		while int i: 0; i < c.envs; i++;
+			c.dt_env:i is (r.Get: 1) as int;
+		;;
+		while int i: 0; i < c.noises; i++;
+			c.dt_noise:i is (r.Get: 1) as int;
+		;;
+	[end]
+
+	[Filters: ptr<MdBits> r: 0; ptr<MdSbrChannel> c: 0;]
+		while int i: 0; i < n_noise; i++;
+			c.last_invf:i is c.invf:i;
+			c.invf:i is (r.Get: 2) as int;
+		;;
+	[end]
+
+	[Code: ptr<MdBits> r: 0; int book: 0; : int]
+		int at_: MdSbrTables.book_at:book;
+		int node: 0;
+		while node >= 0
+			node is MdSbrTables.tree:(at_ + node * 2 + (r.Get: 1) as int) as int;
+		;;
+	[end: node + 64]
+
+	[Held: int v: 0; : int]
+		if v < -255 return -255;
+		if v > 255 return 255;
+	[end: v]
+
+	# the high resolution band that has a low resolution one's first
+	[HighOf: int band: 0; int res_: 0; : int]
+		if res_ is 1 or band is 0 return band;
+	[end: band * 2 - (n_high & 1)]
+
+	[Envelope: ptr<MdBits> r: 0; ptr<MdSbrChannel> c: 0; bln balance: false;]
+		int book: MdSbr.ENV15;
+		int bits: 7;
+		int step: 1;
+		if c.amp30
+			book is MdSbr.ENV30;
+			bits is 6;
+		;;
+		if balance
+			book++ 2;
+			bits--;
+			step is 2;
+		;;
+		while int e: 0; e < c.envs; e++;
+			int res_: c.res:e;
+			int n: n_low;
+			if res_ is 1
+				n is n_high;
+			;;
+			ptr<int> v: (addr c.env) + e * 48 * 4;
+			while int i: 0; i < n; i++;
+				int from: (HighOf: i res_);
+				if c.dt_env:e is 1
+					v:i is (Held: c.last_env:from + step * (Code: r book));
+				;;
+				elif i is 0
+					v:i is step * (r.Get: bits) as int;
+				;;
+				else
+					v:i is (Held: v:(i - 1) + step * (Code: r book + 1));
+				;;
+			;;
+			while int i: 0; i < n; i++;
+				int from: (HighOf: i res_);
+				int to: n_high;
+				if i + 1 < n
+					to is (HighOf: i + 1 res_);
+				;;
+				while int k: from; k < to; k++;
+					c.last_env:k is v:i;
+				;;
+			;;
+		;;
+	[end]
+
+	[Floors: ptr<MdBits> r: 0; ptr<MdSbrChannel> c: 0; bln balance: false;]
+		int book: MdSbr.NOISE;
+		int book_f: MdSbr.ENV30 + 1;
+		int step: 1;
+		if balance
+			book is MdSbr.NOISE_BAL;
+			book_f is MdSbr.BAL30 + 1;
+			step is 2;
+		;;
+		while int e: 0; e < c.noises; e++;
+			while int i: 0; i < n_noise; i++;
+				int v: 0;
+				if c.dt_noise:e is 1
+					v is c.last_floor:i + step * (Code: r book);
+				;;
+				elif i is 0
+					v is step * (r.Get: 5) as int;
+				;;
+				else
+					v is c.last_floor:(i - 1) + step * (Code: r book_f);
+				;;
+				v is (Held: v);
+				c.floor_:(e * 5 + i) is v;
+				c.last_floor:i is v;
+			;;
+		;;
+	[end]
+
+	[Tones: ptr<MdBits> r: 0; ptr<MdSbrChannel> c: 0;]
+		bln any: (r.Flag);
+		while int i: 0; i < 48; i++;
+			c.tones:i is 0;
+		;;
+		if not any return;
+		while int i: 0; i < n_high; i++;
+			c.tones:i is (r.Get: 1) as u8;
+		;;
+	[end]
+
+	# the envelopes as energies, the noise floors as shares (a pair coded as one: their sum and balance)
+	[Levels]
+		while int ch: 0; ch < 2; ch++;
+			ptr<MdSbrChannel> c: a;
+			if ch is 1
+				if not pair or coupled
+					break;
+				;;
+				c is b;
+			;;
+			int twice: 1;
+			if c.amp30
+				twice is 2;
+			;;
+			while int i: 0; i < c.envs * 48; i++;
+				c.level:i is 64.0 * (MdSbr.Power: c.env:i * twice);
+			;;
+			while int i: 0; i < c.noises * 5; i++;
+				c.hiss:i is (MdSbr.Power: (6 - c.floor_:i) * 2);
+			;;
+		;;
+		if not (pair and coupled) return;
+		int twice: 1;
+		int centre: 24;
+		if a.amp30
+			twice is 2;
+			centre is 12;
+		;;
+		while int i: 0; i < a.envs * 48; i++;
+			f64 sum: 128.0 * (MdSbr.Power: a.env:i * twice);
+			f64 tilt: (MdSbr.Power: (centre - b.env:i) * twice);
+			a.level:i is sum / (1.0 + tilt);
+			b.level:i is sum * tilt / (1.0 + tilt);
+		;;
+		while int i: 0; i < a.noises * 5; i++;
+			f64 sum: (MdSbr.Power: (7 - a.floor_:i) * 2);
+			f64 tilt: (MdSbr.Power: (12 - b.floor_:i) * 2);
+			a.hiss:i is sum / (1.0 + tilt);
+			b.hiss:i is sum * tilt / (1.0 + tilt);
+		;;
+	[end]
+
+	# ---- the signal
+
+	# a block's core samples, channel ch (a pair's are both run, 0 first), to twice as many (or, with
+	# half, as many); with parametric stereo right gets the second channel
+	[Run: int ch: 0; ptr<int> src: 0; ptr<int> dst: 0; ptr<int> right: 0;]
+		ptr<MdSbrChannel> c: a;
+		if ch is 1
+			c is b;
+		;;
+		call Analyse: c src;
+		bln make: got and ready;
+		int m: top - kx;
+		int n_tail: 0;
+		if make
+			if reset
+				c.fresh is true;
+				c.noise_at is 0;
+				while int i: 0; i < 5; i++;
+					c.chirp:i is 0.0;
+				;;
+			;;
+			call Mem.Fill: addr c.high as ptr<u8> 0 5376 * 8;
+			call Chirps: c;
+			call Copies: c;
+			call Adjust: c;
+			n_tail is c.t_env:(c.envs) * 2 - 32;
+		;;
+		# the bands together: the core's, 6 samples late, and the high ones
+		int now_kx: 32;
+		if make
+			now_kx is kx;
+		;;
+		call Mem.Fill: x as ptr<u8> 0 38 * 128 * 8;
+		unsafe
+			while int l: 0; l < 38; l++;
+				ptr<f64> row: x + l * 128 * 8;
+				int limit: now_kx;
+				ptr<f64> hi: (addr c.high) + l * 128 * 8;
+				int from: kx;
+				int to: top;
+				if not make
+					from is 64;
+				;;
+				if l < c.tail
+					limit is last_kx;
+					hi is (addr c.old) + l * 128 * 8;
+					from is last_kx;
+					to is last_top;
+				;;
+				ptr<f64> lo: (addr c.low) + (l + 2) * 16;
+				while int k: 0; k < limit; k++;
+					row:(k * 2) is lo:(k * 80);
+					row:(k * 2 + 1) is lo:(k * 80 + 1);
+				;;
+				if l < 32
+					while int k: from; k < to; k++;
+						row:(k * 2) is hi:(k * 2);
+						row:(k * 2 + 1) is hi:(k * 2 + 1);
+					;;
+				;;
+			;;
+		;;
+		if n_tail > 0
+			call Mem.Copy: addr c.old as ptr<u8> (addr c.high as ptr<u8>) + 32 * 128 * 8 (n_tail * 128 * 8) as u32;
+		;;
+		c.tail is n_tail;
+		unsafe
+			while int k: 0; k < 32; k++;
+				ptr<f64> lo: (addr c.low) + k * 640;
+				while int i: 0; i < 16; i++;
+					lo:i is lo:(64 + i);
+				;;
+			;;
+		;;
+		if ch is 1 or not pair
+			last_kx is now_kx;
+			last_top is now_kx;
+			if make
+				last_top is top;
+				reset is false;
+			;;
+		;;
+		if stereo and right is not 0
+			call ps.Apply: x x2;
+			call Synthesize: right_v x2 right;
+		;;
+		call Synthesize: addr c.out_v x dst;
+	[end]
+
+	# the analysis bank: 1024 samples to 32 of each of 32 bands, put after the last block's 8
+	[Analyse: ptr<MdSbrChannel> c: 0; ptr<int> src: 0;]
+		ptr<f64> in_: addr c.core;
+		ptr<f64> f: addr fft;
+		ptr<f64> w: MdSbr.window;
+		ptr<f64> pre: MdSbr.ana_pre;
+		ptr<f64> post: MdSbr.ana_post;
+		unsafe
+			while int i: 0; i < 1024; i++;
+				in_:(288 + i) is (src:i as f64) / 32.0;
+			;;
+			while int s: 0; s < 32; s++;
+				ptr<f64> newest: in_ + (319 + s * 32) * 8;
+				while int n: 0; n < 64; n++;
+					f64 u: 0.0;
+					int j: n;
+					while j < 320
+						u is u + newest:(0 - j) * w:(j * 2);
+						j++ 64;
+					;;
+					f:(n * 2) is u * pre:(n * 2);
+					f:(n * 2 + 1) is u * pre:(n * 2 + 1);
+				;;
+				call MdSbr.Fft: f 64;
+				ptr<f64> lo: (addr c.low) + (8 + s) * 16;
+				while int k: 0; k < 32; k++;
+					f64 re: f:(k * 2);
+					f64 im: f:(k * 2 + 1);
+					f64 cr: post:(k * 2);
+					f64 ci: post:(k * 2 + 1);
+					lo:(k * 80) is re * cr - im * ci;
+					lo:(k * 80 + 1) is re * ci + im * cr;
+				;;
+			;;
+			while int i: 0; i < 288; i++;
+				in_:i is in_:(1024 + i);
+			;;
+		;;
+	[end]
+
+	# the synthesis bank: 32 samples of each of 64 bands to 2048 (or of 32 to 1024)
+	[Synthesize: ptr<f64> v: 0; ptr<f64> bands: 0; ptr<int> dst: 0;]
+		ptr<f64> f: addr fft;
+		ptr<f64> w: MdSbr.window;
+		ptr<f64> pre: MdSbr.syn_pre;
+		ptr<f64> post: MdSbr.syn_post;
+		int n: 64;
+		int by: 1;
+		if half
+			n is 32;
+			by is 2;
+			pre is MdSbr.half_pre;
+			post is MdSbr.half_post;
+		;;
+		# v has the last 20 n values first, then room for this block's above them, going down
+		int keep: n * 20;
+		int at_: 32 * n * 2;
+		unsafe
+			int i: keep - 1;
+			while i >= 0
+				v:(at_ + i) is v:i;
+				i--;
+			;;
+			while int s: 0; s < 32; s++;
+				at_-- n * 2;
+				ptr<f64> row: bands + s * 128 * 8;
+				while int k: 0; k < n; k++;
+					f64 re: row:(k * 2);
+					f64 im: row:(k * 2 + 1);
+					f:(k * 2) is re * pre:(k * 2) - im * pre:(k * 2 + 1);
+					f:(k * 2 + 1) is re * pre:(k * 2 + 1) + im * pre:(k * 2);
+				;;
+				while int k: n * 2; k < n * 4; k++;
+					f:k is 0.0;
+				;;
+				call MdSbr.Fft: f n * 2;
+				ptr<f64> nv: v + at_ * 8;
+				while int k: 0; k < n * 2; k++;
+					nv:k is f:(k * 2) * post:(k * 2) - f:(k * 2 + 1) * post:(k * 2 + 1);
+				;;
+				ptr<int> o: dst + s * n * 4;
+				while int k: 0; k < n; k++;
+					f64 sum: 0.0;
+					int p: k;
+					int q: k * by;
+					int hop: n * by;
+					while int j: 0; j < 5; j++;
+						sum is sum + nv:p * w:q + nv:(p + n * 3) * w:(q + hop);
+						p++ n * 4;
+						q++ hop * 2;
+					;;
+					sum is sum * 32.0;
+					if sum > 1073741823.0
+						sum is 1073741823.0;
+					;;
+					if sum < -1073741823.0
+						sum is -1073741823.0;
+					;;
+					o:k is sum as int;
+				;;
+			;;
+		;;
+	[end]
+
+	# how much the tones are taken out of what's copied, in each noise band: smoothed over blocks
+	[Chirps: ptr<MdSbrChannel> c: 0;]
+		while int i: 0; i < n_noise; i++;
+			int now: c.invf:i;
+			int was: c.last_invf:i;
+			f64 want: 0.0;
+			if now is 0
+				if was is 1
+					want is 0.6;
+				;;
+			;;
+			elif now is 1
+				want is 0.75;
+				if was is 0
+					want is 0.6;
+				;;
+			;;
+			elif now is 2
+				want is 0.9;
+			;;
+			else
+				want is 0.98;
+			;;
+			f64 old: c.chirp:i;
+			f64 v: 0.90625 * want + 0.09375 * old;
+			if want < old
+				v is 0.75 * want + 0.25 * old;
+			;;
+			if v < 0.015625
+				v is 0.0;
+			;;
+			if v > 0.99609375
+				v is 0.99609375;
+			;;
+			c.chirp:i is v;
+		;;
+	[end]
+
+	# the high bands, from the core's: each band's two-step linear prediction found, and the copy
+	# filtered by it as much as its chirp factor says
+	[Copies: ptr<MdSbrChannel> c: 0;]
+		unsafe
+			while int k: 0; k < k0; k++;
+				ptr<f64> s: (addr c.low) + k * 640;
+				# covariances over 38 samples: of a sample with the one and the two before it
+				f64 r11: 0.0;
+				f64 r22: 0.0;
+				f64 r01r: 0.0;
+				f64 r01i: 0.0;
+				f64 r02r: 0.0;
+				f64 r02i: 0.0;
+				f64 r12r: 0.0;
+				f64 r12i: 0.0;
+				while int n: 2; n < 40; n++;
+					f64 xr: s:(n * 2);
+					f64 xi: s:(n * 2 + 1);
+					f64 yr: s:(n * 2 - 2);
+					f64 yi: s:(n * 2 - 1);
+					f64 zr: s:(n * 2 - 4);
+					f64 zi: s:(n * 2 - 3);
+					r11 is r11 + yr * yr + yi * yi;
+					r22 is r22 + zr * zr + zi * zi;
+					r01r is r01r + xr * yr + xi * yi;
+					r01i is r01i + xi * yr - xr * yi;
+					r02r is r02r + xr * zr + xi * zi;
+					r02i is r02i + xi * zr - xr * zi;
+					r12r is r12r + yr * zr + yi * zi;
+					r12i is r12i + yi * zr - yr * zi;
+				;;
+				f64 det: r22 * r11 - (r12r * r12r + r12i * r12i) / 1.000001;
+				f64 a0r: 0.0;
+				f64 a0i: 0.0;
+				f64 a1r: 0.0;
+				f64 a1i: 0.0;
+				if det is not 0.0
+					a1r is (r01r * r12r - r01i * r12i - r02r * r11) / det;
+					a1i is (r01r * r12i + r01i * r12r - r02i * r11) / det;
+				;;
+				if r11 is not 0.0
+					a0r is 0.0 - (r01r + a1r * r12r + a1i * r12i) / r11;
+					a0i is 0.0 - (r01i + a1i * r12r - a1r * r12i) / r11;
+				;;
+				if a0r * a0r + a0i * a0i >= 16.0 or a1r * a1r + a1i * a1i >= 16.0
+					a0r is 0.0;
+					a0i is 0.0;
+					a1r is 0.0;
+					a1i is 0.0;
+				;;
+				alpha:(k * 4) is a0r;
+				alpha:(k * 4 + 1) is a0i;
+				alpha:(k * 4 + 2) is a1r;
+				alpha:(k * 4 + 3) is a1i;
+			;;
+			int from: c.t_env:0 * 2;
+			int to: c.t_env:(c.envs) * 2;
+			int k: kx;
+			int g: 0;
+			while int p: 0; p < patches; p++;
+				while int i: 0; i < patch_n:p; i++;
+					while g + 1 < n_noise and k >= f_noise:(g + 1)
+						g++;
+					;;
+					int q: patch_at:p + i;
+					ptr<f64> s: (addr c.low) + q * 640;
+					f64 bw: c.chirp:g;
+					f64 b0r: alpha:(q * 4) * bw;
+					f64 b0i: alpha:(q * 4 + 1) * bw;
+					f64 b1r: alpha:(q * 4 + 2) * bw * bw;
+					f64 b1i: alpha:(q * 4 + 3) * bw * bw;
+					ptr<f64> d: (addr c.high) + k * 16;
+					while int l: from; l < to; l++;
+						ptr<f64> z: s + l * 16;
+						d:(l * 128) is z:4 + b0r * z:2 - b0i * z:3 + b1r * z:0 - b1i * z:1;
+						d:(l * 128 + 1) is z:5 + b0r * z:3 + b0i * z:2 + b1r * z:1 + b1i * z:0;
+					;;
+					k++;
+				;;
+			;;
+		;;
+	[end]
+
+	# the copies given the stream's energies, and its noise and tones added
+	[Adjust: ptr<MdSbrChannel> c: 0;]
+		int m: top - kx;
+		f64 want[48];
+		f64 have[48];
+		f64 noisy[48];
+		f64 gain[48];
+		f64 tone[48];
+		u8 toned[48];               # (a tone in its band of the envelope)
+		ptr<f64> gl: addr c.gains;
+		ptr<f64> hl: addr c.hisses;
+		unsafe
+			while int e: 0; e < c.envs; e++;
+				int from: c.t_env:e * 2;
+				int to: c.t_env:(e + 1) * 2;
+				int nf: 0;
+				if c.noises > 1 and c.t_env:e >= c.t_noise:1
+					nf is 1;
+				;;
+				bln plain: (e is c.attack or (e is 0 and c.last_short));    # (neither smoothed nor given noise)
+				# what's wanted in each band, and which have tones
+				int bands: n_low;
+				ptr<int> edges: addr f_low;
+				if c.res:e is 1
+					bands is n_high;
+					edges is addr f_high;
+				;;
+				while int i: 0; i < m; i++;
+					tone:i is 0.0;
+				;;
+				while int i: 0; i < n_high; i++;
+					if c.tones:i is not 0
+						int mid: (f_high:i + f_high:(i + 1)) >> 1;
+						if e >= c.attack or c.last_tones:mid is not 0
+							tone:(mid - kx) is 1.0;
+						;;
+					;;
+				;;
+				if e + 1 is c.envs
+					while int i: 0; i < 64; i++;
+						c.last_tones:i is 0;
+					;;
+					while int i: 0; i < m; i++;
+						if tone:i > 0.0
+							c.last_tones:(kx + i) is 1;
+						;;
+					;;
+				;;
+				int g: 0;
+				while int i: 0; i < bands; i++;
+					int lo: edges:i - kx;
+					int hi: edges:(i + 1) - kx;
+					u8 any: 0;
+					f64 total: 0.0;
+					while int k: lo; k < hi; k++;
+						while g + 1 < n_noise and k + kx >= f_noise:(g + 1)
+							g++;
+						;;
+						want:k is c.level:(e * 48 + i);
+						noisy:k is c.hiss:(nf * 5 + g);
+						if tone:k > 0.0
+							any is 1;
+						;;
+						f64 sum: 0.0;
+						ptr<f64> d: (addr c.high) + (kx + k) * 16;
+						while int l: from; l < to; l++;
+							f64 re: d:(l * 128);
+							f64 im: d:(l * 128 + 1);
+							sum is sum + re * re + im * im;
+						;;
+						have:k is sum / ((to - from) as f64);
+						total is total + have:k;
+					;;
+					while int k: lo; k < hi; k++;
+						toned:k is any;
+						if interpolate is 0
+							have:k is total / ((hi - lo) as f64);
+						;;
+					;;
+				;;
+				# gains and levels
+				while int k: 0; k < m; k++;
+					f64 q: noisy:k;
+					f64 share: want:k / (1.0 + q);
+					if toned:k is not 0
+						gain:k is (Float.Sqrt: share * q / (1.0 + have:k));
+					;;
+					elif plain
+						gain:k is (Float.Sqrt: want:k / (1.0 + have:k));
+					;;
+					else
+						gain:k is (Float.Sqrt: share / (1.0 + have:k));
+					;;
+					if tone:k > 0.0
+						tone:k is (Float.Sqrt: share);
+					;;
+					noisy:k is (Float.Sqrt: share * q);
+				;;
+				# limited, so a gain stands out from its neighbours' average only so far, and what that
+				# takes given back to the whole limiter band
+				while int i: 0; i < n_lim; i++;
+					int lo: f_lim:i - kx;
+					int hi: f_lim:(i + 1) - kx;
+					f64 sum_w: 0.000000000001;
+					f64 sum_h: 0.000000000001;
+					while int k: lo; k < hi; k++;
+						sum_w is sum_w + want:k;
+						sum_h is sum_h + have:k;
+					;;
+					f64 most: (Float.Sqrt: sum_w / sum_h) * MdSbr.limits:lim_gains;
+					if most > 100000.0
+						most is 100000.0;
+					;;
+					f64 sum: 0.000000000001;
+					while int k: lo; k < hi; k++;
+						if gain:k > most
+							noisy:k is noisy:k * most / gain:k;
+							gain:k is most;
+						;;
+						sum is sum + have:k * gain:k * gain:k + tone:k * tone:k;
+						if tone:k is 0.0 and not plain
+							sum is sum + noisy:k * noisy:k;
+						;;
+					;;
+					f64 boost: (Float.Sqrt: sum_w / sum);
+					if boost > 1.584893192
+						boost is 1.584893192;
+					;;
+					while int k: lo; k < hi; k++;
+						gain:k is gain:k * boost;
+						noisy:k is noisy:k * boost;
+						tone:k is tone:k * boost;
+					;;
+				;;
+				if c.fresh
+					while int h: 0; h < 4; h++;
+						while int k: 0; k < m; k++;
+							gl:(h * 48 + k) is gain:k;
+							hl:(h * 48 + k) is noisy:k;
+						;;
+					;;
+					c.fresh is false;
+				;;
+				# applied, smoothed over the last four samples' unless it's a transient
+				bln smooth_: smoothing is 0 and not plain;
+				while int l: from; l < to; l++;
+					ptr<f64> d: (addr c.high) + (l * 128 + kx * 2) * 8;
+					int h1: (l + 3) & 3;
+					int h2: (l + 2) & 3;
+					int h3: (l + 1) & 3;
+					int h4: l & 3;
+					int quarter: c.tone_at & 3;
+					f64 flip: 1.0;
+					if (kx & 1) is 1
+						flip is -1.0;
+					;;
+					while int k: 0; k < m; k++;
+						f64 gg: gain:k;
+						f64 nn: noisy:k;
+						if smooth_
+							gg is gg * MdSbr.smooth:0 + gl:(h1 * 48 + k) * MdSbr.smooth:1 + gl:(h2 * 48 + k) * MdSbr.smooth:2 + gl:(h3 * 48 + k) * MdSbr.smooth:3 + gl:(h4 * 48 + k) * MdSbr.smooth:4;
+							nn is nn * MdSbr.smooth:0 + hl:(h1 * 48 + k) * MdSbr.smooth:1 + hl:(h2 * 48 + k) * MdSbr.smooth:2 + hl:(h3 * 48 + k) * MdSbr.smooth:3 + hl:(h4 * 48 + k) * MdSbr.smooth:4;
+						;;
+						c.noise_at is (c.noise_at + 1) & 511;
+						f64 re: d:(k * 2) * gg;
+						f64 im: d:(k * 2 + 1) * gg;
+						if tone:k > 0.0
+							if quarter is 0
+								re is re + tone:k;
+							;;
+							elif quarter is 1
+								im is im + tone:k * flip;
+							;;
+							elif quarter is 2
+								re is re - tone:k;
+							;;
+							else
+								im is im - tone:k * flip;
+							;;
+						;;
+						elif not plain
+							re is re + nn * MdSbr.noise:(c.noise_at * 2);
+							im is im + nn * MdSbr.noise:(c.noise_at * 2 + 1);
+						;;
+						d:(k * 2) is re;
+						d:(k * 2 + 1) is im;
+						flip is 0.0 - flip;
+						gl:(h4 * 48 + k) is gain:k;
+						hl:(h4 * 48 + k) is noisy:k;
+					;;
+					c.tone_at++;
+				;;
+			;;
+			c.last_short is (c.attack is c.envs);
+		;;
+	[end]
+}

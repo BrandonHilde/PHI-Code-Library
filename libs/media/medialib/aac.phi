@@ -1,9 +1,11 @@
 # AAC (ISO/IEC 14496-3), the Low Complexity profile, a raw data block (an MP4 sample) at a time to
 # 16-bit samples.
 #
-# An AudioSpecificConfig says the profile, rate and channels. A block is elements: a single channel
+# An AudioSpecificConfig says the profile, rate and channels: one of the standard's layouts, or (here
+# or in a block) a program config element that lists them. A block is elements: a single channel
 # (SCE), a channel pair (CPE, perhaps sharing a window and mid/side or intensity stereo), the low
-# frequency channel (LFE, read and dropped), data and fill (passed over), and the end. Each channel
+# frequency channel (LFE, read and dropped), data (passed over), fill (which is where SBR's data
+# is), and the end. Up to 8 channels, mixed to two (MdMix). Each channel
 # is an individual channel stream: a gain, the window (one long, or eight short in groups), its
 # bands' Huffman books (sections), scalefactors (or intensity positions, or noise energies for
 # perceptual noise substitution), pulses, temporal noise shaping, and the spectrum, Huffman-coded in
@@ -12,12 +14,16 @@
 # derived, as each frame says) overlap it with the frame before: 1024 samples a frame.
 #
 # In whole numbers, as the other decoders here: the spectrum is Q20 of full scale, with the IMDCT's
-# 2/N already in, so it's the size Vorbis's is. HE-AAC's SBR and PS (in fill elements) aren't read:
-# such a stream plays its core, at half its rate.
+# 2/N already in, so it's the size Vorbis's is. HE-AAC's SBR (MdSbr) then makes each channel's 1024
+# samples 2048, at twice the rate, and parametric stereo (MdPs) two channels of one.
+#
+# Not here: coupling channels (read, and left out), and the profiles other than Low Complexity.
 
 use memory.mem;
 use medialib.mp3;
 use medialib.mdct;
+use medialib.mix;
+use medialib.sbr;
 use medialib.aactables;
 
 phi.MdAac:Library
@@ -137,9 +143,26 @@ struct.MdAac
 {
 	int object;                 # 2: AAC LC
 	int rate_index;
-	int rate;
+	int rate;                   # what comes out: with SBR, twice the core's
+	int core_rate;
 	int channels;               # in the stream (configuration)
 	bln ready;
+	# the elements of a block, and what they're for
+	int layout;                 # (the standard's number for it, or 0)
+	int setup_bits;             # (how long the configuration was)
+	int els;
+	int el_type[16];            # 0 a channel, 1 a pair, 3 the low frequencies
+	int el_tag[16];             # (-1: the standard's layouts go by the order)
+	int el_slot[16];            # its (first) channel, of 8
+	bln el_seen[16];            # it's in this block
+	bln listed;                 # a program config element said
+	u8 speakers[12];            # what each channel's for, in MdMix's letters
+	MdMix mix;
+	int sbr;                    # 0 none, 1 twice the rate, 2 at the core's
+	bln sbr_said;               # the configuration says whether there is
+	bln sbr_seen;               # there was some
+	ptr<MdSbr> sbrs[16];        # (an element each)
+	ptr<int> sound_;            # [channel][2048]: the samples made, 32 to a 16-bit step
 	# the block being read, MSB first
 	ptr<u8> data;
 	int len;
@@ -164,16 +187,16 @@ struct.MdAac
 	ptr<i64> tns_y;             # (the filter's outputs, Q28: kept finer than the spectrum while it runs)
 	ptr<int> spec;              # [channel][1024], Q20
 	ptr<int> q;                 # quantized values [channel][1024]
-	# per output channel (0, 1): the last frame's second half, and its window's shape
+	# per channel of the stream: the last frame's second half, and its window's shape
 	ptr<int> overlap;
-	int last_shape[2];
+	int last_shape[8];
 	ptr<int> work;              # 2048 for the IMDCT
 	ptr<int> frame;             # 2048 windowed
 	u32 noise_state;
-	i16 pcm[2048];              # what Decode gave: 1024 frames of left and right
+	i16 pcm[4096];              # what Decode gave: 1024 or 2048 frames of left and right
 	int frames;
 
-	# The six arrays Config makes, given back: MdAac.Free calls it, and Config before it makes them
+	# The arrays Config makes, given back: MdAac.Free calls it, and Config before it makes them
 	# again for another setup. (Free was only `free d;`, so every decoder that had been set up lost
 	# 49152 bytes when its file was closed: a 32-bit program that opened 2,600 AAC files ran out.)
 	[Release]
@@ -189,62 +212,352 @@ struct.MdAac
 		work is 0;
 		frame is 0;
 		tns_y is 0;
+		call MdAac.FreeIf: sound_ as ptr<u8>;
+		sound_ is 0;
+		while int i: 0; i < 16; i++;
+			call MdSbr.Free: sbrs:i;
+			sbrs:i is 0 as ptr<MdSbr>;
+		;;
 		ready is false;
 	[end]
 
-	# The AudioSpecificConfig: false if it isn't AAC LC (or HE-AAC, played as its core).
+	# forgets what came before: for a seek
+	[Reset]
+		if not ready return;
+		call Mem.Fill: overlap as ptr<u8> 0 8 * 1024 * 4;
+		while int i: 0; i < 16; i++;
+			ptr<MdSbr> e: sbrs:i;
+			if e is not 0
+				call e.Reset;
+			;;
+		;;
+	[end]
+
+	# The AudioSpecificConfig: false if it isn't AAC LC (or HE-AAC, which has that inside).
 	[Config: ptr<u8> cfg: 0; int length: 0;]
 		if length < 2 return false;
 		data is cfg;
 		len is length;
 		bit is 0;
 		eop is false;
-		object is (Bits: 5);
-		if object is 31
-			object is 32 + (Bits: 6);
+		MdAac.error is 'an AAC stream that isn\'t Low Complexity';
+		object is (Object);
+		rate is (Rate);
+		rate_index is (Nearest: rate);
+		core_rate is rate;
+		layout is (Bits: 4);
+		sbr is 0;
+		sbr_said is false;
+		sbr_seen is false;
+		bln ps: (object is 29);
+		int ext: 0;
+		if object is 5 or object is 29
+			# HE-AAC: the rate that comes out, and the core's object
+			ext is (Rate);
+			sbr_said is true;
+			object is (Object);
 		;;
-		rate_index is (Bits: 4);
-		if rate_index is 15
-			rate is (Bits: 24);
-			rate_index is 3;
-			# (the band tables of the nearest standard rate)
-			while int i: 0; i < 12; i++;
-				if rate >= (MdAac.rates:i + MdAac.rates:(i + 1)) / 2
-					rate_index is i;
-					break;
+		# (an escaped rate of 0 was taken, and media.phi divides by the rate)
+		if object is not 2 or rate_index > 11 or rate < 1 return false;
+		if (Bits: 1) is 1
+			MdAac.error is 'AAC with blocks of 960 samples';
+			return false;
+		;;
+		if (Bits: 1) is 1
+			int delay: (Bits: 14);
+		;;
+		int more: (Bits: 1);
+		listed is false;
+		els is 0;
+		if layout is 0
+			if not eop
+				call ProgramConfig;
+			;;
+			if eop or not listed
+				# (it's in the blocks)
+				eop is false;
+				listed is false;
+				call Lay: 'LR';
+			;;
+			if els is 0
+				MdAac.error is 'AAC with more channels than 8';
+				return false;
+			;;
+		;;
+		elif not (Standard: layout)
+			MdAac.error is 'an AAC channel layout medialib doesn\'t know';
+			return false;
+		;;
+		setup_bits is bit;
+		# HE-AAC said the other way, after all an older decoder reads
+		if not sbr_said and len * 8 - bit >= 16
+			if (Bits: 11) is 0x2B7
+				if (Object) is 5
+					sbr_said is true;
+					if (Bits: 1) is 1
+						ext is (Rate);
+						if len * 8 - bit >= 12
+							if (Bits: 11) is 0x548
+								ps is ((Bits: 1) is 1);
+							;;
+						;;
+					;;
+					setup_bits is bit;
 				;;
 			;;
 		;;
-		else
-			if rate_index > 12 return false;
-			rate is MdAac.rates:rate_index;
+		if ext is core_rate * 2
+			sbr is 1;
+			rate is ext;
 		;;
-		channels is (Bits: 4);
-		if object is 5 or object is 29
-			# HE-AAC: the extension's rate and the core's object: the core is what's decoded
-			int ext: (Bits: 4);
-			if ext is 15
-				int skip: (Bits: 24);
-			;;
-			object is (Bits: 5);
+		elif ext > 0 and ext is core_rate
+			sbr is 2;
 		;;
-		# (an escaped rate of 0 was taken, and media.phi divides by the rate)
-		if object is not 2 or channels < 1 or channels > 2 or rate_index > 11 or rate < 1
-			MdAac.error is 'an AAC stream that isn\'t Low Complexity mono or stereo';
-			return false;
+		if ps and sbr > 0 and channels is 1
+			channels is 2;
 		;;
 		call Release;
 		spec is new int[2 * 1024];
 		q is new int[2 * 1024];
-		overlap is new int[2 * 1024];
+		overlap is new int[8 * 1024];
 		work is new int[2048];
 		frame is new int[2048];
 		tns_y is new i64[1024];
-		if spec is 0 or q is 0 or overlap is 0 or work is 0 or frame is 0 or tns_y is 0 return false;
-		call Mem.Fill: overlap as ptr<u8> 0 2 * 1024 * 4;
+		sound_ is new int[8 * 2048];
+		if spec is 0 or q is 0 or overlap is 0 or work is 0 or frame is 0 or tns_y is 0 or sound_ is 0 return false;
+		call Mem.Fill: overlap as ptr<u8> 0 8 * 1024 * 4;
 		noise_state is 0x1F2E3D4C;
 		ready is true;
 	[end: true]
+
+	[Object]
+		int o: (Bits: 5);
+		if o is 31
+			o is 32 + (Bits: 6);
+		;;
+	[end: o]
+
+	[Rate]
+		int i: (Bits: 4);
+		if i is 15 return (Bits: 24);
+		if i > 12 return 0;
+	[end: MdAac.rates:i]
+
+	# the band tables of the nearest standard rate
+	[Nearest: int r: 0;]
+		while int i: 0; i < 11; i++;
+			if r >= (MdAac.rates:i + MdAac.rates:(i + 1)) / 2 return i;
+		;;
+		if r > 7350 return 11;
+	[end: 12]
+
+	# Whether a stream whose configuration doesn't say has SBR, from its first blocks: the decoder's
+	# rate and channels are right after it. (An old decoder was to play the core of such a stream, so
+	# only the blocks tell.)
+	[Sniff: ptr<u8> block: 0; int length: 0;]
+		if not ready or sbr_seen or sbr is 2 return;
+		if sbr is 0 and (sbr_said or core_rate > 24000) return;
+		int was: sbr;
+		sbr is 1;
+		int n: (Decode: block length);
+		if sbr_seen
+			sbr_said is true;
+			rate is core_rate * 2;
+			ptr<MdSbr> e: sbrs:0;
+			if e is not 0 and channels is 1
+				if e.stereo
+					channels is 2;
+				;;
+			;;
+		;;
+		else
+			sbr is was;
+		;;
+		call Reset;
+	[end]
+
+	# one of the standard's layouts, by its number: false if it isn't one
+	[Standard: int n: 0;]
+		if n < 8 and n > 0
+			str usual: 'M' 'LR' 'CLR' 'CLRc' 'CLRlr' 'CLRlrE' 'CLRlrlrE';
+			call Lay: usual:(n - 1);
+			return true;
+		;;
+		if n is 11
+			call Lay: 'CLRlrcE';
+		;;
+		elif n is 12
+			call Lay: 'CLRlrlrE';
+		;;
+		elif n is 14
+			call Lay: 'CLRlrElr';
+		;;
+		else
+			return false;
+		;;
+	[end: true]
+
+	# The layout of the block that's next, where each says (a broadcast changes it between programmes)
+	[Now: int n: 0;]
+		if n is layout or not ready return;
+		if n is 0 or (Standard: n)
+			layout is n;
+			listed is false;
+		;;
+	[end]
+
+	# the elements for a layout: one for each single speaker or pair, in order
+	[Lay: ptr<u8> letters: 0;]
+		els is 0;
+		int c: 0;
+		while letters:c is not 0
+			u8 l: letters:c;
+			speakers:c is l;
+			int type: 0;
+			if l is 'E'
+				type is 3;
+			;;
+			elif l is 'L' or l is 'l'
+				type is 1;
+			;;
+			el_type:els is type;
+			el_tag:els is -1;
+			el_slot:els is c;
+			els++;
+			c++;
+			if type is 1
+				speakers:c is letters:c;
+				c++;
+			;;
+		;;
+		speakers:c is 0;
+		channels is c;
+		call mix.Layout: addr speakers;
+	[end]
+
+	# a program config element: what each of the elements is for. (els is 0 if there are too many.)
+	[ProgramConfig]
+		int tag: (Bits: 4);
+		int skip: (Bits: 2);
+		skip is (Bits: 4);
+		int n[4];
+		while int i: 0; i < 3; i++;
+			n:i is (Bits: 4);
+		;;
+		n:3 is (Bits: 2);
+		int data_n: (Bits: 3);
+		int cc_n: (Bits: 4);
+		if (Bits: 1) is 1
+			skip is (Bits: 4);
+		;;
+		if (Bits: 1) is 1
+			skip is (Bits: 4);
+		;;
+		if (Bits: 1) is 1
+			skip is (Bits: 3);
+		;;
+		els is 0;
+		int c: 0;
+		bln many: false;
+		int singles: 0;
+		int pairs: 0;
+		while int where_: 0; where_ < 4; where_++;
+			int alone: 0;
+			while int i: 0; i < n:where_; i++;
+				int type: 3;
+				if where_ < 3
+					type is (Bits: 1);
+				;;
+				int t: (Bits: 4);
+				int size: 1;
+				if type is 1
+					size is 2;
+				;;
+				if els >= 16 or c + size > 8
+					many is true;
+					continue;
+				;;
+				el_type:els is type;
+				el_tag:els is t;
+				el_slot:els is c;
+				els++;
+				if type is 1
+					pairs++;
+					speakers:c is 'l';
+					speakers:(c + 1) is 'r';
+					if where_ is 0
+						speakers:c is 'L';
+						speakers:(c + 1) is 'R';
+					;;
+				;;
+				elif type is 3
+					speakers:c is 'E';
+				;;
+				else
+					singles++;
+					u8 l: 'C';
+					if where_ > 0
+						l is 'c';
+					;;
+					# (two at the same place are its two sides)
+					if alone is 1
+						speakers:(c - 1) is (l - 'C' + 'L') as u8;
+						l is (l - 'C' + 'R') as u8;
+					;;
+					alone++;
+					speakers:c is l;
+				;;
+				c++ size;
+			;;
+		;;
+		skip is (Bits: 4 * data_n);
+		while int i: 0; i < cc_n; i++;
+			skip is (Bits: 5);
+		;;
+		bit is (bit + 7) & ~7;
+		int note: (Bits: 8);
+		bit++ note * 8;
+		if bit > len * 8
+			eop is true;
+		;;
+		speakers:c is 0;
+		if c is 1
+			speakers:0 is 'M';
+		;;
+		channels is c;
+		if many or c is 0
+			els is 0;
+		;;
+		listed is true;
+		call mix.Layout: addr speakers;
+	[end]
+
+	# which of the elements one in a block is, or -1
+	[Find: int type: 0; int tag: 0;]
+		while int i: 0; i < els; i++;
+			if el_type:i is type and not el_seen:i and (el_tag:i < 0 or el_tag:i is tag)
+				el_seen:i is true;
+				return i;
+			;;
+		;;
+		if listed or channels > 2 or type > 1 return -1;
+		# a block that isn't as its stream's configuration says, between one and two channels: two
+		# singles for a pair, or a pair for a single
+		if el_seen:0 return -1;
+		if type is 1
+			call Lay: 'LR';
+		;;
+		else
+			els is 2;
+			channels is 2;
+			while int i: 0; i < 2; i++;
+				el_type:i is 0;
+				el_slot:i is i;
+			;;
+			el_tag:1 is -1;
+		;;
+		el_seen:0 is true;
+	[end: 0]
 
 	[Bits: int n: 0;]
 		int v: 0;
@@ -300,7 +613,8 @@ struct.MdAac
 		eop is true;
 	[end: -1]
 
-	# Decodes a raw data block: 1024 frames of left and right into pcm, or -1 (MdAac.error says).
+	# Decodes a raw data block: 1024 frames of left and right (2048 with SBR) into pcm, or -1
+	# (MdAac.error says).
 	[Decode: ptr<u8> block: 0; int length: 0;]
 		frames is 0;
 		int n: 0;
@@ -318,7 +632,14 @@ struct.MdAac
 		len is length;
 		bit is 0;
 		eop is false;
-		int out_ch: 0;              # how many output channels this block has made
+		while int i: 0; i < 16; i++;
+			el_seen:i is false;
+			if sbrs:i is not 0
+				ptr<MdSbr> old: sbrs:i;
+				old.got is false;
+			;;
+		;;
+		int last: -1;               # (the element SBR's data after it is about)
 		int guard: 0;
 		while guard < 64
 			guard++;
@@ -330,13 +651,13 @@ struct.MdAac
 				break;                  # END
 			;;
 			if id is 0 or id is 3
-				# SCE or LFE: one channel (an LFE, or a third, is read and dropped)
+				# SCE or LFE: one channel (an LFE is read and dropped)
 				int tag: (Bits: 4);
 				call Ics: 0 false;
-				if id is 0 and out_ch < 2
+				last is (Find: id tag);
+				if id is 0 and last >= 0
 					call Spectrum: 0;
-					call Synthesis: 0 out_ch;
-					out_ch++;
+					call Synthesis: 0 el_slot:last;
 				;;
 			;;
 			elif id is 1
@@ -363,13 +684,13 @@ struct.MdAac
 				;;
 				call Ics: 0 common;
 				call Ics: 1 common;
-				if out_ch is 0
+				last is (Find: 1 tag);
+				if last >= 0
 					call Spectrum: 0;
 					call Spectrum: 1;
 					call Stereo: common;
-					call Synthesis: 0 0;
-					call Synthesis: 1 1;
-					out_ch is 2;
+					call Synthesis: 0 el_slot:last;
+					call Synthesis: 1 el_slot:last + 1;
 				;;
 			;;
 			elif id is 4
@@ -386,29 +707,205 @@ struct.MdAac
 				bit++ count * 8;
 			;;
 			elif id is 6
-				# FIL: passed over (SBR's data is in here)
+				# FIL: SBR's data, or nothing that matters
 				int count: (Bits: 4);
 				if count is 15
 					count++ (Bits: 8) - 1;
 				;;
-				bit++ count * 8;
+				int next_: bit + count * 8;
+				if count > 0 and last >= 0 and sbr > 0
+					int kind: (Bits: 4);
+					if (kind is 13 or kind is 14) and el_type:last < 2
+						call Replicate: last next_ (kind is 14);
+					;;
+				;;
+				bit is next_;
 			;;
 			elif id is 5
-				throw 'an AAC block with a program config element';
+				if listed
+					# (the stream's own, again)
+					call PassConfig;
+				;;
+				else
+					call ProgramConfig;
+					if els is 0
+						throw 'AAC with more channels than 8';
+					;;
+				;;
+				# (it comes before what it lists)
+				while int i: 0; i < 16; i++;
+					el_seen:i is false;
+				;;
 			;;
 			else
-				throw 'an AAC block with a coupling channel element';
+				call Coupling;
+				last is -1;
 			;;
 		;;
-		if out_ch is 0 return 0;
-		# into pcm: one channel to both
-		while int i: 0; i < 1024; i++;
-			if out_ch is 1
-				pcm:(i * 2 + 1) is pcm:(i * 2);
+		# SBR, element by element, then everything to two channels
+		int n: 1024;
+		if sbr is 1
+			n is 2048;
+		;;
+		int made: 0;
+		int one: 0;
+		bln two: false;
+		while int i: 0; i < els; i++;
+			if not el_seen:i or el_type:i is 3
+				continue;
+			;;
+			int slot: el_slot:i;
+			made++;
+			one is slot;
+			if el_type:i is 1
+				made++;
+			;;
+			if sbr is 0
+				continue;
+			;;
+			ptr<MdSbr> e: (Bands: i);
+			e.pair is (el_type:i is 1);
+			ptr<int> a: sound_ + slot * 2048 * 4;
+			ptr<int> b: a + 2048 * 4;
+			if e.pair
+				call e.Run: 0 a a 0 as ptr<int>;
+				call e.Run: 1 b b 0 as ptr<int>;
+			;;
+			elif els is 1
+				call e.Run: 0 a a b;
+				two is e.stereo;
+			;;
+			else
+				call e.Run: 0 a a 0 as ptr<int>;
 			;;
 		;;
-		frames is 1024;
-	[end: 1024]
+		if made is 0 return 0;
+		if channels <= 2
+			ptr<int> l: sound_;
+			ptr<int> r: sound_ + 2048 * 4;
+			if made is 1 and not two
+				l is sound_ + one * 2048 * 4;
+				r is l;
+			;;
+			while int i: 0; i < n; i++;
+				pcm:(i * 2) is (Sample: l:i) as i16;
+				pcm:(i * 2 + 1) is (Sample: r:i) as i16;
+			;;
+		;;
+		else
+			while int i: 0; i < n; i++;
+				i64 sl: 0;
+				i64 sr: 0;
+				while int k: 0; k < els; k++;
+					if not el_seen:k or el_type:k is 3
+						continue;
+					;;
+					int c: el_slot:k;
+					i64 v: sound_:(c * 2048 + i) as i64;
+					sl++ v * mix.l:c as i64;
+					sr++ v * mix.r:c as i64;
+					if el_type:k is 1
+						v is sound_:(c * 2048 + 2048 + i) as i64;
+						sl++ v * mix.l:(c + 1) as i64;
+						sr++ v * mix.r:(c + 1) as i64;
+					;;
+				;;
+				pcm:(i * 2) is (Sample: (sl >> 14) as int) as i16;
+				pcm:(i * 2 + 1) is (Sample: (sr >> 14) as int) as i16;
+			;;
+		;;
+		frames is n;
+	[end: n]
+
+	[Sample: int v: 0; : int]
+		int s: (v + 16) >> 5;
+		if s > 32767 return 32767;
+		if s < -32768 return -32768;
+	[end: s]
+
+	# an element's SBR
+	[Bands: int i: 0; : ptr<MdSbr>]
+		if sbrs:i is 0
+			sbrs:i is (MdSbr.New: core_rate * 2 (sbr is 2));
+			if sbrs:i is 0
+				throw 'out of memory';
+			;;
+		;;
+	[end: sbrs:i]
+
+	[Replicate: int i: 0; int stop: 0; bln crc: false;]
+		sbr_seen is true;
+		ptr<MdSbr> e: (Bands: i);
+		int bytes: len;
+		if (stop + 7) >> 3 < len
+			bytes is (stop + 7) >> 3;
+		;;
+		MdBits r;
+		call r.Init: data bytes;
+		call r.Seek: bit;
+		call e.Read: addr r stop - bit crc (el_type:i is 1);
+	[end]
+
+	# a program config element that says what's known
+	[PassConfig]
+		int skip: (Bits: 10);
+		int n: 0;
+		while int i: 0; i < 3; i++;
+			n++ (Bits: 4) * 5;
+		;;
+		n++ (Bits: 2) * 4;
+		n++ (Bits: 3) * 4;
+		n++ (Bits: 4) * 5;
+		if (Bits: 1) is 1
+			skip is (Bits: 4);
+		;;
+		if (Bits: 1) is 1
+			skip is (Bits: 4);
+		;;
+		if (Bits: 1) is 1
+			skip is (Bits: 3);
+		;;
+		bit++ n;
+		bit is (bit + 7) & ~7;
+		bit++ (Bits: 8) * 8;
+	[end]
+
+	# a coupling channel element, read and left out
+	[Coupling]
+		int tag: (Bits: 4);
+		bln alone: ((Bits: 1) is 1);
+		int many: (Bits: 3);
+		int lists: 0;
+		while int c: 0; c <= many; c++;
+			lists++;
+			int pair: (Bits: 1);
+			tag is (Bits: 4);
+			if pair is 1
+				if (Bits: 2) is 3
+					lists++;
+				;;
+			;;
+		;;
+		int skip: (Bits: 4);
+		call Ics: 0 false;
+		while int c: 1; c < lists; c++;
+			bln common: alone;
+			if not alone
+				common is ((Bits: 1) is 1);
+			;;
+			if common
+				skip is (Code: 0);
+				continue;
+			;;
+			while int g: 0; g < groups:0; g++;
+				while int s: 0; s < max_sfb:0; s++;
+					if cb:(g * 16 + s) is not 0
+						skip is (Code: 0);
+					;;
+				;;
+			;;
+		;;
+	[end]
 
 	[IcsInfo: int ch: 0;]
 		int reserved: (Bits: 1);
@@ -916,7 +1413,7 @@ struct.MdAac
 		;;
 	[end]
 
-	# ---- TNS, then the IMDCT, windows and overlap, for channel ch into output channel o
+	# ---- TNS, then the IMDCT, windows and overlap, for channel ch of the element into the stream's channel o
 
 	[Synthesis: int ch: 0; int o: 0;]
 		ptr<int> sp: spec + ch * 1024 * 4;
@@ -1002,16 +1499,9 @@ struct.MdAac
 			;;
 		;;
 		ptr<int> ov: overlap + o * 1024 * 4;
+		ptr<int> to_: sound_ + o * 2048 * 4;
 		while int i: 0; i < 1024; i++;
-			int v: fr:i + ov:i;
-			int s: (v + 16) >> 5;
-			if s > 32767
-				s is 32767;
-			;;
-			if s < -32768
-				s is -32768;
-			;;
-			pcm:(i * 2 + o) is s as i16;
+			to_:i is fr:i + ov:i;
 			ov:i is fr:(1024 + i);
 		;;
 		last_shape:o is shape;
