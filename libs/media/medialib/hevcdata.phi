@@ -1,0 +1,398 @@
+# What HEVC's parts share: a decoded picture, a slice's settings, and what's read of a picture before it's made.
+#
+# A picture's decoded in two goes. The first (hevcread.phi) reads its bits, one after another as they must be, and
+# leaves a list of what's to be done for each coding tree block, with everything about its blocks in maps of 4x4s. The
+# second (hevcrec.phi, hevcloop.phi) makes the samples from those, rows of blocks at once on as many threads as
+# the program gives.
+
+use memory.mem;
+use user.math;
+use medialib.hevctables;
+use medialib.hevcsets;
+
+struct.MdHevcPic
+{
+	ptr<u16> mem;               # the planes, each with PAD samples round it (chroma's share of it)
+	ptr<u16> y;                 # the first sample of each
+	ptr<u16> u;
+	ptr<u16> v;
+	int ys;                     # samples from row to row
+	int uvs;
+	int poc;
+	i64 us;
+	int state;                  # 0 free to use, else how it may be referred to: 1 no more, 2 short-term, 3 long-term
+	bln wanted;                 # still to be shown
+	int late;                   # pictures decoded since
+	bln taken;                  # it's the program's now (until the next Decode)
+	int no;                     # counts pictures, so one slot's aren't mistaken for another's
+	# its motion, for pictures after it: for each 4x4, two vectors (x in the low half, y in the high), and the
+	# index of what each is from (-1: nothing)
+	ptr<u32> mvs;
+	ptr<i8> refs;
+	ptr<u16> slice_of;          # each coding tree block's slice, and for each slice, its lists' POCs, and whether
+	ptr<int> ref_poc;           # they're long-term: 32 each
+	ptr<u8> ref_long;
+	int slices_room;
+	int shape;                  # which of the decoder's sizes its memory's for
+	# what it is to be shown as
+	int w;
+	int h;
+	int crop_x;
+	int crop_y;
+	int array;
+	int depth;
+	int depth_c;
+}
+
+# pred_weight_table's numbers for one picture of a list: Y, U and V
+struct.MdHevcWeight
+{
+	int w[3];
+	int o[3];
+}
+
+struct.MdHevcSlice
+{
+	int place;                  # SliceAddrRs
+	int type;                   # 0 B, 1 P, 2 I
+	int pps;
+	int poc_lsb;
+	bln shown;                  # pic_output_flag
+	bln sao;
+	bln sao_c;
+	int n[2];                   # num_ref_idx_active
+	int slots[32];              # RefPicList0 and 1: which of the decoder's pictures
+	ptr<MdHevcPic> pics[32];
+	int poc[32];
+	u8 long_[32];
+	bln l1_zero;
+	bln cabac_flip;
+	bln tmvp;
+	bln col_l0;
+	int col_idx;
+	int col;                    # ColPic's slot
+	bln backward;               # a picture of its lists is shown after it (so NoBackwardPredFlag is 0)
+	bln weighted;
+	int shift;                  # luma_log2_weight_denom, and chroma's
+	int shift_c;
+	MdHevcWeight weights[32];
+	int merges;                 # MaxNumMergeCand
+	int qp;
+	int cb_qp;
+	int cr_qp;
+	bln cu_offsets;             # cu_chroma_qp_offset_enabled_flag
+	bln no_deblock;
+	int beta;
+	int tc;
+	bln across;                 # slice_loop_filter_across_slices_enabled_flag
+}
+
+phi.MdHevcDo:Library
+{
+	const int PAD: 80;          # samples round a luma plane
+
+	# what's to be done, in a list: a word of one of these and what goes with it, and the words after
+	const int STOP: 0;
+	const int INTER: 1;         # x | y << 16, w | h << 16: its motion's in the maps
+	const int INTRA: 2;         # | plane << 4 | log2 size << 8 | mode << 16; x | y << 16 (in the plane's samples)
+	const int RESIDUE: 3;       # | plane << 4 | log2 size << 8 | the flags below; x | y << 16; QP | scale << 8 |
+	                            # matrixId << 16; how many coefficients; each, its place (x | y << 5) and its level << 16
+	const int RAW: 4;           # | plane << 4; x | y << 16; w | h << 16; the samples (pcm)
+	const int DST: 0x10000;
+	const int SKIP: 0x20000;    # transform_skip
+	const int BYPASS: 0x40000;  # cu_transquant_bypass
+	const int ACROSS: 0x80000;  # residual differences: each from the one before it, or from the one over it
+	const int DOWN: 0x100000;
+	const int TURN: 0x200000;   # (transform_skip_rotation_enabled)
+	const int KEEP: 0x400000;   # (a luma residue that chroma's is predicted from)
+
+	# the maps' flags for a 4x4
+	const int IS_INTRA: 1;
+	const int IS_SKIP: 2;
+	const int IS_KEPT: 4;       # no filter changes it: pcm, or coded as it is
+	const int CODED: 8;         # its transform block has luma coefficients
+	const int EDGE_V: 16;       # its left side is an edge to be filtered,
+	const int EDGE_H: 32;       # and its top
+	const int TB_V: 64;         # and that's a transform block's
+	const int TB_H: 128;
+
+	# a coding tree block's neighbors it may use (of its slice and tile, and decoded)
+	const int LEFT: 1;
+	const int UP: 2;
+	const int UP_RIGHT: 4;
+	const int UP_LEFT: 8;
+
+	const int SAO: 24;          # numbers for each coding tree block: for each plane, the kind (0 none, 1 band, 2 edge),
+	                            # the band or direction, and four offsets
+	const int CTB_WORDS: 40000; # the most a coding tree block's list comes to
+
+	u8 z4[256];                 # a 4x4's place in a 64x64's order, by y * 16 + x
+	bln made: false;
+
+	[Ready]
+		call MdHevcTables.Ready;
+		if made return;
+		while int i: 0; i < 256; i++;
+			int z: 0;
+			while int b: 0; b < 4; b++;
+				z is z | (((i >> b) & 1) << (b * 2)) | (((i >> (b + 4)) & 1) << (b * 2 + 1));
+			;;
+			z4:i is z as u8;
+		;;
+		made is true;
+	[end]
+}
+
+# what's read of a picture, for it to be made from
+struct.MdHevcWork
+{
+	ptr<MdHevcSps> sps;
+	ptr<MdHevcPps> pps;
+	ptr<MdHevcPic> pic;
+	int w4;
+	int h4;
+	int ctbs;
+	int log2;                   # a coding tree block's size
+	# of each 4x4
+	ptr<u8> flags;
+	ptr<u8> depth;              # its coding block's depth
+	ptr<u8> mode;               # its luma intra mode (DC for what isn't intra)
+	ptr<i8> qp;
+	# of each coding tree block
+	ptr<int> ts;                # its place in the order they're coded in, and which is at each
+	ptr<int> rs;
+	ptr<int> tile;
+	ptr<u16> slice_of;          # (the picture's; 0xFFFF: it never came)
+	ptr<u8> near;
+	ptr<i16> sao;
+	ptr<u32> first;             # where its list starts
+	ptr<u32> list;
+	u32 used;
+	u32 room;
+	ptr<ptr<MdHevcSlice>> slices;
+	int slice_n;
+	int slice_room;
+	bln deblock;                # anything's to be deblocked, or has SAO
+	bln any_sao;
+	bln kept;                   # something's not to be filtered
+	method<int> idle;           # (the program's, if it gives one: called while a row waits for the one over it)
+	volatile ptr<int> row_done; # (making it: how many blocks of each row are done)
+
+	[Slice: int ctb: 0; : ptr<MdHevcSlice>]
+	[end: slices:(slice_of:ctb)]
+
+	# whether what's at (xn, yn) can be used from (x, y), both in luma samples: in the picture, decoded, and in the
+	# same slice and tile
+	[Has: int x: 0; int y: 0; int xn: 0; int yn: 0; : bln]
+		if xn < 0 or yn < 0 or xn >= sps.w or yn >= sps.h return false;
+		int cx: x >> log2;
+		int cy: y >> log2;
+		int nx: xn >> log2;
+		int ny: yn >> log2;
+		if nx is cx and ny is cy
+			unsafe
+				return MdHevcDo.z4:(((yn >> 2) & 15) * 16 + ((xn >> 2) & 15)) <= MdHevcDo.z4:(((y >> 2) & 15) * 16 + ((x >> 2) & 15));
+			;;
+		;;
+		int k: near:(cy * sps.ctb_w + cx);
+		if ny is cy return nx is cx - 1 and (k & MdHevcDo.LEFT) is not 0;
+		if ny is not cy - 1 return false;
+		if nx is cx return (k & MdHevcDo.UP) is not 0;
+		if nx is cx + 1 return (k & MdHevcDo.UP_RIGHT) is not 0;
+		if nx is cx - 1 return (k & MdHevcDo.UP_LEFT) is not 0;
+	[end: false]
+
+	[Drop]
+		if flags is not 0
+			free flags;
+			free depth;
+			free mode;
+			free qp;
+			flags is 0;
+		;;
+		if ts is not 0
+			free ts;
+			free rs;
+			free tile;
+			free near;
+			free sao;
+			free first;
+			free row_done;
+			ts is 0;
+		;;
+	[end]
+
+	[Free]
+		call Drop;
+		if list is not 0
+			free list;
+			list is 0;
+			room is 0;
+		;;
+		if slices is not 0
+			while int i: 0; i < slice_room; i++;
+				ptr<MdHevcSlice> s: slices:i;
+				if s is not 0
+					free s;
+				;;
+			;;
+			free slices;
+			slices is 0;
+			slice_room is 0;
+		;;
+	[end]
+
+	# room for a picture of an SPS's size
+	[Allocate: ptr<MdHevcSps> s: 0;]
+		call Drop;
+		w4 is s.w4;
+		h4 is s.h4;
+		log2 is s.log2_ctb;
+		ctbs is s.ctb_w * s.ctb_h;
+		int n: w4 * h4;
+		flags is new u8[n];
+		depth is new u8[n];
+		mode is new u8[n];
+		qp is new i8[n];
+		ts is new int[ctbs + 1];
+		rs is new int[ctbs + 1];
+		tile is new int[ctbs + 1];
+		near is new u8[ctbs + 1];
+		sao is new i16[ctbs * MdHevcDo.SAO];
+		first is new u32[ctbs + 1];
+		row_done is new int[s.ctb_h + 1];
+		if flags is 0 or depth is 0 or mode is 0 or qp is 0 or ts is 0 or rs is 0 or tile is 0 or near is 0 or sao is 0 or first is 0 or row_done is 0
+			throw 'out of memory';
+		;;
+	[end]
+
+	# a picture begins: nothing's read of it
+	[Begin: ptr<MdHevcSps> s: 0; ptr<MdHevcPps> p: 0; ptr<MdHevcPic> to: 0;]
+		sps is s;
+		pps is p;
+		pic is to;
+		slice_of is to.slice_of;
+		used is 1;
+		slice_n is 0;
+		deblock is false;
+		any_sao is false;
+		kept is false;
+		if list is 0
+			room is 1 << 20;
+			list is new u32[room];
+			if list is 0
+				room is 0;
+				throw 'out of memory';
+			;;
+		;;
+		list:0 is MdHevcDo.STOP;
+		int n: w4 * h4;
+		call Mem.Fill: flags 0 n as u32;
+		call Mem.Fill: depth 0 n as u32;
+		call Mem.Fill: mode 1 n as u32;
+		call Mem.Fill: qp as ptr<u8> 0 n as u32;
+		call Mem.Fill: slice_of as ptr<u8> 255 (ctbs * 2) as u32;
+		call Mem.Fill: sao as ptr<u8> 0 (ctbs * MdHevcDo.SAO * 2) as u32;
+		call Mem.Fill: first as ptr<u8> 0 (ctbs * 4) as u32;
+		call Mem.Fill: near 0 ctbs as u32;
+		call Mem.Fill: pic.refs as ptr<u8> 255 (n * 2) as u32;
+		call Order;
+	[end]
+
+	# 6.5.1: the order of the coding tree blocks: a tile after another, rows in each
+	[Order]
+		int cols: pps.cols;
+		int rows: pps.rows;
+		int cw: sps.ctb_w;
+		int ch: sps.ctb_h;
+		int x_at[22];
+		int y_at[24];
+		x_at:0 is 0;
+		y_at:0 is 0;
+		if pps.uniform
+			while int i: 0; i < cols; i++;
+				x_at:(i + 1) is (i + 1) * cw / cols;
+			;;
+			while int i: 0; i < rows; i++;
+				y_at:(i + 1) is (i + 1) * ch / rows;
+			;;
+		;;
+		else
+			while int i: 0; i < cols - 1; i++;
+				x_at:(i + 1) is x_at:i + pps.col_w:i;
+			;;
+			while int i: 0; i < rows - 1; i++;
+				y_at:(i + 1) is y_at:i + pps.row_h:i;
+			;;
+			x_at:cols is cw;
+			y_at:rows is ch;
+		;;
+		while int i: 0; i < cols; i++;
+			if x_at:(i + 1) <= x_at:i
+				throw 'tiles that don't fit the picture';
+			;;
+		;;
+		while int i: 0; i < rows; i++;
+			if y_at:(i + 1) <= y_at:i
+				throw 'tiles that don't fit the picture';
+			;;
+		;;
+		int k: 0;
+		while int r: 0; r < rows; r++;
+			while int c: 0; c < cols; c++;
+				while int y: y_at:r; y < y_at:(r + 1); y++;
+					while int x: x_at:c; x < x_at:(c + 1); x++;
+						rs:k is y * cw + x;
+						ts:(y * cw + x) is k;
+						tile:(y * cw + x) is r * cols + c;
+						k++;
+					;;
+				;;
+			;;
+		;;
+	[end]
+
+	# a slice begins: its settings, to be filled in
+	[NewSlice: : ptr<MdHevcSlice>]
+		if slice_n >= slice_room
+			int more: slice_room * 2 + 16;
+			ptr<ptr<MdHevcSlice>> bigger: new ptr<MdHevcSlice>[more];
+			if bigger is 0
+				throw 'out of memory';
+			;;
+			call Mem.Fill: bigger as ptr<u8> 0 (more * 8) as u32;
+			while int i: 0; i < slice_room; i++;
+				bigger:i is slices:i;
+			;;
+			if slices is not 0
+				free slices;
+			;;
+			slices is bigger;
+			slice_room is more;
+		;;
+		if slices:slice_n is 0
+			slices:slice_n is new MdHevcSlice;
+			if slices:slice_n is 0
+				throw 'out of memory';
+			;;
+		;;
+		slice_n++;
+	[end: slices:(slice_n - 1)]
+
+	# room in the list for one more coding tree block's
+	[Reserve]
+		if used + MdHevcDo.CTB_WORDS as u32 < room return;
+		u32 more: room * 2;
+		if more > 0x20000000
+			throw 'more coefficients than a picture may have';
+		;;
+		ptr<u32> bigger: new u32[more];
+		if bigger is 0
+			throw 'out of memory';
+		;;
+		call Mem.Copy: bigger as ptr<u8> list as ptr<u8> used * 4;
+		free list;
+		list is bigger;
+		room is more;
+	[end]
+}

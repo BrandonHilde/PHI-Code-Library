@@ -1,0 +1,201 @@
+# HEVC streams of start codes (Annex B) decoded, for tools/media/hevc_check.py: each picture in the order they're shown,
+# as its planes one after another, 8-bit samples a byte each and others two, into OUT; then a line of how many there
+# were, their size, and how long it took.
+#
+#   hevcdump IN OUT [THREADS]
+use medialib;
+use user.threads;
+use user.wholefile;
+
+phi.HevcDump:Program
+{
+	str args: '';
+	args is (OS.Arguments);
+	int pos: 0;
+	str in_: '';
+	in_ is (Next);
+	str to: '';
+	to is (Next);
+	str many: '';
+	many is (Next);
+	int threads: 0;
+	if many.len > 0
+		threads is many:0 - '0';
+		if many.len > 1
+			threads is threads * 10 + many:1 - '0';
+		;;
+	;;
+	lock jobs;
+	ptr<u8> job_of: 0;
+	int job_next: 0;
+	int job_n: 0;
+	int job_done: 0;
+
+	int size: (WholeFile.Size: in_);
+	if size <= 0
+		log 'no file\n';
+		exit 1;
+	;;
+	ptr<u8> data: new u8[size + 8];
+	size is (OS.ReadFile: in_ data size);
+	ptr<MdHevc> d: (MdHevcDec.New);
+	d.native is true;
+	if threads > 0
+		d.run_jobs is addr Run;
+		while int i: 0; i < threads; i++;
+			int t: (Threads.Start: addr Worker i StackSize.HUGE);
+		;;
+	;;
+	ptr<u8> out_: 0;
+	i64 out_room: 0;
+	int pictures: 0;
+	bln writing: to is not '-';
+	if writing
+		int wrote: (OS.WriteFile: to '' 0);
+	;;
+	int t0: (OS.GetTicks);
+	# access units: each begins with its picture's first slice, or with what comes before that
+	int start: -1;
+	bln seen: false;
+	int i: 0;
+	int bad: 0;
+	while i + 5 < size
+		if data:(i + 2) > 1
+			i++ 3;
+			continue;
+		;;
+		if data:i is not 0 or data:(i + 1) is not 0 or data:(i + 2) is not 1
+			i++;
+			continue;
+		;;
+		int kind: (data:(i + 3) >> 1) & 63;
+		bln vcl: kind < 32;
+		bln first: vcl and (data:(i + 5) & 0x80) is not 0;
+		bln apart: first or (kind >= 32 and kind <= 35) or kind is 39;
+		if start < 0
+			start is i;
+		;;
+		elif seen and apart
+			call Unit: start i;
+			start is i;
+			seen is false;
+		;;
+		if vcl
+			seen is true;
+		;;
+		i++ 3;
+	;;
+	if start >= 0
+		call Unit: start size;
+	;;
+	int rest: (d.Flush);
+	call Write;
+	log pictures ' pictures ' d.w ' ' d.h ' ' d.cw ' ' d.ch ' ' d.bit_depth ' ms ' (OS.GetTicks) - t0 ' errors ' bad ' ' MdHevcDec.error '\n';
+	exit 0;
+
+	[Unit: int from: 0; int stop: 0;]
+		MdHevcDec.error is '';
+		int n: (d.Decode: data + from (stop - from) as u32 0);
+		if MdHevcDec.error.len > 0
+			bad++;
+			if bad < 4
+				log 'picture ' pictures ': ' MdHevcDec.error '\n';
+			;;
+		;;
+		call Write;
+	[end]
+
+	[Write]
+		while (d.Take)
+			pictures++;
+			if not writing
+				continue;
+			;;
+			int b: 1;
+			if d.bit_depth > 8
+				b is 2;
+			;;
+			int need: (d.w * d.h + d.cw * d.ch * 2) * b;
+			if need > out_room
+				out_ is new u8[need];
+				out_room is need;
+			;;
+			ptr<u8> o: out_;
+			while int y: 0; y < d.h; y++;
+				call Mem.Copy: o d.out_y + y * d.ys (d.w * b) as u32;
+				o is o + d.w * b;
+			;;
+			while int y: 0; y < d.ch; y++;
+				call Mem.Copy: o d.out_u + y * d.uvs (d.cw * b) as u32;
+				o is o + d.cw * b;
+			;;
+			while int y: 0; y < d.ch; y++;
+				call Mem.Copy: o d.out_v + y * d.uvs (d.cw * b) as u32;
+				o is o + d.cw * b;
+			;;
+			int put: (OS.AppendFile: to out_ need);
+		;;
+	[end]
+
+	[Next: : str]
+		str word: '';
+		while args:pos is ' '
+			pos++;
+		;;
+		while args:pos is not 0 and args:pos is not ' '
+			word++ args:pos as chr;
+			pos++;
+		;;
+	[end: word]
+
+	# ---- threads for the decoder's jobs
+
+	[Run: ptr<u8> of: 0; int n: 0;]
+		locked jobs
+			job_of is of;
+			job_next is 0;
+			job_done is 0;
+			job_n is n;
+		;;
+		while (One)
+		;;
+		while true
+			bln all: false;
+			locked jobs
+				all is (job_done >= job_n);
+			;;
+			if all
+				break;
+			;;
+			call OS.Yield;
+		;;
+		locked jobs
+			job_n is 0;
+		;;
+	[end]
+
+	[One: : bln]
+		int i: -1;
+		ptr<u8> of: 0;
+		locked jobs
+			if job_next < job_n
+				i is job_next;
+				job_next++;
+				of is job_of;
+			;;
+		;;
+		if i < 0 return false;
+		call MdHevcDec.Job: of as ptr<MdHevc> i;
+		locked jobs
+			job_done++;
+		;;
+	[end: true]
+
+	[Worker: int id: 0;]
+		while true
+			if not (One)
+				call OS.Yield;
+			;;
+		;;
+	[end]
+}

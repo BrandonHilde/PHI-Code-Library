@@ -1,0 +1,2106 @@
+# HEVC's slice data read (7.3.8): its CABAC bits made a list of what's to be done (hevcdata.phi), with the blocks'
+# motion worked out (8.5.3.2) as it goes, as reading what comes next may depend on it.
+
+use memory.mem;
+use user.math;
+use medialib.h264tables;
+use medialib.hevctables;
+use medialib.hevcsets;
+use medialib.hevcdata;
+
+# a block's motion: the vectors, and which picture of each list (-1: none)
+struct.MdHevcMotion
+{
+	u32 mv[2];
+	int from_[2];
+
+	[Same: ptr<MdHevcMotion> o: 0; : bln]
+		if from_:0 is not o.from_:0 or from_:1 is not o.from_:1 return false;
+		if from_:0 >= 0 and mv:0 is not o.mv:0 return false;
+		if from_:1 >= 0 and mv:1 is not o.mv:1 return false;
+	[end: true]
+
+	[Set: ptr<MdHevcMotion> o: 0;]
+		mv:0 is o.mv:0;
+		mv:1 is o.mv:1;
+		from_:0 is o.from_:0;
+		from_:1 is o.from_:1;
+	[end]
+}
+
+struct.MdHevcRead
+{
+	# the arithmetic decoder (9.3.4.3): value holds 16 bits, the 9 that are compared and 7 after them
+	ptr<u8> d;
+	int n;
+	int pos;
+	u32 value;
+	u32 range;
+	int need;                   # -8 to -1: bits until another byte's wanted
+	u8 ctx[176];
+	u8 saved[176];              # after a row's second block, for the next row's start (WPP)
+	u8 ended[176];              # at the end of a slice segment, for one that depends on it
+	u8 stat[4];                 # StatCoeff, and its saved ones
+	u8 stat_saved[4];
+	u8 stat_ended[4];
+
+	ptr<MdHevcWork> k;
+	ptr<MdHevcSps> sps;
+	ptr<MdHevcPps> pps;
+	ptr<MdHevcSlice> sl;
+	ptr<MdHevcPic> pic;
+	ptr<MdHevcPic> col;         # the picture temporal motion's from (0: none)
+	int slice;
+	int w4;
+	int ctb;                    # in raster order
+	ptr<u32> put;               # the list, and where in it we are
+	u32 used;
+
+	# the coding block being read
+	int cb_x;
+	int cb_y;
+	int cb_log2;
+	bln intra;
+	bln bypass;
+	int part;                   # PartMode: 0 2Nx2N, 1 2NxN, 2 Nx2N, 3 NxN, 4 2NxnU, 5 2NxnD, 6 nLx2N, 7 nRx2N
+	int luma_mode[4];
+	int chroma_mode[4];         # as read: 4 is luma's
+	int chroma_dir[4];          # and what that comes to
+	int max_depth;
+	bln left_edge;              # its left and top sides are to be filtered
+	bln top_edge;
+	int qp;                     # QpY of the block, or of the last
+	int qp_pred;                # qPY_PRED of the quantization group
+	bln qp_coded;
+	int qp_delta;
+	bln offs_coded;
+	int cb_offs;
+	int cr_offs;
+	int res_scale;
+	MdHevcMotion cand[6];
+
+	# ---------------------------------------------------------------- bits
+
+	[Begin: int start: 0;]
+		pos is start;
+		value is ((Byte) << 8) | (Byte);
+		range is 510;
+		need is -8;
+	[end]
+
+	[Byte: : u32]
+		pos++;
+		if pos > n return 0;
+	[end: d:(pos - 1)]
+
+	[Bin: int i: 0; : int]
+		unsafe
+			u32 s: ctx:i;
+			u32 lps: MdH264Tables.range_lps:(((s >> 1) * 4 + ((range >> 6) & 3)) as int);
+			range-- lps;
+			u32 scaled: range << 7;
+			if value < scaled
+				ctx:i is ((MdH264Tables.trans:(((s >> 1) * 2 + 1) as int) << 1) | (s & 1)) as u8;
+				if scaled < 0x8000
+					range is scaled >> 6;
+					value is value << 1;
+					need++;
+					if need is 0
+						need is -8;
+						value is value | (Byte);
+					;;
+				;;
+				return (s & 1) as int;
+			;;
+			value-- scaled;
+			int bit: 1 - (s & 1) as int;
+			u32 mps: s & 1;
+			if s < 2
+				mps is 1 - mps;
+			;;
+			ctx:i is ((MdH264Tables.trans:(((s >> 1) * 2) as int) << 1) | mps) as u8;
+			int by: MdHevcRenorm.by:((lps >> 3) as int);
+			value is value << by;
+			range is lps << by;
+			need++ by;
+			if need >= 0
+				value is value | ((Byte) << need);
+				need-- 8;
+			;;
+		;;
+	[end: bit]
+
+	[Even: : int]
+		value is value << 1;
+		need++;
+		if need is 0
+			need is -8;
+			value is value | (Byte);
+		;;
+		u32 scaled: range << 7;
+		if value >= scaled
+			value-- scaled;
+			return 1;
+		;;
+	[end: 0]
+
+	# so many even bins, the first the highest
+	[Evens: int many: 1; : int]
+		int v: 0;
+		u32 scaled: range << 7;
+		while many > 0
+			value is value << 1;
+			need++;
+			if need is 0
+				need is -8;
+				value is value | (Byte);
+			;;
+			v is v << 1;
+			if value >= scaled
+				value-- scaled;
+				v++;
+			;;
+			many--;
+		;;
+	[end: v]
+
+	[Last: : bln]
+		range-- 2;
+		u32 scaled: range << 7;
+		if value >= scaled return true;
+		if scaled < 0x8000
+			range is scaled >> 6;
+			value is value << 1;
+			need++;
+			if need is 0
+				need is -8;
+				value is value | (Byte);
+			;;
+		;;
+	[end: false]
+
+	# the next whole byte after what's been read, once Last has said so (the bits it's read ahead are 9 and what's
+	# been shifted since)
+	[Aligned: : int]
+	[end: (pos * 8 + need + 1 + 7) >> 3]
+
+	[Contexts]
+		# (9.3.2.2: initType, by the slice's kind and cabac_init_flag)
+		int kind: 0;
+		if sl.type is 1
+			kind is 1;
+			if sl.cabac_flip
+				kind is 2;
+			;;
+		;;
+		elif sl.type is 0
+			kind is 2;
+			if sl.cabac_flip
+				kind is 1;
+			;;
+		;;
+		int q: (Math.Clamp: sl.qp 0 51);
+		while int i: 0; i < MdHevcTables.CONTEXTS; i++;
+			int v: MdHevcTables.init:(kind * MdHevcTables.CONTEXTS + i);
+			int m: (v >> 4) * 5 - 45;
+			int c: ((v & 15) << 3) - 16;
+			int pre: (Math.Clamp: ((m * q) >> 4) + c 1 126);
+			if pre <= 63
+				ctx:i is ((63 - pre) << 1) as u8;
+			;;
+			else
+				ctx:i is (((pre - 64) << 1) | 1) as u8;
+			;;
+		;;
+		while int i: 0; i < 4; i++;
+			stat:i is 0;
+		;;
+	[end]
+
+	[Copy: ptr<u8> to: 0; ptr<u8> from: 0; ptr<u8> to_stat: 0; ptr<u8> from_stat: 0;]
+		call Mem.Copy: to from MdHevcTables.CONTEXTS;
+		call Mem.Copy: to_stat from_stat 4;
+	[end]
+
+	# ---------------------------------------------------------------- a slice segment (7.3.8.1)
+
+	# the segment whose bits are data, n long, from the block at address ts (in coding order). follows: it depends on the
+	# one before it. Throws when it's damaged, with what came before kept.
+	[Segment: ptr<MdHevcWork> work: 0; ptr<u8> data: 0; int length: 0; int start: 0; int ts: 0; bln follows: false; int slice_no: 0;]
+		k is work;
+		sps is k.sps;
+		pps is k.pps;
+		pic is k.pic;
+		slice is slice_no;
+		sl is k.slices:slice;
+		w4 is k.w4;
+		d is data;
+		n is length;
+		call Begin: start;
+		int cw: sps.ctb_w;
+		if follows
+			call Copy: addr ctx addr ended addr stat addr stat_ended;
+		;;
+		else
+			call Contexts;
+			qp is sl.qp;
+			cb_offs is 0;
+			cr_offs is 0;
+		;;
+		bln fresh: true;
+		int row_x: -1;                          # where the tile's row starts
+		while true
+			ctb is k.rs:ts;
+			int cx: ctb % cw;
+			int cy: ctb / cw;
+			k.slice_of:ctb is slice as u16;
+			call Near: ts cx cy;
+			bln tile_start: ts is 0;
+			if not tile_start
+				tile_start is (k.tile:ctb is not k.tile:(k.rs:(ts - 1)));
+			;;
+			bln row_start: cx is 0;
+			if not row_start
+				row_start is (k.tile:ctb is not k.tile:(ctb - 1));
+			;;
+			if row_start
+				row_x is cx;
+			;;
+			elif fresh
+				row_x is cx;
+				while row_x > 0 and k.tile:(ctb - cx + row_x - 1) is k.tile:ctb
+					row_x--;
+				;;
+			;;
+			# (9.3.1) what the contexts start from
+			if tile_start
+				if not fresh or follows
+					call Contexts;
+				;;
+				qp is sl.qp;
+			;;
+			elif pps.wpp and row_start
+				# as the row over it was after its second block, if that's of this slice and tile
+				if (k.near:ctb & MdHevcDo.UP_RIGHT) is not 0
+					call Copy: addr ctx addr saved addr stat addr stat_saved;
+				;;
+				elif not fresh or follows
+					call Contexts;
+				;;
+				qp is sl.qp;
+			;;
+			fresh is false;
+			call k.Reserve;
+			put is k.list;
+			used is k.used;
+			k.first:ctb is used;
+			if sl.sao or sl.sao_c
+				call Sao: cx cy;
+			;;
+			call Quad: cx << k.log2 cy << k.log2 k.log2 0;
+			unsafe
+				put:used is MdHevcDo.STOP;
+			;;
+			k.used is used + 1;
+			if pos > n + 8
+				throw 'a slice cut short';
+			;;
+			if pps.wpp and cx is row_x + 1
+				call Copy: addr saved addr ctx addr stat_saved addr stat;
+			;;
+			bln over: (Last);
+			ts++;
+			if over
+				call Copy: addr ended addr ctx addr stat_ended addr stat;
+				return;
+			;;
+			if ts >= k.ctbs
+				throw 'a slice that runs past its picture';
+			;;
+			int next_: k.rs:ts;
+			if k.slice_of:next_ is not 0xFFFF
+				throw 'a block coded twice';
+			;;
+			bln another: k.tile:next_ is not k.tile:ctb;
+			if pps.wpp and next_ / cw is not cy
+				another is true;
+			;;
+			if another
+				# end_of_subset_one_bit, and on from the next whole byte
+				if not (Last)
+					throw 'a damaged slice';
+				;;
+				call Begin: (Aligned);
+			;;
+		;;
+	[end]
+
+	# which of a coding tree block's neighbors are of its slice and tile, and here already
+	[Near: int ts: 0; int cx: 0; int cy: 0;]
+		int cw: sps.ctb_w;
+		int v: 0;
+		if cx > 0
+			if (Ours: ctb - 1)
+				v is MdHevcDo.LEFT;
+			;;
+		;;
+		if cy > 0
+			if (Ours: ctb - cw)
+				v is v | MdHevcDo.UP;
+			;;
+			if cx > 0
+				if (Ours: ctb - cw - 1)
+					v is v | MdHevcDo.UP_LEFT;
+				;;
+			;;
+			if cx + 1 < cw
+				if (Ours: ctb - cw + 1)
+					v is v | MdHevcDo.UP_RIGHT;
+				;;
+			;;
+		;;
+		k.near:ctb is v as u8;
+	[end]
+
+	[Ours: int o: 0; : bln]
+	[end: k.slice_of:o is slice and k.tile:o is k.tile:ctb]
+
+	# 7.3.8.3
+	[Sao: int cx: 0; int cy: 0;]
+		ptr<i16> to: k.sao + ctb * MdHevcDo.SAO * 2;
+		int from: -1;
+		if (k.near:ctb & MdHevcDo.LEFT) is not 0
+			if (Bin: MdHevcTables.SAO_MERGE) is 1
+				from is ctb - 1;
+			;;
+		;;
+		if from < 0 and (k.near:ctb & MdHevcDo.UP) is not 0
+			if (Bin: MdHevcTables.SAO_MERGE) is 1
+				from is ctb - sps.ctb_w;
+			;;
+		;;
+		k.any_sao is true;
+		if from >= 0
+			call Mem.Copy: to as ptr<u8> (k.sao + from * MdHevcDo.SAO * 2) as ptr<u8> MdHevcDo.SAO * 2;
+			# (merging takes what this slice does of it)
+			if not sl.sao
+				to:0 is 0;
+			;;
+			if not sl.sao_c
+				to:8 is 0;
+				to:16 is 0;
+			;;
+			return;
+		;;
+		int planes: 3;
+		if sps.array is 0
+			planes is 1;
+		;;
+		while int c: 0; c < planes; c++;
+			if (c is 0 and not sl.sao) or (c > 0 and not sl.sao_c)
+				continue;
+			;;
+			ptr<i16> o: to + c * 16;
+			if c < 2
+				int kind: (Bin: MdHevcTables.SAO_TYPE);
+				if kind is 1
+					kind is 1 + (Even);
+				;;
+				o:0 is kind as i16;
+			;;
+			else
+				o:0 is to:8;
+			;;
+			if o:0 is 0
+				continue;
+			;;
+			int bits: sps.depth;
+			int shift: pps.sao_shift;
+			if c > 0
+				bits is sps.depth_c;
+				shift is pps.sao_shift_c;
+			;;
+			int most: (1 << ((Math.Min: bits 10) - 5)) - 1;
+			int v[4];
+			while int i: 0; i < 4; i++;
+				int a: 0;
+				while a < most
+					if (Even) is 0
+						break;
+					;;
+					a++;
+				;;
+				v:i is a;
+			;;
+			if o:0 is 1
+				while int i: 0; i < 4; i++;
+					if v:i is not 0
+						if (Even) is 1
+							v:i is 0 - v:i;
+						;;
+					;;
+				;;
+				o:1 is (Evens: 5) as i16;
+			;;
+			else
+				v:2 is 0 - v:2;
+				v:3 is 0 - v:3;
+				if c is 2
+					o:1 is to:9;
+				;;
+				else
+					o:1 is (Evens: 2) as i16;
+				;;
+			;;
+			while int i: 0; i < 4; i++;
+				o:(2 + i) is (v:i * (1 << shift)) as i16;
+			;;
+		;;
+	[end]
+
+	# ---------------------------------------------------------------- the block tree (7.3.8.4)
+
+	[Quad: int x: 0; int y: 0; int log2: 6; int deep: 0;]
+		int size: 1 << log2;
+		bln split: log2 > sps.log2_cb;
+		if split and x + size <= sps.w and y + size <= sps.h
+			int c: 0;
+			int i: (y >> 2) * w4 + (x >> 2);
+			if (k.Has: x y x - 1 y)
+				if k.depth:(i - 1) > deep
+					c++;
+				;;
+			;;
+			if (k.Has: x y x y - 1)
+				if k.depth:(i - w4) > deep
+					c++;
+				;;
+			;;
+			split is ((Bin: MdHevcTables.SPLIT_CU + c) is 1);
+		;;
+		if pps.qp_delta and log2 >= k.log2 - pps.qp_depth
+			qp_coded is false;
+			qp_delta is 0;
+			# (8.6.1) the quantization group's predicted QP: of its left and top, if they're of this coding tree
+			# block, and of the block before it
+			int mask: (1 << k.log2) - 1;
+			int i: (y >> 2) * w4 + (x >> 2);
+			int a: qp;
+			int b: qp;
+			if (x & mask) is not 0
+				a is k.qp:(i - 1);
+			;;
+			if (y & mask) is not 0
+				b is k.qp:(i - w4);
+			;;
+			qp_pred is (a + b + 1) >> 1;
+		;;
+		if sl.cu_offsets and log2 >= k.log2 - pps.chroma_offset_depth
+			offs_coded is false;
+		;;
+		if not split
+			call Unit: x y log2 deep;
+			return;
+		;;
+		int half: size >> 1;
+		call Quad: x y log2 - 1 deep + 1;
+		if x + half < sps.w
+			call Quad: x + half y log2 - 1 deep + 1;
+		;;
+		if y + half < sps.h
+			call Quad: x y + half log2 - 1 deep + 1;
+		;;
+		if x + half < sps.w and y + half < sps.h
+			call Quad: x + half y + half log2 - 1 deep + 1;
+		;;
+	[end]
+
+	# a map filled over a square of 4x4s
+	[Fill: ptr<u8> map: 0; int x: 0; int y: 0; int log2: 3; int v: 0;]
+		int m: 1 << (log2 - 2);
+		unsafe
+			ptr<u8> row: map + (y >> 2) * w4 + (x >> 2);
+			while int r: 0; r < m; r++;
+				while int c: 0; c < m; c++;
+					row:c is v as u8;
+				;;
+				row is row + w4;
+			;;
+		;;
+	[end]
+
+	# a coding unit (7.3.8.5)
+	[Unit: int x: 0; int y: 0; int log2: 3; int deep: 0;]
+		cb_x is x;
+		cb_y is y;
+		cb_log2 is log2;
+		int size: 1 << log2;
+		int at_: (y >> 2) * w4 + (x >> 2);
+		if pps.qp_delta
+			call Qp;
+		;;
+		bypass is false;
+		if pps.bypass
+			bypass is ((Bin: MdHevcTables.BYPASS_CU) is 1);
+		;;
+		call Edges;
+		int flags: 0;
+		if bypass
+			flags is MdHevcDo.IS_KEPT;
+			k.kept is true;
+		;;
+		if deep > 0
+			call Fill: k.depth x y log2 deep;
+		;;
+		intra is true;
+		part is 0;
+		if sl.type is not 2
+			int c: 0;
+			if (k.Has: x y x - 1 y)
+				if (k.flags:(at_ - 1) & MdHevcDo.IS_SKIP) is not 0
+					c++;
+				;;
+			;;
+			if (k.Has: x y x y - 1)
+				if (k.flags:(at_ - w4) & MdHevcDo.IS_SKIP) is not 0
+					c++;
+				;;
+			;;
+			if (Bin: MdHevcTables.SKIP_CU + c) is 1
+				intra is false;
+				call Fill: k.flags x y log2 flags | MdHevcDo.IS_SKIP;
+				call Sides: x y size size true;
+				bln merged: (Block: x y size size 0 true);
+				call Fill: k.qp as ptr<u8> x y log2 qp & 255;
+				return;
+			;;
+			intra is ((Bin: MdHevcTables.PRED_MODE) is 1);
+		;;
+		if not intra or log2 is sps.log2_cb
+			call Part;
+		;;
+		if intra
+			flags is flags | MdHevcDo.IS_INTRA;
+		;;
+		call Fill: k.flags x y log2 flags;
+		call Sides: x y size size true;
+		bln coded: true;
+		if intra
+			if part is 0 and sps.pcm and log2 >= sps.pcm_min and log2 <= sps.pcm_max
+				if (Last)
+					if sps.pcm_no_filter
+						call Fill: k.flags x y log2 flags | MdHevcDo.IS_KEPT;
+						call Sides: x y size size true;
+						k.kept is true;
+					;;
+					call Pcm: x y log2;
+					call Fill: k.qp as ptr<u8> x y log2 qp & 255;
+					return;
+				;;
+			;;
+			call Modes: x y size;
+		;;
+		else
+			bln merged: false;
+			int h1: size >> 1;
+			int q1: size >> 2;
+			when part
+				is 0
+					merged is (Block: x y size size 0 false);
+				;;
+				is 1
+					merged is (Block: x y size h1 0 false);
+					merged is (Block: x y + h1 size h1 1 false);
+				;;
+				is 2
+					merged is (Block: x y h1 size 0 false);
+					merged is (Block: x + h1 y h1 size 1 false);
+				;;
+				is 4
+					merged is (Block: x y size q1 0 false);
+					merged is (Block: x y + q1 size size - q1 1 false);
+				;;
+				is 5
+					merged is (Block: x y size size - q1 0 false);
+					merged is (Block: x y + size - q1 size q1 1 false);
+				;;
+				is 6
+					merged is (Block: x y q1 size 0 false);
+					merged is (Block: x + q1 y size - q1 size 1 false);
+				;;
+				is 7
+					merged is (Block: x y size - q1 size 0 false);
+					merged is (Block: x + size - q1 y q1 size 1 false);
+				;;
+				else
+					merged is (Block: x y h1 h1 0 false);
+					merged is (Block: x + h1 y h1 h1 1 false);
+					merged is (Block: x y + h1 h1 h1 2 false);
+					merged is (Block: x + h1 y + h1 h1 h1 3 false);
+				;;
+			;;
+			if not (part is 0 and merged)
+				coded is ((Bin: MdHevcTables.ROOT_CBF) is 1);
+			;;
+		;;
+		if coded
+			max_depth is sps.depth_inter;
+			if intra
+				max_depth is sps.depth_intra;
+				if part is 3
+					max_depth++;
+				;;
+			;;
+			call Transforms: x y x y log2 0 0 15 0;
+		;;
+		call Fill: k.qp as ptr<u8> x y log2 qp & 255;
+	[end]
+
+	# QpY, from the group's predicted one and what's been added to it
+	[Qp]
+		int over: 6 * (sps.depth - 8);
+		qp is ((qp_pred + qp_delta + 52 + 2 * over) % (52 + over)) - over;
+	[end]
+
+	# part_mode (9.3.3.7)
+	[Part]
+		if (Bin: MdHevcTables.PART_MODE) is 1
+			part is 0;
+			return;
+		;;
+		if intra
+			part is 3;
+			return;
+		;;
+		if cb_log2 is sps.log2_cb
+			if cb_log2 is 3
+				part is 2 - (Bin: MdHevcTables.PART_MODE + 1);
+				return;
+			;;
+			if (Bin: MdHevcTables.PART_MODE + 1) is 1
+				part is 1;
+				return;
+			;;
+			part is 3 - (Bin: MdHevcTables.PART_MODE + 2);
+			return;
+		;;
+		int across: (Bin: MdHevcTables.PART_MODE + 1);      # (2NxN's kind)
+		if not sps.amp
+			part is 2 - across;
+			return;
+		;;
+		if (Bin: MdHevcTables.PART_MODE + 3) is 1
+			part is 2 - across;
+			return;
+		;;
+		part is 6 - 2 * across + (Even);
+	[end]
+
+	# ---------------------------------------------------------------- edges to be filtered (8.7.2.3)
+
+	# whether the coding block's left and top sides are
+	[Edges]
+		left_edge is false;
+		top_edge is false;
+		if sl.no_deblock return;
+		int mask: (1 << k.log2) - 1;
+		left_edge is cb_x > 0;
+		if left_edge and (cb_x & mask) is 0
+			left_edge is (Over: ctb - 1);
+		;;
+		top_edge is cb_y > 0;
+		if top_edge and (cb_y & mask) is 0
+			top_edge is (Over: ctb - sps.ctb_w);
+		;;
+	[end]
+
+	# whether the side between this coding tree block and another, before it, is
+	[Over: int o: 0; : bln]
+		if k.slice_of:o is 0xFFFF return false;
+		if k.slice_of:o is not slice and not sl.across return false;
+	[end: pps.across_tiles or k.tile:o is k.tile:ctb]
+
+	# a block's left and top sides marked: a transform block's, or a prediction block's
+	[Sides: int x: 0; int y: 0; int bw: 8; int bh: 8; bln tb: true;]
+		if sl.no_deblock return;
+		k.deblock is true;
+		bln v: (x & 7) is 0;
+		bln h: (y & 7) is 0;
+		if v and x is cb_x
+			v is left_edge;
+		;;
+		if h and y is cb_y
+			h is top_edge;
+		;;
+		if not v and not h return;
+		int fv: MdHevcDo.EDGE_V;
+		int fh: MdHevcDo.EDGE_H;
+		if tb
+			fv is fv | MdHevcDo.TB_V;
+			fh is fh | MdHevcDo.TB_H;
+		;;
+		unsafe
+			ptr<u8> o: k.flags + (y >> 2) * w4 + (x >> 2);
+			if v
+				while int i: 0; i < bh >> 2; i++;
+					o:(i * w4) is (o:(i * w4) | fv) as u8;
+				;;
+			;;
+			if h
+				while int i: 0; i < bw >> 2; i++;
+					o:i is (o:i | fh) as u8;
+				;;
+			;;
+		;;
+	[end]
+
+	# ---------------------------------------------------------------- pcm, and intra modes
+
+	[Pcm: int x: 0; int y: 0; int log2: 3;]
+		# the samples are plain bits, from the next whole byte
+		int bit: (Aligned) * 8;
+		int planes: 3;
+		if sps.array is 0
+			planes is 1;
+		;;
+		while int c: 0; c < planes; c++;
+			int pw: 1 << log2;
+			int ph: pw;
+			int bits: sps.pcm_bits;
+			int px: x;
+			int py: y;
+			if c > 0
+				bits is sps.pcm_bits_c;
+				if sps.array is not 3
+					pw is pw >> 1;
+					px is px >> 1;
+				;;
+				if sps.array is 1
+					ph is ph >> 1;
+					py is py >> 1;
+				;;
+			;;
+			put:used is (MdHevcDo.RAW | (c << 4)) as u32;
+			put:(used + 1) is px as u32 | (py as u32 << 16);
+			put:(used + 2) is pw as u32 | (ph as u32 << 16);
+			used++ 3;
+			int up: sps.depth - bits;
+			if c > 0
+				up is sps.depth_c - bits;
+			;;
+			while int i: 0; i < pw * ph; i++;
+				u32 v: 0;
+				while int b: 0; b < bits; b++;
+					int p: bit >> 3;
+					v is v << 1;
+					if p < n
+						v is v | ((d:p >> (7 - (bit & 7))) & 1);
+					;;
+					bit++;
+				;;
+				put:used is v << up;
+				used++;
+			;;
+		;;
+		call Begin: (bit + 7) >> 3;
+	[end]
+
+	# a coding block's intra modes (7.3.8.5, 8.4.2, 8.4.3)
+	[Modes: int x: 0; int y: 0; int size: 8;]
+		int parts: 1;
+		int ps: size;
+		if part is 3
+			parts is 4;
+			ps is size >> 1;
+		;;
+		int near_: 0;
+		while int i: 0; i < parts; i++;
+			near_ is near_ | ((Bin: MdHevcTables.PREV_INTRA) << i);
+		;;
+		int ls: cb_log2;
+		if parts is 4
+			ls--;
+		;;
+		while int i: 0; i < parts; i++;
+			int px: x + (i & 1) * ps;
+			int py: y + (i >> 1) * ps;
+			int idx: 0;
+			bln by_near: ((near_ >> i) & 1) is 1;
+			if by_near
+				idx is (Even);
+				if idx is 1
+					idx is 1 + (Even);
+				;;
+			;;
+			else
+				idx is (Evens: 5);
+			;;
+			# the modes likeliest, by those to its left and over it
+			int spot: (py >> 2) * w4 + (px >> 2);
+			int a: 1;
+			int b: 1;
+			if (k.Has: px py px - 1 py)
+				a is k.mode:(spot - 1);
+			;;
+			if (py & ((1 << k.log2) - 1)) is not 0
+				if (k.Has: px py px py - 1)
+					b is k.mode:(spot - w4);
+				;;
+			;;
+			int c0: a;
+			int c1: b;
+			int c2: 0;
+			if a is b
+				if a < 2
+					c0 is 0;
+					c1 is 1;
+					c2 is 26;
+				;;
+				else
+					c1 is 2 + ((a + 29) % 32);
+					c2 is 2 + ((a - 2 + 1) % 32);
+				;;
+			;;
+			elif a is not 0 and b is not 0
+				c2 is 0;
+			;;
+			elif a is not 1 and b is not 1
+				c2 is 1;
+			;;
+			else
+				c2 is 26;
+			;;
+			int m: 0;
+			if by_near
+				m is c0;
+				if idx is 1
+					m is c1;
+				;;
+				if idx is 2
+					m is c2;
+				;;
+			;;
+			else
+				# what's left, in order
+				int t: 0;
+				if c0 > c1
+					t is c0;
+					c0 is c1;
+					c1 is t;
+				;;
+				if c0 > c2
+					t is c0;
+					c0 is c2;
+					c2 is t;
+				;;
+				if c1 > c2
+					t is c1;
+					c1 is c2;
+					c2 is t;
+				;;
+				m is idx;
+				if m >= c0
+					m++;
+				;;
+				if m >= c1
+					m++;
+				;;
+				if m >= c2
+					m++;
+				;;
+			;;
+			luma_mode:i is m;
+			call Fill: k.mode px py ls m;
+		;;
+		if sps.array is 0 return;
+		int chromas: 1;
+		if parts is 4 and sps.array is 3
+			chromas is 4;
+		;;
+		while int i: 0; i < chromas; i++;
+			int v: 4;
+			if (Bin: MdHevcTables.CHROMA_MODE) is 1
+				v is (Evens: 2);
+			;;
+			chroma_mode:i is v;
+			int m: luma_mode:i;
+			if v < 4
+				int four: 0 26 10 1;
+				v is four:v;
+				if v is m
+					v is 34;
+				;;
+				m is v;
+			;;
+			if sps.array is 2
+				m is MdHevcTables.mode422:m;
+			;;
+			chroma_dir:i is m;
+		;;
+	[end]
+
+	# ---------------------------------------------------------------- transforms (7.3.8.8)
+
+	# cbf: which chroma blocks may have coefficients (bits 0 and 1 Cb's, the second for 4:2:2; 2 and 3 Cr's). blk: which
+	# of its parent's four it is; quarter: which of the coding block's (for its intra mode)
+	[Transforms: int x: 0; int y: 0; int bx: 0; int by: 0; int log2: 3; int deep: 0; int blk: 0; int cbf: 0; int quarter: 0;]
+		bln split: false;
+		if log2 <= sps.log2_max_tb and log2 > sps.log2_tb and deep < max_depth and not (intra and part is 3 and deep is 0)
+			split is ((Bin: MdHevcTables.SPLIT_TU + 5 - log2) is 1);
+		;;
+		else
+			split is log2 > sps.log2_max_tb or (intra and part is 3 and deep is 0) or (sps.depth_inter is 0 and not intra and part is not 0 and deep is 0);
+		;;
+		int cb: 0;
+		int cr: 0;
+		if (log2 > 2 and sps.array is not 0) or sps.array is 3
+			bln two: sps.array is 2 and (not split or log2 is 3);
+			if (cbf & 3) is not 0
+				cb is (Bin: MdHevcTables.CBF_CHROMA + deep);
+				if two
+					cb is cb | ((Bin: MdHevcTables.CBF_CHROMA + deep) << 1);
+				;;
+			;;
+			if (cbf & 12) is not 0
+				cr is (Bin: MdHevcTables.CBF_CHROMA + deep);
+				if two
+					cr is cr | ((Bin: MdHevcTables.CBF_CHROMA + deep) << 1);
+				;;
+			;;
+		;;
+		elif log2 is 2 and deep > 0
+			cb is cbf & 3;
+			cr is (cbf >> 2) & 3;
+		;;
+		cbf is cb | (cr << 2);
+		if split
+			int h: 1 << (log2 - 1);
+			while int i: 0; i < 4; i++;
+				int q: quarter;
+				if deep is 0
+					q is i;
+				;;
+				call Transforms: x + (i & 1) * h y + (i >> 1) * h x y log2 - 1 deep + 1 i cbf q;
+			;;
+			return;
+		;;
+		int luma: 1;
+		if intra or deep > 0 or cbf is not 0
+			int c: 0;
+			if deep is 0
+				c is 1;
+			;;
+			luma is (Bin: MdHevcTables.CBF_LUMA + c);
+		;;
+		if deep > 0
+			call Sides: x y 1 << log2 1 << log2 true;
+		;;
+		if luma is 1
+			int m: 1 << (log2 - 2);
+			unsafe
+				ptr<u8> row: k.flags + (y >> 2) * w4 + (x >> 2);
+				while int r: 0; r < m; r++;
+					while int c: 0; c < m; c++;
+						row:c is (row:c | MdHevcDo.CODED) as u8;
+					;;
+					row is row + w4;
+				;;
+			;;
+		;;
+		# ---- the transform unit (7.3.8.10)
+		if luma is 1 or cbf is not 0
+			if pps.qp_delta and not qp_coded
+				call Delta;
+			;;
+			if sl.cu_offsets and cbf is not 0 and not bypass and not offs_coded
+				cb_offs is 0;
+				cr_offs is 0;
+				if (Bin: MdHevcTables.CHROMA_QP) is 1
+					int i: 0;
+					while i < pps.chroma_offset_n - 1
+						if (Bin: MdHevcTables.CHROMA_QP_IDX) is 0
+							break;
+						;;
+						i++;
+					;;
+					cb_offs is pps.cb_list:i;
+					cr_offs is pps.cr_list:i;
+				;;
+				offs_coded is true;
+			;;
+		;;
+		int q: 0;
+		if part is 3
+			q is quarter;
+		;;
+		res_scale is 0;
+		if intra
+			call Predict: 0 x y log2 luma_mode:q;
+		;;
+		if luma is 1
+			call Residue: 0 x y log2 luma_mode:q;
+		;;
+		if sps.array is 0 return;
+		int cq: 0;
+		int cx: x;
+		int cy: y;
+		int cl: log2;
+		if sps.array is 3
+			cq is q;
+		;;
+		else
+			if log2 is 2
+				# (four 4x4s' chroma is one 4x4, with the last of them)
+				if blk is not 3 return;
+				cx is bx;
+				cy is by;
+			;;
+			else
+				cl is log2 - 1;
+			;;
+			cx is cx >> 1;
+			if sps.array is 1
+				cy is cy >> 1;
+			;;
+		;;
+		int down: 1;
+		if sps.array is 2
+			down is 2;
+		;;
+		while int c: 1; c < 3; c++;
+			int holds: cb;
+			if c is 2
+				holds is cr;
+			;;
+			res_scale is 0;
+			if pps.cross and luma is 1 and sps.array is 3
+				bln may: true;
+				if intra
+					may is (chroma_mode:cq is 4);
+				;;
+				if may
+					int a: 0;
+					while a < 4
+						if (Bin: MdHevcTables.RES_SCALE + (c - 1) * 4 + a) is 0
+							break;
+						;;
+						a++;
+					;;
+					if a > 0
+						res_scale is 1 << (a - 1);
+						if (Bin: MdHevcTables.RES_SIGN + c - 1) is 1
+							res_scale is 0 - res_scale;
+						;;
+					;;
+				;;
+			;;
+			while int t: 0; t < down; t++;
+				int ty: cy + (t << cl);
+				if intra
+					call Predict: c cx ty cl chroma_dir:cq;
+				;;
+				if ((holds >> t) & 1) is 1
+					call Residue: c cx ty cl chroma_dir:cq;
+				;;
+				elif res_scale is not 0
+					unsafe
+						put:used is (MdHevcDo.RESIDUE | (c << 4) | (cl << 8)) as u32;
+						put:(used + 1) is cx as u32 | (ty as u32 << 16);
+						put:(used + 2) is (res_scale & 255) as u32 << 8;
+						put:(used + 3) is 0;
+						used++ 4;
+					;;
+				;;
+			;;
+		;;
+	[end]
+
+	# cu_qp_delta_abs and its sign (9.3.3.10)
+	[Delta]
+		int v: (Bin: MdHevcTables.QP_DELTA);
+		if v is 1
+			while v < 5
+				if (Bin: MdHevcTables.QP_DELTA + 1) is 0
+					break;
+				;;
+				v++;
+			;;
+			if v is 5
+				v++ (Golomb: 0);
+			;;
+		;;
+		if v > 0
+			if (Even) is 1
+				v is 0 - v;
+			;;
+		;;
+		int over: 6 * (sps.depth - 8);
+		if v < -26 - over / 2 or v > 25 + over / 2
+			throw 'a QP that's out of range';
+		;;
+		qp_delta is v;
+		qp_coded is true;
+		call Qp;
+	[end]
+
+	# k-th order Exp-Golomb, of even bins
+	[Golomb: int order: 0; : int]
+		int v: 0;
+		while (Even) is 1
+			v++ 1 << order;
+			order++;
+			if order > 24
+				throw 'a number that's too big';
+			;;
+		;;
+		if order > 0
+			v++ (Evens: order);
+		;;
+	[end: v]
+
+	[Predict: int c: 0; int x: 0; int y: 0; int log2: 2; int dir: 0;]
+		unsafe
+			u32 v: (MdHevcDo.INTRA | (c << 4) | (log2 << 8) | (dir << 16)) as u32;
+			if sps.implicit_rdpcm and bypass
+				v is v | 0x1000000;
+			;;
+			put:used is v;
+			put:(used + 1) is x as u32 | (y as u32 << 16);
+			used++ 2;
+		;;
+	[end]
+
+	# the QP a plane's residue is scaled by (8.6.1), with what its depth adds
+	[PlaneQp: int c: 0; : int]
+		if c is 0 return qp + 6 * (sps.depth - 8);
+		int o: pps.cb_qp + sl.cb_qp + cb_offs;
+		if c is 2
+			o is pps.cr_qp + sl.cr_qp + cr_offs;
+		;;
+		int over: 6 * (sps.depth_c - 8);
+		int v: (Math.Clamp: qp + o 0 - over 57);
+		if sps.array is 1
+			if v >= 30
+				if v >= 43
+					v is v - 6;
+				;;
+				else
+					v is MdHevcTables.chroma_qp:(v - 30);
+				;;
+			;;
+		;;
+		elif v > 51
+			v is 51;
+		;;
+	[end: v + over]
+
+	# a transform block's coefficients (7.3.8.11)
+	[Residue: int c: 0; int x: 0; int y: 0; int log2: 2; int dir: 0;]
+		unsafe
+			u32 what: (MdHevcDo.RESIDUE | (c << 4) | (log2 << 8)) as u32;
+			bln skip: false;
+			int ci: 0;
+			if c > 0
+				ci is 1;
+			;;
+			if pps.tskip and not bypass and log2 <= pps.max_tskip
+				skip is ((Bin: MdHevcTables.TSKIP + ci) is 1);
+			;;
+			bln explicit: false;
+			bln flat: skip or bypass;
+			if flat
+				if bypass
+					what is what | MdHevcDo.BYPASS;
+				;;
+				else
+					what is what | MdHevcDo.SKIP;
+				;;
+				if not intra and sps.explicit_rdpcm
+					explicit is ((Bin: MdHevcTables.RDPCM + ci) is 1);
+					if explicit
+						if (Bin: MdHevcTables.RDPCM_DIR + ci) is 1
+							what is what | MdHevcDo.DOWN;
+						;;
+						else
+							what is what | MdHevcDo.ACROSS;
+						;;
+					;;
+				;;
+				if intra and sps.implicit_rdpcm
+					if dir is 10
+						what is what | MdHevcDo.ACROSS;
+					;;
+					elif dir is 26
+						what is what | MdHevcDo.DOWN;
+					;;
+				;;
+				if intra and sps.skip_rotate and log2 is 2
+					what is what | MdHevcDo.TURN;
+				;;
+			;;
+			elif intra and c is 0 and log2 is 2
+				what is what | MdHevcDo.DST;
+			;;
+			if c is 0 and pps.cross and sps.array is 3
+				what is what | MdHevcDo.KEEP;
+			;;
+			# where the last one is
+			int off: 0;
+			int sh: 0;
+			if c is 0
+				off is 3 * (log2 - 2) + ((log2 - 1) >> 2);
+				sh is (log2 + 1) >> 2;
+			;;
+			else
+				off is 15;
+				sh is log2 - 2;
+			;;
+			int most: (log2 << 1) - 1;
+			int lx: 0;
+			while lx < most
+				if (Bin: MdHevcTables.LAST_X + off + (lx >> sh)) is 0
+					break;
+				;;
+				lx++;
+			;;
+			int ly: 0;
+			while ly < most
+				if (Bin: MdHevcTables.LAST_Y + off + (ly >> sh)) is 0
+					break;
+				;;
+				ly++;
+			;;
+			if lx > 3
+				int m: (lx >> 1) - 1;
+				lx is (1 << m) * (2 + (lx & 1)) + (Evens: m);
+			;;
+			if ly > 3
+				int m: (ly >> 1) - 1;
+				ly is (1 << m) * (2 + (ly & 1)) + (Evens: m);
+			;;
+			int scan: 0;
+			if intra and (log2 is 2 or (log2 is 3 and (c is 0 or sps.array is 3)))
+				if dir >= 6 and dir <= 14
+					scan is 2;
+				;;
+				elif dir >= 22 and dir <= 30
+					scan is 1;
+				;;
+			;;
+			if scan is 2
+				int t: lx;
+				lx is ly;
+				ly is t;
+			;;
+			# which 4x4 that's in, and which place there
+			ptr<u8> in4: (addr MdHevcTables.scan4) as ptr<u8> + scan * 16;
+			ptr<u8> subs: (addr MdHevcRenorm.one) as ptr<u8>;
+			int i: 0;
+			int sx: lx >> 2;
+			int sy: ly >> 2;
+			if log2 is 3
+				subs is (addr MdHevcTables.scan2) as ptr<u8> + scan * 4;
+				i is MdHevcTables.place2:(scan * 4 + sy * 2 + sx);
+			;;
+			elif log2 is 4
+				subs is (addr MdHevcTables.scan4) as ptr<u8> + scan * 16;
+				i is MdHevcTables.place4:(scan * 16 + sy * 4 + sx);
+			;;
+			elif log2 is 5
+				subs is (addr MdHevcTables.scan8) as ptr<u8> + scan * 64;
+				i is MdHevcTables.place8:(scan * 64 + sy * 8 + sx);
+			;;
+			int last: MdHevcTables.place4:(scan * 16 + (ly & 3) * 4 + (lx & 3));
+			int last_sub: i;
+			bln hiding: pps.hide_signs and not bypass and not explicit;
+			if hiding and intra and sps.implicit_rdpcm and skip and (dir is 10 or dir is 26)
+				hiding is false;
+			;;
+			u64 coded: 0;                       # the 4x4s that have any, by y * 8 + x
+			int c1: 1;
+			u32 head: used;
+			used++ 4;
+			ptr<u32> o: put + used * 4;
+			int count: 0;
+			int wide: (1 << (log2 - 2)) - 1;
+			int sig_base: MdHevcTables.SIG;
+			if c > 0
+				sig_base is MdHevcTables.SIG + 27;
+			;;
+			int kind_base: 0;                   # (what a place's context counts from, after the first 4x4)
+			if c is 0
+				kind_base is 21;
+				if log2 is 3
+					kind_base is 15;
+					if scan is 0
+						kind_base is 9;
+					;;
+				;;
+			;;
+			else
+				kind_base is 12;
+				if log2 is 3
+					kind_base is 9;
+				;;
+			;;
+			bln one_ctx: sps.skip_context and flat;
+			int places[16];
+			while i >= 0
+				int sub: subs:i;
+				sx is sub & 15;
+				sy is sub >> 4;
+				int near_: 0;
+				if sx < wide
+					near_ is ((coded >> (sy * 8 + sx + 1)) & 1) as int;
+				;;
+				if sy < wide
+					near_ is near_ | (((coded >> (sy * 8 + sx + 8)) & 1) as int << 1);
+				;;
+				bln holds: true;
+				bln sure: false;                # (it has one, and it hasn't been seen: the first place's then)
+				if i < last_sub and i > 0
+					int cc: ci * 2;
+					if near_ is not 0
+						cc++;
+					;;
+					holds is ((Bin: MdHevcTables.CODED_SUB + cc) is 1);
+					sure is true;
+				;;
+				if not holds
+					i--;
+					continue;
+				;;
+				coded is coded | ((1 as u64) << (sy * 8 + sx));
+				int m: 0;
+				int from: 15;
+				if i is last_sub
+					places:0 is last;
+					m is 1;
+					from is last - 1;
+				;;
+				# which places have one
+				int place: from;
+				while place >= 0
+					if place is 0 and sure
+						# (all the others hadn't)
+						places:m is 0;
+						m++;
+						break;
+					;;
+					int cs: 0;
+					if one_ctx
+						cs is MdHevcTables.SIG + 42 + ci;
+					;;
+					elif log2 is 2
+						int v: in4:place;
+						cs is sig_base + MdHevcTables.sig4:((v >> 4) * 4 + (v & 15));
+					;;
+					elif place is 0 and i is 0
+						cs is sig_base;
+					;;
+					else
+						cs is sig_base + kind_base + MdHevcRenorm.near:(near_ * 64 + in4:place);
+						if c is 0 and i > 0
+							cs++ 3;
+						;;
+					;;
+					if (Bin: cs) is 1
+						places:m is place;
+						m++;
+						sure is false;
+					;;
+					place--;
+				;;
+				if m is 0
+					i--;
+					continue;
+				;;
+				# how big they are: more than one, more than two
+				int set: 0;
+				if i > 0 and c is 0
+					set is 2;
+				;;
+				if c1 is 0
+					set++;
+				;;
+				c1 is 1;
+				int g_base: MdHevcTables.GREATER1 + ci * 16 + set * 4;
+				int levels[16];
+				int first_big: -1;
+				int eight: m;
+				if eight > 8
+					eight is 8;
+				;;
+				while int j: 0; j < eight; j++;
+					int g: (Bin: g_base + c1);
+					levels:j is 1 + g;
+					if g is 1
+						c1 is 0;
+						if first_big < 0
+							first_big is j;
+						;;
+					;;
+					elif c1 > 0 and c1 < 3
+						c1++;
+					;;
+				;;
+				if first_big >= 0
+					levels:first_big is 2 + (Bin: MdHevcTables.GREATER2 + ci * 4 + set);
+				;;
+				bln hide: hiding and places:0 - places:(m - 1) > 3;
+				int signs: m;
+				if hide
+					signs--;
+				;;
+				int sign: (Evens: signs) << (32 - signs);
+				if signs is 0
+					sign is 0;
+				;;
+				# and what's left of them
+				int rice: 0;
+				int sb: 0;
+				bln counted: false;
+				if sps.rice
+					sb is 2 - ci * 2;
+					if flat
+						sb++;
+					;;
+					rice is stat:sb >> 2;
+				;;
+				int sum: 0;
+				u32 corner: (sx << 2) as u32 | ((sy << 2) as u32 << 5);
+				while int j: 0; j < m; j++;
+					int v: 1;
+					int base: 1;
+					if j < 8
+						v is levels:j;
+						base is 2;
+						if j is first_big
+							base is 3;
+						;;
+					;;
+					if v is base
+						int rem: (Rest: rice);
+						v++ rem;
+						if v > 3 * (1 << rice)
+							if sps.rice
+								rice++;
+							;;
+							elif rice < 4
+								rice++;
+							;;
+						;;
+						if sps.rice and not counted
+							counted is true;
+							int st: stat:sb;
+							if rem >= 3 << (st >> 2)
+								stat:sb is (st + 1) as u8;
+							;;
+							elif 2 * rem < 1 << (st >> 2) and st > 0
+								stat:sb is (st - 1) as u8;
+							;;
+						;;
+					;;
+					sum++ v;
+					if j < signs
+						if sign < 0
+							v is 0 - v;
+						;;
+						sign is sign << 1;
+					;;
+					elif (sum & 1) is 1
+						v is 0 - v;
+					;;
+					if v > 32767
+						v is 32767;
+					;;
+					if v < -32768
+						v is -32768;
+					;;
+					int at4: in4:(places:j);
+					o:count is (corner + (at4 & 15) as u32 + ((at4 >> 4) as u32 << 5)) | (v as u32 << 16);
+					count++;
+				;;
+				i--;
+			;;
+			used++ count as u32;
+			put:head is what;
+			put:(head + 1) is x as u32 | (y as u32 << 16);
+			int id: c;
+			if not intra
+				id++ 3;
+			;;
+			put:(head + 2) is (PlaneQp: c) as u32 | ((res_scale & 255) as u32 << 8) | (id as u32 << 16);
+			put:(head + 3) is count as u32;
+		;;
+	[end]
+
+	# coeff_abs_level_remaining (9.3.3.11)
+	[Rest: int rice: 0; : int]
+		int pre: 0;
+		while (Even) is 1
+			pre++;
+			if pre > 31
+				throw 'a coefficient that's too big';
+			;;
+		;;
+		if pre <= 3
+			if rice is 0 return pre;
+			return (pre << rice) + (Evens: rice);
+		;;
+		int more: pre - 3 + rice;
+		if more > 30
+			throw 'a coefficient that's too big';
+		;;
+	[end: (((1 << (pre - 3)) + 2) << rice) + (Evens: more)]
+
+	# ---------------------------------------------------------------- motion (7.3.8.6)
+
+	# a prediction block read, its motion put in the maps and it on the list: true if its motion's merged
+	[Block: int x: 0; int y: 0; int bw: 8; int bh: 8; int idx: 0; bln skipped: false; : bln]
+		bln merged: skipped;
+		if not merged
+			merged is ((Bin: MdHevcTables.MERGE_FLAG) is 1);
+		;;
+		MdHevcMotion m;
+		if merged
+			int which: 0;
+			if sl.merges > 1
+				which is (Bin: MdHevcTables.MERGE_IDX);
+				if which is 1
+					while which < sl.merges - 1
+						if (Even) is 0
+							break;
+						;;
+						which++;
+					;;
+				;;
+			;;
+			call Merge: x y bw bh idx which addr m;
+		;;
+		else
+			int uses: 1;                        # (1 list 0, 2 list 1, 3 both)
+			if sl.type is 0
+				bln both: false;
+				if bw + bh is not 12
+					both is ((Bin: MdHevcTables.INTER_IDC + (Deep: x y)) is 1);
+				;;
+				if both
+					uses is 3;
+				;;
+				else
+					uses is 1 + (Bin: MdHevcTables.INTER_IDC + 4);
+				;;
+			;;
+			m.from_:0 is -1;
+			m.from_:1 is -1;
+			m.mv:0 is 0;
+			m.mv:1 is 0;
+			int dx[2];
+			int dy[2];
+			int mvp[2];
+			while int l: 0; l < 2; l++;
+				dx:l is 0;
+				dy:l is 0;
+				mvp:l is 0;
+				if ((uses >> l) & 1) is 0
+					continue;
+				;;
+				m.from_:l is (RefIdx: sl.n:l);
+				if not (l is 1 and sl.l1_zero and uses is 3)
+					call Difference: addr dx:l addr dy:l;
+				;;
+				mvp:l is (Bin: MdHevcTables.MVP_FLAG);
+			;;
+			while int l: 0; l < 2; l++;
+				if ((uses >> l) & 1) is 1
+					u32 p: (Predicted: x y bw bh idx l m.from_:l mvp:l);
+					u32 vx: (p + dx:l as u32) & 0xFFFF;
+					u32 vy: ((p >> 16) + dy:l as u32) & 0xFFFF;
+					m.mv:l is vx | (vy << 16);
+				;;
+			;;
+		;;
+		# into the maps
+		unsafe
+			int a: (y >> 2) * w4 + (x >> 2);
+			int cols: bw >> 2;
+			int rows: bh >> 2;
+			ptr<u32> mvs: pic.mvs + a * 8;
+			ptr<i8> refs: pic.refs + a * 2;
+			u32 m0: m.mv:0;
+			u32 m1: m.mv:1;
+			i8 r0: m.from_:0 as i8;
+			i8 r1: m.from_:1 as i8;
+			while int r: 0; r < rows; r++;
+				while int c: 0; c < cols; c++;
+					mvs:(c * 2) is m0;
+					mvs:(c * 2 + 1) is m1;
+					refs:(c * 2) is r0;
+					refs:(c * 2 + 1) is r1;
+				;;
+				mvs is mvs + w4 * 8;
+				refs is refs + w4 * 2;
+			;;
+			put:used is MdHevcDo.INTER;
+			put:(used + 1) is x as u32 | (y as u32 << 16);
+			put:(used + 2) is bw as u32 | (bh as u32 << 16);
+			used++ 3;
+		;;
+		if idx > 0
+			call Sides: x y bw bh false;
+		;;
+	[end: merged]
+
+	[Deep: int x: 0; int y: 0; : int]
+	[end: k.log2 - cb_log2]
+
+	[RefIdx: int count: 1; : int]
+		int most: count - 1;
+		int v: 0;
+		while v < most
+			int b: 0;
+			if v < 2
+				b is (Bin: MdHevcTables.REF_IDX + v);
+			;;
+			else
+				b is (Even);
+			;;
+			if b is 0 return v;
+			v++;
+		;;
+	[end: v]
+
+	# mvd_coding (7.3.8.9)
+	[Difference: ptr<int> dx: 0; ptr<int> dy: 0;]
+		int x0: (Bin: MdHevcTables.MVD0);
+		int y0: (Bin: MdHevcTables.MVD0);
+		int x1: 0;
+		int y1: 0;
+		if x0 is 1
+			x1 is (Bin: MdHevcTables.MVD1);
+		;;
+		if y0 is 1
+			y1 is (Bin: MdHevcTables.MVD1);
+		;;
+		if x0 is 1
+			int v: 1;
+			if x1 is 1
+				v is 2 + (Golomb: 1);
+			;;
+			if (Even) is 1
+				v is 0 - v;
+			;;
+			dx:0 is v;
+		;;
+		if y0 is 1
+			int v: 1;
+			if y1 is 1
+				v is 2 + (Golomb: 1);
+			;;
+			if (Even) is 1
+				v is 0 - v;
+			;;
+			dy:0 is v;
+		;;
+	[end]
+
+	# whether a prediction block may use the motion at (xn, yn) (6.4.2), and what it is
+	[Motion: int x: 0; int y: 0; int bw: 8; int bh: 8; int idx: 0; int xn: 0; int yn: 0; ptr<MdHevcMotion> to: 0; : bln]
+		int size: 1 << cb_log2;
+		if xn >= cb_x and yn >= cb_y and xn < cb_x + size and yn < cb_y + size
+			# of its own coding block: what's been read already (the second of four can't use the third)
+			if bw << 1 is size and bh << 1 is size and idx is 1 and cb_y + bh <= yn and cb_x + bw > xn return false;
+			if yn >= y and (xn >= x + bw or yn >= y + bh) return false;
+		;;
+		elif not (k.Has: x y xn yn)
+			return false;
+		;;
+		unsafe
+			int a: ((yn >> 2) * w4 + (xn >> 2)) * 2;
+			to.from_:0 is pic.refs:a;
+			to.from_:1 is pic.refs:(a + 1);
+			to.mv:0 is pic.mvs:a;
+			to.mv:1 is pic.mvs:(a + 1);
+		;;
+	[end: to.from_:0 >= 0 or to.from_:1 >= 0]
+
+	# 8.5.3.2.2: the which-th of the motions it may be merged with
+	[Merge: int x: 0; int y: 0; int bw: 8; int bh: 8; int idx: 0; int which: 0; ptr<MdHevcMotion> to: 0;]
+		int ow: bw;
+		int oh: bh;
+		int pm: part;
+		int level: pps.merge_level;
+		if level > 2 and cb_log2 is 3
+			# (all of an 8x8's share one list)
+			x is cb_x;
+			y is cb_y;
+			bw is 8;
+			bh is 8;
+			idx is 0;
+			pm is 0;
+		;;
+		int count: (Spatial: x y bw bh idx pm level which);
+		if count <= which
+			# the temporal one
+			if count < sl.merges and sl.tmvp
+				ptr<MdHevcMotion> c: addr cand:count;
+				c.from_:0 is -1;
+				c.from_:1 is -1;
+				if (Temporal: x y bw bh 0 0 addr c.mv:0)
+					c.from_:0 is 0;
+				;;
+				if sl.type is 0
+					if (Temporal: x y bw bh 1 0 addr c.mv:1)
+						c.from_:1 is 0;
+					;;
+				;;
+				if c.from_:0 >= 0 or c.from_:1 >= 0
+					count++;
+				;;
+			;;
+			# two of them put together (8.5.3.2.4)
+			if sl.type is 0 and count > 1 and count < sl.merges
+				int orig: count;
+				u8 firsts: 0 1 0 2 1 2 0 3 1 3 2 3;
+				u8 seconds: 1 0 2 0 2 1 3 0 3 1 3 2;
+				while int i: 0; i < orig * (orig - 1) and count < sl.merges; i++;
+					ptr<MdHevcMotion> a: addr cand:(firsts:i);
+					ptr<MdHevcMotion> b: addr cand:(seconds:i);
+					if a.from_:0 < 0 or b.from_:1 < 0
+						continue;
+					;;
+					if sl.slots:(a.from_:0) is sl.slots:(16 + b.from_:1) and a.mv:0 is b.mv:1
+						continue;
+					;;
+					ptr<MdHevcMotion> c: addr cand:count;
+					c.from_:0 is a.from_:0;
+					c.mv:0 is a.mv:0;
+					c.from_:1 is b.from_:1;
+					c.mv:1 is b.mv:1;
+					count++;
+				;;
+			;;
+			# and ones that don't move
+			int refs_: sl.n:0;
+			if sl.type is 0 and sl.n:1 < refs_
+				refs_ is sl.n:1;
+			;;
+			int zero: 0;
+			while count <= which
+				ptr<MdHevcMotion> c: addr cand:count;
+				int r: 0;
+				if zero < refs_
+					r is zero;
+				;;
+				c.from_:0 is r;
+				c.from_:1 is -1;
+				if sl.type is 0
+					c.from_:1 is r;
+				;;
+				c.mv:0 is 0;
+				c.mv:1 is 0;
+				zero++;
+				count++;
+			;;
+		;;
+		call to.Set: addr cand:which;
+		if to.from_:0 >= 0 and to.from_:1 >= 0 and ow + oh is 12
+			to.from_:1 is -1;
+		;;
+	[end]
+
+	# 8.5.3.2.3: those beside it, into cand: how many (no more than it takes to have the which-th)
+	[Spatial: int x: 0; int y: 0; int bw: 8; int bh: 8; int idx: 0; int pm: 0; int level: 2; int which: 0; : int]
+		int count: 0;
+		MdHevcMotion a1;
+		MdHevcMotion b1;
+		MdHevcMotion o;
+		bln has_a1: false;
+		bln has_b1: false;
+		int lx: x >> level;
+		int ly: y >> level;
+		if not (idx is 1 and (pm is 2 or pm is 6 or pm is 7))
+			int xn: x - 1;
+			int yn: y + bh - 1;
+			if not (xn >> level is lx and yn >> level is ly)
+				has_a1 is (Motion: x y bw bh idx xn yn addr a1);
+			;;
+		;;
+		if has_a1
+			call cand:count.Set: addr a1;
+			count++;
+			if count > which return count;
+		;;
+		if not (idx is 1 and (pm is 1 or pm is 4 or pm is 5))
+			int xn: x + bw - 1;
+			int yn: y - 1;
+			if not (xn >> level is lx and yn >> level is ly)
+				has_b1 is (Motion: x y bw bh idx xn yn addr b1);
+			;;
+		;;
+		if has_b1
+			bln same: false;
+			if has_a1
+				same is (b1.Same: addr a1);
+			;;
+			# (the same: not another candidate, but still there to be compared with)
+			if not same
+				call cand:count.Set: addr b1;
+				count++;
+				if count > which return count;
+			;;
+		;;
+		int xb0: x + bw;
+		int yb0: y - 1;
+		if not (xb0 >> level is lx and yb0 >> level is ly)
+			if (Motion: x y bw bh idx xb0 yb0 addr o)
+				bln same: false;
+				if has_b1
+					same is (o.Same: addr b1);
+				;;
+				if not same
+					call cand:count.Set: addr o;
+					count++;
+					if count > which return count;
+				;;
+			;;
+		;;
+		int xa0: x - 1;
+		int ya0: y + bh;
+		if not (xa0 >> level is lx and ya0 >> level is ly)
+			if (Motion: x y bw bh idx xa0 ya0 addr o)
+				bln same: false;
+				if has_a1
+					same is (o.Same: addr a1);
+				;;
+				if not same
+					call cand:count.Set: addr o;
+					count++;
+					if count > which return count;
+				;;
+			;;
+		;;
+		if count is 4 return count;
+		int xb2: x - 1;
+		int yb2: y - 1;
+		if not (xb2 >> level is lx and yb2 >> level is ly)
+			if (Motion: x y bw bh idx xb2 yb2 addr o)
+				bln same: false;
+				if has_a1
+					same is (o.Same: addr a1);
+				;;
+				if not same and has_b1
+					same is (o.Same: addr b1);
+				;;
+				if not same
+					call cand:count.Set: addr o;
+					count++;
+				;;
+			;;
+		;;
+	[end: count]
+
+	# 8.5.3.2.8: the motion the collocated picture has there, as this picture's list l would have it
+	[Temporal: int x: 0; int y: 0; int bw: 8; int bh: 8; int l: 0; int from_: 0; ptr<u32> to: 0; : bln]
+		if col is 0 return false;
+		int xn: x + bw;
+		int yn: y + bh;
+		if y >> k.log2 is yn >> k.log2 and yn < sps.h and xn < sps.w
+			if (Collocated: (xn >> 4) << 4 (yn >> 4) << 4 l from_ to) return true;
+		;;
+		xn is x + (bw >> 1);
+		yn is y + (bh >> 1);
+	[end: (Collocated: (xn >> 4) << 4 (yn >> 4) << 4 l from_ to)]
+
+	[Collocated: int xn: 0; int yn: 0; int l: 0; int from_: 0; ptr<u32> to: 0; : bln]
+		int a: ((yn >> 2) * w4 + (xn >> 2)) * 2;
+		int r0: col.refs:a;
+		int r1: col.refs:(a + 1);
+		if r0 < 0 and r1 < 0 return false;
+		int from: l;
+		if r0 < 0
+			from is 1;
+		;;
+		elif r1 < 0
+			from is 0;
+		;;
+		elif sl.backward
+			from is 0;
+			if sl.col_l0
+				from is 1;
+			;;
+		;;
+		int r: r0;
+		if from is 1
+			r is r1;
+		;;
+		u32 mv: col.mvs:(a + from);
+		int no: col.slice_of:((yn >> k.log2) * sps.ctb_w + (xn >> k.log2));
+		if no >= col.slices_room return false;
+		int spot: no * 32 + from * 16 + r;
+		bln col_long: col.ref_long:spot is not 0;
+		int mine: l * 16 + from_;
+		if col_long is not (sl.long_:mine is not 0) return false;
+		int cd: col.poc - col.ref_poc:spot;
+		int pd: pic.poc - sl.poc:mine;
+		if col_long or cd is pd or cd is 0
+			to:0 is mv;
+			return true;
+		;;
+		to:0 is (Scaled: mv cd pd);
+	[end: true]
+
+	# a vector over td pictures made one over tb (8-179 to 8-183)
+	[Scaled: u32 mv: 0; int td: 1; int tb: 1; : u32]
+		td is (Math.Clamp: td (-128) 127);
+		tb is (Math.Clamp: tb (-128) 127);
+		if td is 0 return mv;
+		int tx: (16384 + ((Math.Abs: td) >> 1)) / td;
+		int f: (Math.Clamp: (tb * tx + 32) >> 6 (-4096) 4095);
+		int vx: (One: ((mv << 16) as int) >> 16 f);
+		int vy: (One: (mv as int) >> 16 f);
+	[end: (vx as u32 & 0xFFFF) | (vy as u32 << 16)]
+
+	[One: int v: 0; int f: 0; : int]
+		int p: f * v;
+		if p < 0 return (Math.Clamp: 0 - ((127 - p) >> 8) (-32768) 32767);
+	[end: (Math.Clamp: (p + 127) >> 8 (-32768) 32767)]
+
+	# 8.5.3.2.6: a vector predicted from those beside it and the collocated one: the which-th of the two
+	[Predicted: int x: 0; int y: 0; int bw: 8; int bh: 8; int idx: 0; int l: 0; int from_: 0; int which: 0; : u32]
+		MdHevcMotion m[2];
+		bln holds[2];
+		int slot: sl.slots:(l * 16 + from_);
+		int poc: sl.poc:(l * 16 + from_);
+		bln far: sl.long_:(l * 16 + from_) is not 0;
+		u32 va: 0;
+		u32 vb: 0;
+		bln got_a: false;
+		bln got_b: false;
+		# to its left: from the bottom up
+		holds:0 is (Motion: x y bw bh idx x - 1 y + bh addr m:0);
+		holds:1 is (Motion: x y bw bh idx x - 1 y + bh - 1 addr m:1);
+		bln scaled: holds:0 or holds:1;
+		while int i: 0; i < 2 and not got_a; i++;
+			if holds:i
+				got_a is (Straight: addr m:i l slot addr va);
+			;;
+		;;
+		while int i: 0; i < 2 and not got_a; i++;
+			if holds:i
+				got_a is (Bent: addr m:i l poc far addr va);
+			;;
+		;;
+		# over it: from the right
+		MdHevcMotion o[3];
+		bln over[3];
+		over:0 is (Motion: x y bw bh idx x + bw y - 1 addr o:0);
+		over:1 is (Motion: x y bw bh idx x + bw - 1 y - 1 addr o:1);
+		over:2 is (Motion: x y bw bh idx x - 1 y - 1 addr o:2);
+		while int i: 0; i < 3 and not got_b; i++;
+			if over:i
+				got_b is (Straight: addr o:i l slot addr vb);
+			;;
+		;;
+		if not scaled
+			if got_b
+				got_a is true;
+				va is vb;
+			;;
+			got_b is false;
+			while int i: 0; i < 3 and not got_b; i++;
+				if over:i
+					got_b is (Bent: addr o:i l poc far addr vb);
+				;;
+			;;
+		;;
+		u32 list[3];
+		int n_: 0;
+		if got_a
+			list:0 is va;
+			n_ is 1;
+		;;
+		if got_b and not (got_a and va is vb)
+			list:n_ is vb;
+			n_++;
+		;;
+		if which < n_ return list:which;
+		if n_ < 2 and sl.tmvp
+			u32 vc: 0;
+			if (Temporal: x y bw bh l from_ addr vc)
+				list:n_ is vc;
+				n_++;
+			;;
+		;;
+		if which < n_ return list:which;
+	[end: 0]
+
+	# a neighbor's vector that's to the same picture, of this list or the other
+	[Straight: ptr<MdHevcMotion> m: 0; int l: 0; int slot: 0; ptr<u32> to: 0; : bln]
+		int o: 1 - l;
+		if m.from_:l >= 0
+			if sl.slots:(l * 16 + m.from_:l) is slot
+				to:0 is m.mv:l;
+				return true;
+			;;
+		;;
+		if m.from_:o >= 0
+			if sl.slots:(o * 16 + m.from_:o) is slot
+				to:0 is m.mv:o;
+				return true;
+			;;
+		;;
+	[end: false]
+
+	# or to another, made as long as it'd be to this one
+	[Bent: ptr<MdHevcMotion> m: 0; int l: 0; int poc: 0; bln far: false; ptr<u32> to: 0; : bln]
+		while int i: 0; i < 2; i++;
+			int o: l;
+			if i is 1
+				o is 1 - l;
+			;;
+			if m.from_:o >= 0
+				int spot: o * 16 + m.from_:o;
+				if (sl.long_:spot is not 0) is far
+					to:0 is m.mv:o;
+					if not far
+						to:0 is (Scaled: m.mv:o pic.poc - sl.poc:spot pic.poc - poc);
+					;;
+					return true;
+				;;
+			;;
+		;;
+	[end: false]
+}
+
+# small tables: how far an LPS's range is shifted, by its top bits; and a place's context, by which of the 4x4s
+# to its right and under it have coefficients (9.3.4.2.5)
+phi.MdHevcRenorm:Library
+{
+	u8 by: 6 5 4 4 3 3 3 3 2 2 2 2 2 2 2 2 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1;
+	u8 one: 0;
+	u8 near[256];               # by x | y << 4 of the place, for each of the four cases
+	bln made: false;
+
+	[Ready]
+		if made return;
+		while int y: 0; y < 4; y++;
+			while int x: 0; x < 4; x++;
+				int i: x | (y << 4);
+				int v: 0;
+				if x + y is 0
+					v is 2;
+				;;
+				elif x + y < 3
+					v is 1;
+				;;
+				near:i is v as u8;
+				near:(64 + i) is (Math.Max: 0 2 - y) as u8;
+				near:(128 + i) is (Math.Max: 0 2 - x) as u8;
+				near:(192 + i) is 2;
+			;;
+		;;
+		made is true;
+	[end]
+}

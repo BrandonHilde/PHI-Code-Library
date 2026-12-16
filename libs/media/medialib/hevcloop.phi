@@ -1,0 +1,606 @@
+# HEVC's filters over a made picture (8.7): deblocking, the sides of blocks smoothed where they'd show; then sample
+# adaptive offset, small corrections the encoder sent. And the picture's edges repeated round it, for blocks of later
+# pictures that reach outside.
+#
+# Each runs over a row of coding tree blocks by itself, all the rows at once, one after another of them: the
+# standing sides of the whole picture first, then the lying ones, then a copy, then the offsets from the copy.
+
+use memory.mem;
+use user.math;
+use medialib.hevctables;
+use medialib.hevcsets;
+use medialib.hevcdata;
+
+phi.MdHevcLoop:Library
+{
+	# ---------------------------------------------------------------- deblocking
+
+	# how strongly the side between two 4x4s, p and q, is to be filtered (8.7.2.4): 0 to 2
+	[Strength: ptr<MdHevcWork> k: 0; int p: 0; int q: 0; bln tb: true; int sp: 0; int sq: 0; : int]
+		unsafe
+			int fp: k.flags:p;
+			int fq: k.flags:q;
+			if ((fp | fq) & MdHevcDo.IS_INTRA) is not 0 return 2;
+			if tb and ((fp | fq) & MdHevcDo.CODED) is not 0 return 1;
+			ptr<MdHevcPic> pic: k.pic;
+			int p0: pic.refs:(p * 2);
+			int p1: pic.refs:(p * 2 + 1);
+			int q0: pic.refs:(q * 2);
+			int q1: pic.refs:(q * 2 + 1);
+			u32 mp0: pic.mvs:(p * 2);
+			u32 mp1: pic.mvs:(p * 2 + 1);
+			u32 mq0: pic.mvs:(q * 2);
+			u32 mq1: pic.mvs:(q * 2 + 1);
+			if sp is sq and p0 is q0 and p1 is q1 and (p0 < 0 or mp0 is mq0) and (p1 < 0 or mp1 is mq1) return 0;
+			# the pictures they're from, whichever list names them
+			ptr<MdHevcSlice> a: k.slices:sp;
+			ptr<MdHevcSlice> b: k.slices:sq;
+			int ap0: -1;
+			int ap1: -1;
+			int aq0: -1;
+			int aq1: -1;
+			if p0 >= 0
+				ap0 is a.slots:p0;
+			;;
+			if p1 >= 0
+				ap1 is a.slots:(16 + p1);
+			;;
+			if q0 >= 0
+				aq0 is b.slots:q0;
+			;;
+			if q1 >= 0
+				aq1 is b.slots:(16 + q1);
+			;;
+			bln two: p0 >= 0 and p1 >= 0;
+			if two is not (q0 >= 0 and q1 >= 0) return 1;
+			if not two
+				if p0 < 0
+					ap0 is ap1;
+					mp0 is mp1;
+				;;
+				if q0 < 0
+					aq0 is aq1;
+					mq0 is mq1;
+				;;
+				if ap0 is not aq0 or (Apart: mp0 mq0) return 1;
+				return 0;
+			;;
+			if not ((ap0 is aq0 and ap1 is aq1) or (ap0 is aq1 and ap1 is aq0)) return 1;
+			if ap0 is not ap1
+				if ap0 is aq0
+					if (Apart: mp0 mq0) or (Apart: mp1 mq1) return 1;
+					return 0;
+				;;
+				if (Apart: mp0 mq1) or (Apart: mp1 mq0) return 1;
+				return 0;
+			;;
+			if ((Apart: mp0 mq0) or (Apart: mp1 mq1)) and ((Apart: mp0 mq1) or (Apart: mp1 mq0)) return 1;
+		;;
+	[end: 0]
+
+	# vectors a whole sample or more apart, either way
+	[Apart: u32 a: 0; u32 b: 0; : bln]
+		if a is b return false;
+		int dx: (((a << 16) as int) >> 16) - (((b << 16) as int) >> 16);
+		int dy: ((a as int) >> 16) - ((b as int) >> 16);
+	[end: dx >= 4 or dx <= -4 or dy >= 4 or dy <= -4]
+
+	# one way's sides of a row of coding tree blocks: standing ones, or lying
+	[Deblock: ptr<MdHevcWork> k: 0; int row: 0; bln standing: true;]
+		ptr<MdHevcSps> sps: k.sps;
+		ptr<MdHevcPic> pic: k.pic;
+		int w4: k.w4;
+		int per: 1 << (k.log2 - 2);
+		int y0: row * per;
+		int y1: (Math.Min: y0 + per sps.h >> 2);
+		int x1: sps.w >> 2;
+		int edge: MdHevcDo.EDGE_H;
+		int tb: MdHevcDo.TB_H;
+		int back: w4;
+		int step: pic.ys;               # from sample to sample across the side, and along it
+		int along: 1;
+		if standing
+			edge is MdHevcDo.EDGE_V;
+			tb is MdHevcDo.TB_V;
+			back is 1;
+			step is 1;
+			along is pic.ys;
+		;;
+		int cols: k.log2 - 2;
+		int down_x: 1;
+		int up_y: 1;
+		if standing
+			down_x is 2;
+		;;
+		else
+			up_y is 2;
+		;;
+		# colour's sides are 8 of its own samples apart
+		bln colour: sps.array is not 0;
+		int shx: 0;
+		int shy: 0;
+		if colour
+			if sps.array is not 3
+				shx is 1;
+			;;
+			if sps.array is 1
+				shy is 1;
+			;;
+		;;
+		int cmask: 1;
+		if (standing and shx is 1) or (not standing and shy is 1)
+			cmask is 3;
+		;;
+		int cstep: pic.uvs;
+		int calong: 1;
+		if standing
+			cstep is 1;
+			calong is pic.uvs;
+		;;
+		unsafe
+			int y: y0;
+			while y < y1
+				int x: 0;
+				while x < x1
+					int i: y * w4 + x;
+					int f: k.flags:i;
+					if (f & edge) is 0
+						x++ down_x;
+						continue;
+					;;
+					int ctb: (y >> cols) * sps.ctb_w + (x >> cols);
+					int j: i - back;
+					int pctb: ctb;
+					if standing
+						if (x & (per - 1)) is 0
+							pctb is ctb - 1;
+						;;
+					;;
+					elif (y & (per - 1)) is 0
+						pctb is ctb - sps.ctb_w;
+					;;
+					int sq: k.slice_of:ctb;
+					int sp: k.slice_of:pctb;
+					if sq is 0xFFFF or sp is 0xFFFF
+						x++ down_x;
+						continue;
+					;;
+					int bs: (Strength: k j i (f & tb) is not 0 sp sq);
+					if bs > 0
+						ptr<MdHevcSlice> sl: k.slices:sq;
+						int qp: (k.qp:i + k.qp:j + 1) >> 1;
+						bln keep_p: (k.flags:j & MdHevcDo.IS_KEPT) is not 0;
+						bln keep_q: (f & MdHevcDo.IS_KEPT) is not 0;
+						int beta: MdHevcTables.beta:(Math.Clamp: qp + sl.beta 0 51) * (1 << (sps.depth - 8));
+						int tc: MdHevcTables.tc:(Math.Clamp: qp + 2 * (bs - 1) + sl.tc 0 53) * (1 << (sps.depth - 8));
+						call Luma: pic.y + (y * 4 * pic.ys + x * 4) * 2 step along beta tc keep_p keep_q (1 << sps.depth) - 1;
+						if colour and bs is 2
+							int across: y;
+							if standing
+								across is x;
+							;;
+							if (across & cmask) is 0
+								int n: 4;
+								if (standing and shy is 1) or (not standing and shx is 1)
+									n is 2;
+								;;
+								int at_: ((y * 4) >> shy) * pic.uvs + ((x * 4) >> shx);
+								while int c: 1; c < 3; c++;
+									int o: k.pps.cb_qp;
+									ptr<u16> to: pic.u + at_ * 2;
+									if c is 2
+										o is k.pps.cr_qp;
+										to is pic.v + at_ * 2;
+									;;
+									int cq: qp + o;
+									if sps.array is 1
+										if cq >= 43
+											cq is cq - 6;
+										;;
+										elif cq >= 30
+											cq is MdHevcTables.chroma_qp:(cq - 30);
+										;;
+									;;
+									elif cq > 51
+										cq is 51;
+									;;
+									int ct: MdHevcTables.tc:(Math.Clamp: cq + 2 + sl.tc 0 53) * (1 << (sps.depth_c - 8));
+									if ct > 0
+										call Colour: to cstep calong n ct keep_p keep_q (1 << sps.depth_c) - 1;
+									;;
+								;;
+							;;
+						;;
+					;;
+					x++ down_x;
+				;;
+				y++ up_y;
+			;;
+		;;
+	[end]
+
+	# four lines of luma across a side (8.7.2.5.3, 8.7.2.5.6, 8.7.2.5.7): q is the first sample after it
+	[Luma: ptr<u16> q: 0; int s: 1; int along: 1; int beta: 0; int tc: 0; bln keep_p: false; bln keep_q: false; int top: 255;]
+		unsafe
+			ptr<u16> l: q + along * 6;                  # the last line
+			int m1: 0 - s;
+			int m2: 0 - s * 2;
+			int m3: 0 - s * 3;
+			int m4: 0 - s * 4;
+			int s2: s * 2;
+			int s3: s * 3;
+			int dp0: (Math.Abs: q:m3 - 2 * q:m2 + q:m1);
+			int dp3: (Math.Abs: l:m3 - 2 * l:m2 + l:m1);
+			int dq0: (Math.Abs: q:s2 - 2 * q:s + q:0);
+			int dq3: (Math.Abs: l:s2 - 2 * l:s + l:0);
+			int d: dp0 + dq0 + dp3 + dq3;
+			if d >= beta return;
+			bln strong: 2 * (dp0 + dq0) < beta >> 2 and (Math.Abs: q:m4 - q:m1) + (Math.Abs: q:0 - q:s3) < beta >> 3 and (Math.Abs: q:m1 - q:0) < (5 * tc + 1) >> 1;
+			if strong
+				strong is 2 * (dp3 + dq3) < beta >> 2 and (Math.Abs: l:m4 - l:m1) + (Math.Abs: l:0 - l:s3) < beta >> 3 and (Math.Abs: l:m1 - l:0) < (5 * tc + 1) >> 1;
+			;;
+			if strong
+				int t2: tc * 2;
+				while int i: 0; i < 4; i++;
+					int p3: q:m4;
+					int p2: q:m3;
+					int p1: q:m2;
+					int p0: q:m1;
+					int q0: q:0;
+					int q1: q:s;
+					int q2: q:s2;
+					int q3: q:s3;
+					if not keep_p
+						q:m1 is (Math.Clamp: (p2 + 2 * p1 + 2 * p0 + 2 * q0 + q1 + 4) >> 3 p0 - t2 p0 + t2) as u16;
+						q:m2 is (Math.Clamp: (p2 + p1 + p0 + q0 + 2) >> 2 p1 - t2 p1 + t2) as u16;
+						q:m3 is (Math.Clamp: (2 * p3 + 3 * p2 + p1 + p0 + q0 + 4) >> 3 p2 - t2 p2 + t2) as u16;
+					;;
+					if not keep_q
+						q:0 is (Math.Clamp: (p1 + 2 * p0 + 2 * q0 + 2 * q1 + q2 + 4) >> 3 q0 - t2 q0 + t2) as u16;
+						q:s is (Math.Clamp: (p0 + q0 + q1 + q2 + 2) >> 2 q1 - t2 q1 + t2) as u16;
+						q:s2 is (Math.Clamp: (p0 + q0 + q1 + 3 * q2 + 2 * q3 + 4) >> 3 q2 - t2 q2 + t2) as u16;
+					;;
+					q is q + along * 2;
+				;;
+				return;
+			;;
+			int side: (beta + (beta >> 1)) >> 3;
+			bln more_p: dp0 + dp3 < side;
+			bln more_q: dq0 + dq3 < side;
+			int half: tc >> 1;
+			while int i: 0; i < 4; i++;
+				int p2: q:m3;
+				int p1: q:m2;
+				int p0: q:m1;
+				int q0: q:0;
+				int q1: q:s;
+				int q2: q:s2;
+				int v: (9 * (q0 - p0) - 3 * (q1 - p1) + 8) >> 4;
+				if (Math.Abs: v) < tc * 10
+					v is (Math.Clamp: v 0 - tc tc);
+					if not keep_p
+						q:m1 is (Math.Clamp: p0 + v 0 top) as u16;
+						if more_p
+							int w: (Math.Clamp: (((p2 + p0 + 1) >> 1) - p1 + v) >> 1 0 - half half);
+							q:m2 is (Math.Clamp: p1 + w 0 top) as u16;
+						;;
+					;;
+					if not keep_q
+						q:0 is (Math.Clamp: q0 - v 0 top) as u16;
+						if more_q
+							int w: (Math.Clamp: (((q2 + q0 + 1) >> 1) - q1 - v) >> 1 0 - half half);
+							q:s is (Math.Clamp: q1 + w 0 top) as u16;
+						;;
+					;;
+				;;
+				q is q + along * 2;
+			;;
+		;;
+	[end]
+
+	# n lines of a colour plane across a side (8.7.2.5.8)
+	[Colour: ptr<u16> q: 0; int s: 1; int along: 1; int n: 2; int tc: 0; bln keep_p: false; bln keep_q: false; int top: 255;]
+		unsafe
+			while int i: 0; i < n; i++;
+				int p0: q:(0 - s);
+				int q0: q:0;
+				int v: (Math.Clamp: (((q0 - p0) * 4) + q:(0 - s * 2) - q:s + 4) >> 3 0 - tc tc);
+				if not keep_p
+					q:(0 - s) is (Math.Clamp: p0 + v 0 top) as u16;
+				;;
+				if not keep_q
+					q:0 is (Math.Clamp: q0 - v 0 top) as u16;
+				;;
+				q is q + along * 2;
+			;;
+		;;
+	[end]
+
+	# ---------------------------------------------------------------- sample adaptive offset (8.7.3)
+
+	# a row of coding tree blocks copied, for Offsets to look at as it changes them: copy is laid out as the picture
+	[Keep: ptr<MdHevcWork> k: 0; int row: 0; ptr<u16> copy: 0;]
+		ptr<MdHevcSps> sps: k.sps;
+		ptr<MdHevcPic> pic: k.pic;
+		int planes: 3;
+		if sps.array is 0
+			planes is 1;
+		;;
+		while int c: 0; c < planes; c++;
+			int s: pic.ys;
+			ptr<u16> from: pic.y;
+			int shy: 0;
+			if c > 0
+				s is pic.uvs;
+				from is pic.u;
+				if c is 2
+					from is pic.v;
+				;;
+				if sps.array is 1
+					shy is 1;
+				;;
+			;;
+			int y: (row << k.log2) >> shy;
+			int h: (Math.Min: ((row + 1) << k.log2) >> shy sps.h >> shy) - y;
+			ptr<u8> a: (from + y * s * 2) as ptr<u8>;
+			call Mem.Copy: (copy as ptr<u8>) + ((a as i64 - pic.mem as i64) as int) a (h * s * 2) as u32;
+		;;
+	[end]
+
+	[Offsets: ptr<MdHevcWork> k: 0; int row: 0; ptr<u16> copy: 0;]
+		ptr<MdHevcSps> sps: k.sps;
+		while int x: 0; x < sps.ctb_w; x++;
+			int ctb: row * sps.ctb_w + x;
+			ptr<i16> o: k.sao + ctb * MdHevcDo.SAO * 2;
+			int planes: 3;
+			if sps.array is 0
+				planes is 1;
+			;;
+			while int c: 0; c < planes; c++;
+				if o:(c * 8) is not 0
+					call Block: k ctb x row c o + c * 16 copy;
+				;;
+			;;
+		;;
+	[end]
+
+	# whether samples of another coding tree block may be looked at from one
+	[May: ptr<MdHevcWork> k: 0; int ctb: 0; int o: 0; : bln]
+		int a: k.slice_of:ctb;
+		int b: k.slice_of:o;
+		if b is 0xFFFF return false;
+		if a is not b
+			# (the later of the two says)
+			int later: a;
+			if k.ts:o > k.ts:ctb
+				later is b;
+			;;
+			ptr<MdHevcSlice> s: k.slices:later;
+			if not s.across return false;
+		;;
+	[end: k.pps.across_tiles or k.tile:o is k.tile:ctb]
+
+	[Block: ptr<MdHevcWork> k: 0; int ctb: 0; int cx: 0; int cy: 0; int c: 0; ptr<i16> o: 0; ptr<u16> copy: 0;]
+		ptr<MdHevcSps> sps: k.sps;
+		ptr<MdHevcPic> pic: k.pic;
+		int s: pic.ys;
+		ptr<u16> plane: pic.y;
+		int shx: 0;
+		int shy: 0;
+		int depth: sps.depth;
+		if c > 0
+			depth is sps.depth_c;
+			s is pic.uvs;
+			plane is pic.u;
+			if c is 2
+				plane is pic.v;
+			;;
+			if sps.array is not 3
+				shx is 1;
+			;;
+			if sps.array is 1
+				shy is 1;
+			;;
+		;;
+		int x0: (cx << k.log2) >> shx;
+		int y0: (cy << k.log2) >> shy;
+		int w: (Math.Min: (1 << k.log2) >> shx (sps.w >> shx) - x0);
+		int h: (Math.Min: (1 << k.log2) >> shy (sps.h >> shy) - y0);
+		ptr<u16> to: plane + (y0 * s + x0) * 2;
+		ptr<u16> f: ((copy as ptr<u8>) + ((to as i64 - pic.mem as i64) as int)) as ptr<u16>;
+		int top: (1 << depth) - 1;
+		unsafe
+			if o:0 is 1
+				# a band: four steps of 32
+				int add[32];
+				while int i: 0; i < 32; i++;
+					add:i is 0;
+				;;
+				while int i: 0; i < 4; i++;
+					add:((o:1 + i) & 31) is o:(2 + i);
+				;;
+				int sh: depth - 5;
+				while int y: 0; y < h; y++;
+					while int x: 0; x < w; x++;
+						int v: f:x;
+						v is v + add:(v >> sh);
+						if v < 0
+							v is 0;
+						;;
+						if v > top
+							v is top;
+						;;
+						to:x is v as u16;
+					;;
+					f is f + s * 2;
+					to is to + s * 2;
+				;;
+			;;
+			else
+				int xs: -1 0 -1 1;
+				int ys: 0 -1 -1 -1;
+				int dx: xs:(o:1);
+				int dy: ys:(o:1);
+				int one: dy * s + dx;               # the sample one way; the other's the other way
+				int add[5];
+				add:0 is o:2;
+				add:1 is o:3;
+				add:2 is 0;
+				add:3 is o:4;
+				add:4 is o:5;
+				# which of the blocks round it may be looked at, by (y + 1) * 3 + x + 1
+				bln may[9];
+				int cw: sps.ctb_w;
+				while int i: 0; i < 9; i++;
+					int ox: cx + i % 3 - 1;
+					int oy: cy + i / 3 - 1;
+					may:i is ox >= 0 and oy >= 0 and ox < cw and oy < sps.ctb_h;
+					if may:i and i is not 4
+						may:i is (May: k ctb oy * cw + ox);
+					;;
+				;;
+				while int y: 0; y < h; y++;
+					# where the two it's compared with are, up and down
+					int ra: 1;
+					int rb: 1;
+					if dy < 0
+						if y is 0
+							ra is 0;
+						;;
+						if y is h - 1
+							rb is 2;
+						;;
+					;;
+					bln mid: may:(ra * 3 + 1) and may:(rb * 3 + 1);
+					while int x: 0; x < w; x++;
+						if x is 0 or x is w - 1
+							int ca: 1;
+							int cb: 1;
+							if x + dx < 0
+								ca is 0;
+							;;
+							if x + dx >= w
+								ca is 2;
+							;;
+							if x - dx < 0
+								cb is 0;
+							;;
+							if x - dx >= w
+								cb is 2;
+							;;
+							if not may:(ra * 3 + ca) or not may:(rb * 3 + cb)
+								continue;
+							;;
+						;;
+						elif not mid
+							continue;
+						;;
+						int v: f:x;
+						int a: f:(x + one);
+						int b: f:(x - one);
+						int e: 2;
+						if v > a
+							e++;
+						;;
+						if v < a
+							e--;
+						;;
+						if v > b
+							e++;
+						;;
+						if v < b
+							e--;
+						;;
+						if e is 2
+							continue;
+						;;
+						v is v + add:e;
+						if v < 0
+							v is 0;
+						;;
+						if v > top
+							v is top;
+						;;
+						to:x is v as u16;
+					;;
+					f is f + s * 2;
+					to is to + s * 2;
+				;;
+			;;
+			if not k.kept return;
+			# what no filter's to change, as it was
+			ptr<u16> t0: plane;
+			ptr<u16> f0: ((copy as ptr<u8>) + ((plane as i64 - pic.mem as i64) as int)) as ptr<u16>;
+			while int y: 0; y < h; y++;
+				int row: (((y0 + y) << shy) >> 2) * k.w4;
+				int line: (y0 + y) * s;
+				while int x: 0; x < w; x++;
+					if (k.flags:(row + (((x0 + x) << shx) >> 2)) & MdHevcDo.IS_KEPT) is not 0
+						t0:(line + x0 + x) is f0:(line + x0 + x);
+					;;
+				;;
+			;;
+		;;
+	[end]
+
+	# ---------------------------------------------------------------- the edges, repeated outside
+
+	# a row of coding tree blocks' ends; with the first, the lines over the picture, and with the last, those under it
+	[Edges: ptr<MdHevcWork> k: 0; int row: 0;]
+		ptr<MdHevcSps> sps: k.sps;
+		ptr<MdHevcPic> pic: k.pic;
+		int planes: 3;
+		if sps.array is 0
+			planes is 1;
+		;;
+		while int c: 0; c < planes; c++;
+			int s: pic.ys;
+			ptr<u16> p: pic.y;
+			int shx: 0;
+			int shy: 0;
+			if c > 0
+				s is pic.uvs;
+				p is pic.u;
+				if c is 2
+					p is pic.v;
+				;;
+				if sps.array is not 3
+					shx is 1;
+				;;
+				if sps.array is 1
+					shy is 1;
+				;;
+			;;
+			int w: sps.w >> shx;
+			int h: sps.h >> shy;
+			int px: MdHevcDo.PAD >> shx;
+			int py: MdHevcDo.PAD >> shy;
+			int y0: (row << k.log2) >> shy;
+			int y1: (Math.Min: ((row + 1) << k.log2) >> shy h);
+			unsafe
+				while int y: y0; y < y1; y++;
+					ptr<u16> l: p + y * s * 2;
+					u16 a: l:0;
+					u16 b: l:(w - 1);
+					while int i: 1; i <= px; i++;
+						l:(0 - i) is a;
+						l:(w - 1 + i) is b;
+					;;
+				;;
+			;;
+			int bytes: (w + px * 2) * 2;
+			if row is 0
+				ptr<u8> from: (p - px * 2) as ptr<u8>;
+				while int i: 1; i <= py; i++;
+					call Mem.Copy: from - i * s * 2 from bytes as u32;
+				;;
+			;;
+			if row is sps.ctb_h - 1
+				ptr<u8> from: (p + ((h - 1) * s - px) * 2) as ptr<u8>;
+				while int i: 1; i <= py; i++;
+					call Mem.Copy: from + i * s * 2 from bytes as u32;
+				;;
+			;;
+		;;
+	[end]
+}

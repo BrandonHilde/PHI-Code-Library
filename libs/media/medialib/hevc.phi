@@ -1,0 +1,1484 @@
+# HEVC video and pictures (H.265: ITU-T H.265 | ISO/IEC 23008-2): the Main, Main 10 and Main Still Picture profiles, and
+# of the range extensions all but 16-bit samples: gray, 4:2:0, 4:2:2 and 4:4:4, of 8 to 12 bits.
+#
+# Each sample of an MP4 is one picture (an access unit): its NAL units, each after its length (the hvcC says how many
+# bytes that takes); without an hvcC, a stream of start codes (Annex B). A picture's bits are read (hevcread.phi),
+# then its samples made and filtered (hevcrec.phi, hevcloop.phi), and it waits until it's its turn to be shown, as C.5.2
+# has it. A picture's numbers are exact: every conforming decoder gives the same.
+#
+#   ptr<MdHevc> d: (MdHevcDec.New);
+#   call d.Configure: hvcc length;           # (an MP4's hvcC; or none, for start codes)
+#   int n: (d.Decode: sample length us);     # pictures ready to show, or -1: MdHevcDec.error says
+#   while (d.Take)                           # the next in d.out_y, out_u, out_v (d.w by d.h, rows ys and uvs
+#       ...                                  # bytes apart; 8-bit samples a byte each, more bits two), shown
+#   ;;                                       # at d.out_us; good until the next Decode or Take
+#   call d.Flush;                            # at the end: those still waiting are ready
+#   call MdHevcDec.Free: d;
+#
+# What's taken is 4:2:0 whatever the stream is, unless d.native is true: then it's as coded (d.cw by d.ch is the colours'
+# size, 0 for gray). A program with threads gives run_jobs a method that runs MdHevcDec.Job: d i for each i below n, at
+# once, and comes back when they're all done (the player's Pool does).
+
+use memory.mem;
+use user.math;
+use medialib.h264;
+use medialib.hevctables;
+use medialib.hevcsets;
+use medialib.hevcdata;
+use medialib.hevcread;
+use medialib.hevcrec;
+use medialib.hevcloop;
+
+phi.MdHevcDec:Library
+{
+	str error: [120];
+	const int PICS: 20;
+
+	[New: : ptr<MdHevc>]
+		call MdHevcDo.Ready;
+		call MdHevcRenorm.Ready;
+		ptr<MdHevc> d: new MdHevc;
+		if d is 0 return 0;
+		call Mem.Fill: d as ptr<u8> 0 sizeof MdHevc;
+		d.sps_mem is new MdHevcSps[16];
+		d.pps_mem is new MdHevcPps[64];
+		d.rd is new MdHevcRead;
+		if d.sps_mem is 0 or d.pps_mem is 0 or d.rd is 0
+			call Free: d;
+			return 0;
+		;;
+		while int i: 0; i < 16; i++;
+			d.sps_mem:i.valid is false;
+		;;
+		while int i: 0; i < 64; i++;
+			d.pps_mem:i.valid is false;
+		;;
+		call Mem.Fill: d.rd as ptr<u8> 0 sizeof MdHevcRead;
+		d.fresh is true;
+		d.limit is 140000000;
+	[end: d]
+
+	[Free: ptr<MdHevc> d: 0;]
+		if d is 0 return;
+		call d.Release;
+		if d.sps_mem is not 0
+			free d.sps_mem;
+		;;
+		if d.pps_mem is not 0
+			free d.pps_mem;
+		;;
+		if d.rd is not 0
+			free d.rd;
+		;;
+		if d.rbsp is not 0
+			free d.rbsp;
+		;;
+		if d.small is not 0
+			free d.small;
+		;;
+		free d;
+	[end]
+
+	# one of the jobs run_jobs is asked to run: a row of coding tree blocks, of what's being done
+	[Job: ptr<MdHevc> d: 0; int i: 0;]
+		ptr<MdHevcWork> k: addr d.work;
+		when d.stage
+			is 0
+				ptr<MdHevcRow> r: d.rows:i;
+				call r.Make: k i;
+			;;
+			is 1
+				call MdHevcLoop.Deblock: k i true;
+			;;
+			is 2
+				call MdHevcLoop.Deblock: k i false;
+			;;
+			is 3
+				call MdHevcLoop.Keep: k i d.copy;
+			;;
+			is 4
+				call MdHevcLoop.Offsets: k i d.copy;
+			;;
+			else
+				call MdHevcLoop.Edges: k i;
+			;;
+		;;
+	[end]
+}
+
+struct.MdHevc
+{
+	ptr<MdHevcSps> sps_mem;
+	ptr<MdHevcPps> pps_mem;
+	ptr<MdHevcRead> rd;
+	ptr<MdHevcSps> sps;         # the sequence's (a copy of the one its first picture named)
+	MdHevcSps own;
+	MdHevcPps now;              # the picture's
+	MdHevcWork work;
+	ptr<ptr<MdHevcRow>> rows;   # scratch space for each row of coding tree blocks
+	int row_n;
+	ptr<u16> copy;              # a picture as it was before its sample adaptive offsets
+	MdHevcPic pics[20];
+	ptr<MdHevcPic> cur;
+	int stage;
+	method<ptr<u8> int> run_jobs;
+	i64 limit;                  # the most luma samples a picture may have
+	bln native;
+
+	ptr<u8> rbsp;
+	int rbsp_cap;
+	int rbsp_len;
+	int nal_len;
+	MdH264Bits b;
+	i64 cur_us;
+	bln failed;
+	int numbers;                # pictures so far
+	int shape;                  # counts the sizes of pictures there've been
+
+	bln fresh;                  # nothing decoded since the start, a seek or the end of a sequence
+	bln no_rasl;                # (NoRaslOutputFlag of the last IRAP picture)
+	int last_poc;               # prevTid0Pic's
+	int nal;                    # nal_unit_type, and the layer in time
+	int tid;
+
+	# the slice segment's header
+	int sl_no;
+	int sl_at;                  # where the slice's segment starts, in the coding order
+	MdHevcRps rps;              # its own short-term set
+	int lt_n;
+	int lt_poc[33];
+	bln lt_msb[33];
+	bln lt_used[33];
+	# the current picture's sets (8.3.2): slots of those before it, after it, and long-term
+	int before[16];
+	int before_n;
+	int after[16];
+	int after_n;
+	int long_[16];
+	int long_n;
+
+	int ready_q[32];
+	int ready_n;
+	ptr<u8> small;              # a taken picture's samples, when they're not as they're kept
+	i64 small_cap;
+	ptr<u8> out_y;
+	ptr<u8> out_u;
+	ptr<u8> out_v;
+	int ys;
+	int uvs;
+	int w;
+	int h;
+	int cw;
+	int ch;
+	int bit_depth;
+	i64 out_us;
+
+	[Release]
+		while int i: 0; i < MdHevcDec.PICS; i++;
+			call FreePic: addr pics:i;
+		;;
+		call work.Free;
+		call FreeRows;
+		if copy is not 0
+			free copy;
+			copy is 0;
+		;;
+	[end]
+
+	[FreeRows]
+		if rows is 0 return;
+		while int i: 0; i < row_n; i++;
+			if rows:i is not 0
+				free rows:i;
+			;;
+		;;
+		free rows;
+		rows is 0;
+	[end]
+
+	[FreePic: ptr<MdHevcPic> p: 0;]
+		if p.mem is not 0
+			free p.mem;
+		;;
+		if p.mvs is not 0
+			free p.mvs;
+		;;
+		if p.refs is not 0
+			free p.refs;
+		;;
+		if p.slice_of is not 0
+			free p.slice_of;
+		;;
+		if p.ref_poc is not 0
+			free p.ref_poc;
+		;;
+		if p.ref_long is not 0
+			free p.ref_long;
+		;;
+		call Mem.Fill: p as ptr<u8> 0 sizeof MdHevcPic;
+	[end]
+
+	# ---------------------------------------------------------------- the stream
+
+	# an MP4's hvcC (ISO/IEC 14496-15): the length of the lengths, and the parameter sets
+	[Configure: ptr<u8> cfg: 0; u32 n: 0; : bln]
+		if cfg is 0 or n < 23
+			nal_len is 0;
+			return true;
+		;;
+		nal_len is (cfg:21 & 3) + 1;
+		int arrays: cfg:22;
+		u32 pos: 23;
+		while arrays > 0
+			arrays--;
+			if pos + 3 > n return false;
+			int many: ((cfg:(pos + 1) as int) << 8) | cfg:(pos + 2);
+			pos++ 3;
+			while many > 0
+				many--;
+				if pos + 2 > n return false;
+				u32 len: ((cfg:pos as u32) << 8) | cfg:(pos + 1);
+				pos++ 2;
+				if len > n - pos return false;
+				call Nal: cfg + pos len as int;
+				pos++ len;
+			;;
+		;;
+	[end: not failed]
+
+	# a sample (an access unit): the pictures it makes ready to show, or -1
+	[Decode: ptr<u8> data: 0; u32 n: 0; i64 us: 0; : int]
+		call Returned;
+		cur_us is us;
+		if failed return -1;
+		if nal_len > 0
+			u32 pos: 0;
+			while pos + nal_len as u32 <= n
+				u32 len: 0;
+				while int k: 0; k < nal_len; k++;
+					len is (len << 8) | data:(pos + k as u32);
+				;;
+				pos++ nal_len as u32;
+				if len > n - pos
+					len is n - pos;
+				;;
+				call Nal: data + pos len as int;
+				pos++ len;
+			;;
+		;;
+		else
+			# start codes: 00 00 01 (or 00 00 00 01) before each
+			u32 i: 0;
+			int start: -1;
+			while i + 2 < n
+				if data:(i + 2) > 1
+					i++ 3;
+					continue;
+				;;
+				if data:i is 0 and data:(i + 1) is 0 and data:(i + 2) is 1
+					if start >= 0
+						u32 e: i;
+						while e > start as u32 and data:(e - 1) is 0
+							e--;
+						;;
+						call Nal: data + start as u32 (e - start as u32) as int;
+					;;
+					i++ 3;
+					start is i as int;
+					continue;
+				;;
+				i++;
+			;;
+			if start >= 0 and start as u32 < n
+				call Nal: data + start as u32 (n - start as u32) as int;
+			;;
+		;;
+		call Finish;
+		if failed return -1;
+	[end: ready_n]
+
+	# the pictures taken last time may be used again now
+	[Returned]
+		while int i: 0; i < MdHevcDec.PICS; i++;
+			pics:i.taken is false;
+		;;
+		ready_n is 0;
+	[end]
+
+	[Flush: : int]
+		call Returned;
+		call Finish;
+		while (Bump)
+		;;
+	[end: ready_n]
+
+	# a seek: everything goes, and decoding goes on from the next picture that doesn't depend on others
+	[Reset]
+		call Finish;
+		failed is false;
+		while int i: 0; i < MdHevcDec.PICS; i++;
+			pics:i.state is 0;
+			pics:i.wanted is false;
+			pics:i.taken is false;
+		;;
+		ready_n is 0;
+		fresh is true;
+	[end]
+
+	[Fail: ptr<u8> why: 0;]
+		MdHevcDec.error is why;
+		failed is true;
+	[end]
+
+	[Nal: ptr<u8> p: 0; int n: 0;]
+		if n < 3 or failed return;
+		if (p:0 & 0x80) is not 0 return;
+		int kind: (p:0 >> 1) & 63;
+		int layer: ((p:0 & 1) << 5) | (p:1 >> 3);
+		# (another layer's a second view, or more detail for who can use it)
+		if layer is not 0 return;
+		if kind > 21 and kind is not 33 and kind is not 34 and kind is not 36 and kind is not 37 return;
+		if kind >= 10 and kind <= 15 return;
+		if kind is 36 or kind is 37
+			# the end of a sequence: what's next starts afresh
+			call Finish;
+			fresh is true;
+			return;
+		;;
+		if rbsp_cap < n + 16
+			if rbsp is not 0
+				free rbsp;
+			;;
+			rbsp_cap is n + (n >> 1) + 4096;
+			rbsp is new u8[rbsp_cap];
+			if rbsp is 0
+				rbsp_cap is 0;
+				call Fail: 'out of memory';
+				return;
+			;;
+		;;
+		# the payload, emulation prevention bytes (00 00 03) taken out
+		int k: 0;
+		unsafe
+			int i: 0;
+			while i + 2 < n
+				# (one of three in a row that isn't 0 or 3 says there's none among them)
+				int v: p:(i + 2);
+				if v > 3
+					rbsp:k is p:i;
+					rbsp:(k + 1) is p:(i + 1);
+					rbsp:(k + 2) is v as u8;
+					k++ 3;
+					i++ 3;
+					continue;
+				;;
+				if v is 3 and p:i is 0 and p:(i + 1) is 0
+					rbsp:k is 0;
+					rbsp:(k + 1) is 0;
+					k++ 2;
+					i++ 3;
+					continue;
+				;;
+				rbsp:k is p:i;
+				k++;
+				i++;
+			;;
+			while i < n
+				rbsp:k is p:i;
+				k++;
+				i++;
+			;;
+			while int j: 0; j < 16; j++;
+				rbsp:(k + j) is 0;
+			;;
+		;;
+		rbsp_len is k;
+		call b.Start: rbsp k;
+		nal is kind;
+		tid is (p:1 & 7) - 1;
+		if call Unit throws err
+			# what's wrong with a slice is that picture's trouble, not the stream's; without its parameter sets,
+			# though, nothing can be decoded
+			MdHevcDec.error is err.text;
+			if err.text is 'out of memory' or kind is 33
+				failed is true;
+			;;
+		;;
+	[end]
+
+	[Unit]
+		if nal is 33
+			int id: (SpsId);
+			ptr<MdHevcSps> target: addr sps_mem:id;
+			call target.Read: b;
+			return;
+		;;
+		if nal is 34
+			b.pos is 16;
+			int id: (b.Ue);
+			if id > 63 or b.bad
+				throw 'a damaged picture parameter set';
+			;;
+			# (a picture that uses the old one has its own copy)
+			ptr<MdHevcPps> target: addr pps_mem:id;
+			call target.Read: b sps_mem;
+			return;
+		;;
+		call Slice;
+	[end]
+
+	# which SPS one is: after its layers' profiles, so it's read twice
+	[SpsId: : int]
+		MdH264Bits q;
+		call q.Start: rbsp rbsp_len;
+		q.pos is 20;
+		int layers: (q.U: 3) + 1;
+		q.pos++;
+		q.pos++ 96;
+		bln has_p[8];
+		bln has_l[8];
+		while int i: 0; i < layers - 1; i++;
+			has_p:i is (q.Flag);
+			has_l:i is (q.Flag);
+		;;
+		if layers > 1
+			q.pos++ (9 - layers) * 2;
+		;;
+		while int i: 0; i < layers - 1; i++;
+			if has_p:i
+				q.pos++ 88;
+			;;
+			if has_l:i
+				q.pos++ 8;
+			;;
+		;;
+		int id: (q.Ue);
+		if id > 15 or q.bad
+			throw 'a damaged sequence parameter set';
+		;;
+	[end: id]
+
+	# ---------------------------------------------------------------- a slice segment's header (7.3.6.1)
+
+	[Bits: int count: 1; : int]
+		int n: 0;
+		while (1 << n) < count
+			n++;
+		;;
+	[end: n]
+
+	[Slice]
+		b.pos is 16;
+		bln first: (b.Flag);
+		bln irap: nal >= 16 and nal <= 23;
+		bln no_prior: false;
+		if irap
+			no_prior is (b.Flag);
+		;;
+		int pid: (b.Ue);
+		if pid > 63 or b.bad
+			throw 'a damaged slice';
+		;;
+		ptr<MdHevcPps> pp: addr pps_mem:pid;
+		if first
+			call Finish;
+			if fresh and not irap return;               # (nothing to go on from yet)
+			if not pp.valid
+				throw 'a slice without its parameter sets';
+			;;
+			if not (sps_mem:(pp.sps)).valid
+				throw 'a slice without its parameter sets';
+			;;
+		;;
+		elif cur is 0
+			return;                                     # (of a picture that isn't being decoded)
+		;;
+		else
+			pp is addr now;
+		;;
+		ptr<MdHevcSps> sp: addr sps_mem:(pp.sps);
+		if not first
+			sp is sps;
+		;;
+		bln follows: false;
+		int addr_: 0;
+		if not first
+			if pp.dependent
+				follows is (b.Flag);
+			;;
+			addr_ is (b.U: (Bits: sp.ctb_w * sp.ctb_h));
+			if addr_ >= sp.ctb_w * sp.ctb_h or addr_ is 0
+				throw 'a damaged slice';
+			;;
+		;;
+		if follows
+			if work.slice_n is 0
+				throw 'a slice that depends on one that isn't there';
+			;;
+			call Rest: work.slices:(work.slice_n - 1) addr_ true;
+			return;
+		;;
+		MdHevcSlice s_;
+		ptr<MdHevcSlice> s: addr s_;
+		call Mem.Fill: s as ptr<u8> 0 sizeof MdHevcSlice;
+		s.place is addr_;
+		s.pps is pid;
+		int skipped: (b.U: pp.extra_bits);
+		s.type is (b.Ue);
+		if s.type > 2 or b.bad or (irap and s.type is not 2)
+			throw 'a damaged slice';
+		;;
+		s.shown is true;
+		if pp.output_flag
+			s.shown is (b.Flag);
+		;;
+		bln idr: nal is 19 or nal is 20;
+		rps.count is 0;
+		rps.before is 0;
+		ptr<MdHevcRps> set: addr rps;
+		lt_n is 0;
+		if not idr
+			s.poc_lsb is (b.U: sp.poc_bits);
+			if not (b.Flag)
+				call rps.Read: b sp.rps_n sp.rps_n addr sp.rps;
+			;;
+			else
+				int i: 0;
+				if sp.rps_n > 1
+					i is (b.U: (Bits: sp.rps_n));
+				;;
+				if i >= sp.rps_n
+					throw 'a damaged slice';
+				;;
+				set is addr sp.rps:i;
+			;;
+			if sp.long_term
+				int from_sps: 0;
+				if sp.lt_n > 0
+					from_sps is (b.Ue);
+				;;
+				int own_n: (b.Ue);
+				if from_sps > 16 or own_n > 16 or from_sps + own_n > 16 or b.bad
+					throw 'a damaged slice';
+				;;
+				lt_n is from_sps + own_n;
+				int cycle: 0;
+				while int i: 0; i < lt_n; i++;
+					if i < from_sps
+						int j: 0;
+						if sp.lt_n > 1
+							j is (b.U: (Bits: sp.lt_n));
+						;;
+						if j >= sp.lt_n
+							throw 'a damaged slice';
+						;;
+						lt_poc:i is sp.lt_poc:j;
+						lt_used:i is sp.lt_used:j;
+					;;
+					else
+						lt_poc:i is (b.U: sp.poc_bits);
+						lt_used:i is (b.Flag);
+					;;
+					lt_msb:i is (b.Flag);
+					if i is 0 or i is from_sps
+						cycle is 0;
+					;;
+					if lt_msb:i
+						cycle++ (b.Ue);
+						# (made a whole POC when the picture's is known)
+						lt_poc:i is lt_poc:i - cycle * (1 << sp.poc_bits);
+					;;
+				;;
+			;;
+			if sp.tmvp
+				s.tmvp is (b.Flag);
+			;;
+		;;
+		if sp.sao
+			s.sao is (b.Flag);
+			if sp.array is not 0
+				s.sao_c is (b.Flag);
+			;;
+		;;
+		# ---- the picture itself, if this is its first slice
+		if first
+			call Begin: s pp sp set irap no_prior;
+			if cur is 0 return;
+		;;
+		sp is sps;
+		pp is addr now;
+		s.n:0 is 0;
+		s.n:1 is 0;
+		s.merges is 5;
+		if s.type is not 2
+			s.n:0 is pp.refs0;
+			s.n:1 is pp.refs1;
+			if (b.Flag)
+				s.n:0 is (b.Ue) + 1;
+				if s.type is 0
+					s.n:1 is (b.Ue) + 1;
+				;;
+			;;
+			if s.type is 1
+				s.n:1 is 0;
+			;;
+			if s.n:0 > 15 or s.n:1 > 15 or s.n:0 < 1 or s.n:1 < 0
+				throw 'a damaged slice';
+			;;
+			call Lists: s;
+			if s.type is 0
+				s.l1_zero is (b.Flag);
+			;;
+			if pp.cabac_init
+				s.cabac_flip is (b.Flag);
+			;;
+			s.col_l0 is true;
+			if s.tmvp
+				if s.type is 0
+					s.col_l0 is (b.Flag);
+				;;
+				int l: 1;
+				if s.col_l0
+					l is 0;
+				;;
+				if s.n:l > 1
+					s.col_idx is (b.Ue);
+					if s.col_idx >= s.n:l or s.col_idx < 0
+						throw 'a damaged slice';
+					;;
+				;;
+				s.col is s.slots:(l * 16 + s.col_idx);
+			;;
+			s.weighted is (s.type is 1 and pp.weighted) or (s.type is 0 and pp.weighted_bi);
+			if s.weighted
+				call Weights: s;
+			;;
+			s.merges is 5 - (b.Ue);
+			if s.merges < 1 or s.merges > 5
+				throw 'a damaged slice';
+			;;
+		;;
+		s.qp is pp.qp + (b.Se);
+		if s.qp < -6 * (sp.depth - 8) or s.qp > 51
+			throw 'a damaged slice';
+		;;
+		if pp.slice_chroma_qp
+			s.cb_qp is (b.Se);
+			s.cr_qp is (b.Se);
+			if s.cb_qp < -12 or s.cb_qp > 12 or s.cr_qp < -12 or s.cr_qp > 12
+				throw 'a damaged slice';
+			;;
+		;;
+		if pp.chroma_offsets
+			s.cu_offsets is (b.Flag);
+		;;
+		s.no_deblock is pp.no_deblock;
+		s.beta is pp.beta;
+		s.tc is pp.tc;
+		bln over: false;
+		if pp.deblock_override
+			over is (b.Flag);
+		;;
+		if over
+			s.no_deblock is (b.Flag);
+			if not s.no_deblock
+				s.beta is (b.Se) * 2;
+				s.tc is (b.Se) * 2;
+			;;
+		;;
+		s.across is pp.across_slices;
+		if pp.across_slices and (s.sao or s.sao_c or not s.no_deblock)
+			s.across is (b.Flag);
+		;;
+		if b.bad
+			throw 'a slice cut short';
+		;;
+		ptr<MdHevcSlice> target: (work.NewSlice);
+		call Mem.Copy: target as ptr<u8> s as ptr<u8> sizeof MdHevcSlice;
+		call Remember: target;
+		call Rest: target addr_ false;
+	[end]
+
+	# what's left of a segment's header, and its blocks
+	[Rest: ptr<MdHevcSlice> s: 0; int addr_: 0; bln follows: false;]
+		if now.tiles or now.wpp
+			int many: (b.Ue);
+			if many > 0
+				int len: (b.Ue) + 1;
+				if len > 32 or many > 440 * 22 or b.bad
+					throw 'a damaged slice';
+				;;
+				b.pos++ many * len;
+			;;
+		;;
+		if now.header_extension
+			int len: (b.Ue);
+			if len > 256
+				throw 'a damaged slice';
+			;;
+			b.pos++ len * 8;
+		;;
+		# byte_alignment()
+		int start: (b.pos >> 3) + 1;
+		if start >= rbsp_len
+			throw 'a slice cut short';
+		;;
+		int ts: work.ts:addr_;
+		if work.pic.slice_of:addr_ is not 0xFFFF
+			throw 'a block coded twice';
+		;;
+		rd.col is 0;
+		if s.type is not 2 and s.tmvp
+			rd.col is addr pics:(s.col);
+		;;
+		if call rd.Segment: addr work rbsp rbsp_len start ts follows work.slice_n - 1 throws err
+			# the block it happened in isn't there; those before it are
+			work.first:(rd.ctb) is 0;
+			work.pic.slice_of:(rd.ctb) is 0xFFFF;
+			throw err.text;
+		;;
+	[end]
+
+	# pred_weight_table (7.3.6.3)
+	[Weights: ptr<MdHevcSlice> s: 0;]
+		bln colour: sps.array is not 0;
+		s.shift is (b.Ue);
+		s.shift_c is s.shift;
+		if colour
+			s.shift_c is s.shift + (b.Se);
+		;;
+		if s.shift > 7 or s.shift_c < 0 or s.shift_c > 7
+			throw 'a damaged slice';
+		;;
+		int half: 128;
+		if sps.precise_weights
+			half is 1 << (sps.depth_c - 1);
+		;;
+		while int l: 0; l < 2; l++;
+			bln holds[16];
+			bln has_c[16];
+			while int i: 0; i < s.n:l; i++;
+				holds:i is (b.Flag);
+				has_c:i is false;
+			;;
+			if colour
+				while int i: 0; i < s.n:l; i++;
+					has_c:i is (b.Flag);
+				;;
+			;;
+			while int i: 0; i < s.n:l; i++;
+				ptr<MdHevcWeight> w: addr s.weights:(l * 16 + i);
+				w.w:0 is 1 << s.shift;
+				w.o:0 is 0;
+				if holds:i
+					w.w:0 is w.w:0 + (b.Se);
+					w.o:0 is (b.Se);
+				;;
+				while int c: 1; c < 3; c++;
+					w.w:c is 1 << s.shift_c;
+					w.o:c is 0;
+					if has_c:i
+						w.w:c is w.w:c + (b.Se);
+						int d: (b.Se);
+						if d < -65536 or d > 65536
+							throw 'a damaged slice';
+						;;
+						w.o:c is (Math.Clamp: half + d - ((half * w.w:c) >> s.shift_c) 0 - half half - 1);
+					;;
+				;;
+				if w.w:0 < -512 or w.w:0 > 512 or w.w:1 < -512 or w.w:1 > 512 or w.w:2 < -512 or w.w:2 > 512 or w.o:0 < -65536 or w.o:0 > 65536
+					throw 'a damaged slice';
+				;;
+			;;
+		;;
+	[end]
+
+	# ---------------------------------------------------------------- a picture
+
+	# a picture's first slice: where it's shown among the others, which of them it keeps, and a place for it
+	[Begin: ptr<MdHevcSlice> s: 0; ptr<MdHevcPps> pp: 0; ptr<MdHevcSps> sp: 0; ptr<MdHevcRps> set: 0; bln irap: false; bln no_prior: false;]
+		bln starts: irap and (nal <= 20 or fresh);      # (IDR and BLA always; CRA after a break)
+		if irap
+			no_rasl is starts;
+		;;
+		if (nal is 8 or nal is 9) and no_rasl
+			# (a leading picture of one that starts a sequence: what it's made from never came)
+			return;
+		;;
+		# 8.3.1
+		int poc: s.poc_lsb;
+		int size: 1 << sp.poc_bits;
+		if not starts
+			int lsb: last_poc & (size - 1);
+			int msb: last_poc - lsb;
+			if poc < lsb and lsb - poc >= size / 2
+				msb++ size;
+			;;
+			elif poc > lsb and poc - lsb > size / 2
+				msb-- size;
+			;;
+			poc is poc + msb;
+		;;
+		if tid is 0 and not (nal >= 6 and nal <= 9) and not (nal < 16 and (nal & 1) is 0)
+			last_poc is poc;
+		;;
+		if starts
+			# the sequence's settings may be others
+			bln other: sps is 0;
+			if not other
+				other is own.w is not sp.w or own.h is not sp.h or own.array is not sp.array or own.log2_ctb is not sp.log2_ctb or own.depth is not sp.depth or own.depth_c is not sp.depth_c;
+			;;
+			if (sp.w as i64) * sp.h > limit
+				call Fail: (sp.w ' by ' sp.h ' is more than the limit of ' limit ' pixels');
+				return;
+			;;
+			# what waits is shown first (or, if it says so, isn't)
+			if nal is 21
+				no_prior is true;
+			;;
+			while int i: 0; i < MdHevcDec.PICS; i++;
+				pics:i.state is 0;
+				if no_prior
+					pics:i.wanted is false;
+				;;
+			;;
+			while (Bump)
+			;;
+			call Mem.Copy: addr own sp as ptr<u8> sizeof MdHevcSps;
+			sps is addr own;
+			if other
+				call Allocate;
+			;;
+		;;
+		elif sps is 0
+			return;
+		;;
+		call Mem.Copy: addr now pp as ptr<u8> sizeof MdHevcPps;
+		if now.qp_depth > sps.log2_ctb - sps.log2_cb or now.merge_level > sps.log2_ctb or now.max_tskip > sps.log2_max_tb and now.tskip
+			if now.qp_depth > sps.log2_ctb - sps.log2_cb or now.merge_level > sps.log2_ctb
+				throw 'parameter sets that don't go together';
+			;;
+		;;
+		call Keep: set poc starts;
+		if not starts
+			# C.5.2.2: shown until there's room
+			while (Waiting) > sps.reorder or (Late) or (Held) >= sps.dpb
+				if not (Bump)
+					break;
+				;;
+			;;
+		;;
+		int slot: (FreeSlot);
+		ptr<MdHevcPic> p: addr pics:slot;
+		call Planes: p;
+		p.w is sps.w - sps.crop_l - sps.crop_r;
+		p.h is sps.h - sps.crop_t - sps.crop_b;
+		p.crop_x is sps.crop_l;
+		p.crop_y is sps.crop_t;
+		p.array is sps.array;
+		p.depth is sps.depth;
+		p.depth_c is sps.depth_c;
+		p.poc is poc;
+		p.us is cur_us;
+		p.state is 2;
+		p.late is 0;
+		p.wanted is s.shown and not ((nal is 8 or nal is 9) and no_rasl);
+		p.no is numbers;
+		numbers++;
+		cur is p;
+		call work.Begin: sps addr now p;
+		fresh is false;
+	[end]
+
+	[FreeSlot: : int]
+		while int go: 0; go < 2; go++;
+			while int i: 0; i < MdHevcDec.PICS; i++;
+				ptr<MdHevcPic> p: addr pics:i;
+				if p.state is 0 and not p.wanted and not p.taken return i;
+			;;
+			# (a damaged stream that keeps more than there may be)
+			int old: -1;
+			while int i: 0; i < MdHevcDec.PICS; i++;
+				if not pics:i.taken
+					if old < 0 or pics:i.no < pics:old.no
+						old is i;
+					;;
+				;;
+			;;
+			if old < 0
+				throw 'more pictures than there may be';
+			;;
+			pics:old.state is 0;
+			pics:old.wanted is false;
+		;;
+	[end: 0]
+
+	# pictures, and what they're read into, of the sequence's size
+	[Allocate]
+		shape++;
+		call work.Allocate: sps;
+		call FreeRows;
+		row_n is sps.ctb_h;
+		rows is new ptr<MdHevcRow>[row_n];
+		if rows is 0
+			throw 'out of memory';
+		;;
+		call Mem.Fill: rows as ptr<u8> 0 (row_n * 8) as u32;
+		while int i: 0; i < row_n; i++;
+			rows:i is new MdHevcRow;
+			if rows:i is 0
+				throw 'out of memory';
+			;;
+		;;
+		if copy is not 0
+			free copy;
+			copy is 0;
+		;;
+	[end]
+
+	# how many samples a picture's planes take, with what's round them
+	[Samples: : i64]
+		i64 all: (sps.w + MdHevcDo.PAD * 2) as i64 * (sps.h + MdHevcDo.PAD * 2);
+		if sps.array is 3 return all * 3;
+		if sps.array is 2 return all * 2;
+		if sps.array is 1 return all + all / 2 + 4096;
+	[end: all]
+
+	# a place's planes and maps made, if it hasn't any of the right size
+	[Planes: ptr<MdHevcPic> p: 0;]
+		int ys_: sps.w + MdHevcDo.PAD * 2;
+		int shx: 0;
+		int shy: 0;
+		if sps.array is 1 or sps.array is 2
+			shx is 1;
+		;;
+		if sps.array is 1
+			shy is 1;
+		;;
+		int cs: ys_ >> shx;
+		int rows_: sps.h + MdHevcDo.PAD * 2;
+		if p.mem is not 0 and p.shape is shape return;
+		call FreePic: p;
+		p.shape is shape;
+		p.mem is new u16[(Samples) as int];
+		p.mvs is new u32[sps.w4 * sps.h4 * 2];
+		p.refs is new i8[sps.w4 * sps.h4 * 2];
+		p.slice_of is new u16[sps.ctb_w * sps.ctb_h + 1];
+		p.slices_room is 16;
+		p.ref_poc is new int[16 * 32];
+		p.ref_long is new u8[16 * 32];
+		if p.mem is 0 or p.mvs is 0 or p.refs is 0 or p.slice_of is 0 or p.ref_poc is 0 or p.ref_long is 0
+			call FreePic: p;
+			throw 'out of memory';
+		;;
+		p.ys is ys_;
+		p.uvs is cs;
+		p.y is p.mem + (MdHevcDo.PAD * ys_ + MdHevcDo.PAD) * 2;
+		if sps.array is not 0
+			ptr<u16> c: p.mem + ys_ * rows_ * 2;
+			int in_: (MdHevcDo.PAD >> shy) * cs + (MdHevcDo.PAD >> shx);
+			p.u is c + in_ * 2;
+			p.v is c + (cs * (rows_ >> shy) + in_) * 2;
+		;;
+	[end]
+
+	# 8.3.2: which pictures this one and those after it may refer to; the others are let go
+	[Keep: ptr<MdHevcRps> set: 0; int poc: 0; bln starts: false;]
+		before_n is 0;
+		after_n is 0;
+		long_n is 0;
+		if starts return;
+		bln kept[20];
+		while int i: 0; i < MdHevcDec.PICS; i++;
+			kept:i is false;
+		;;
+		int size: 1 << sps.poc_bits;
+		# (long-term ones first: one that's short-term now may be named so)
+		int long_slot[16];
+		while int i: 0; i < lt_n; i++;
+			int want: lt_poc:i;
+			bln whole: lt_msb:i;
+			if whole
+				want is poc + want - (poc & (size - 1));
+			;;
+			int found: -1;
+			while int j: 0; j < MdHevcDec.PICS; j++;
+				if pics:j.state >= 2 and found < 0
+					if pics:j.poc is want or (not whole and (pics:j.poc & (size - 1)) is want)
+						found is j;
+					;;
+				;;
+			;;
+			if found < 0
+				if not lt_used:i
+					continue;
+				;;
+				found is (Missing: want);
+			;;
+			kept:found is true;
+			long_slot:i is found;
+			if lt_used:i
+				long_:long_n is found;
+				long_n++;
+			;;
+			pics:found.state is 4;                      # (long-term, once the short-term ones are found)
+		;;
+		while int i: 0; i < set.count; i++;
+			int want: poc + set.delta:i;
+			int found: -1;
+			while int j: 0; j < MdHevcDec.PICS; j++;
+				if pics:j.state is 2 and pics:j.poc is want
+					found is j;
+				;;
+			;;
+			if found < 0
+				if not set.used:i
+					continue;
+				;;
+				found is (Missing: want);
+			;;
+			kept:found is true;
+			if set.used:i
+				if i < set.before
+					before:before_n is found;
+					before_n++;
+				;;
+				else
+					after:after_n is found;
+					after_n++;
+				;;
+			;;
+		;;
+		while int i: 0; i < MdHevcDec.PICS; i++;
+			if not kept:i
+				pics:i.state is 0;
+			;;
+			elif pics:i.state is 4
+				pics:i.state is 3;
+			;;
+		;;
+	[end]
+
+	# 8.3.3: a picture that's referred to and isn't there: gray, or (a damaged stream's) the nearest there is
+	[Missing: int poc: 0; : int]
+		int near_: -1;
+		while int i: 0; i < MdHevcDec.PICS; i++;
+			if pics:i.mem is not 0 and pics:i.state >= 2
+				if near_ < 0 or (Math.Abs: pics:i.poc - poc) < (Math.Abs: pics:near_.poc - poc)
+					near_ is i;
+				;;
+			;;
+		;;
+		int slot: (FreeSlot);
+		ptr<MdHevcPic> p: addr pics:slot;
+		p.state is 2;
+		call Planes: p;
+		p.state is 2;
+		p.poc is poc;
+		p.wanted is false;
+		p.no is numbers;
+		numbers++;
+		int all: (Samples) as int;
+		if near_ >= 0 and near_ is not slot
+			call Mem.Copy: p.mem as ptr<u8> pics:near_.mem as ptr<u8> (all * 2) as u32;
+		;;
+		else
+			u16 mid: (1 << (sps.depth - 1)) as u16;
+			unsafe
+				while int i: 0; i < all; i++;
+					p.mem:i is mid;
+				;;
+			;;
+		;;
+		call Mem.Fill: p.refs as ptr<u8> 255 (sps.w4 * sps.h4 * 2) as u32;
+		call Mem.Fill: p.slice_of as ptr<u8> 255 (sps.ctb_w * sps.ctb_h * 2) as u32;
+	[end: slot]
+
+	# 8.3.4: a slice's lists, changed as it says (7.3.6.2)
+	[Lists: ptr<MdHevcSlice> s: 0;]
+		int total: before_n + after_n + long_n;
+		if total is 0
+			throw 'a slice predicted from no picture';
+		;;
+		if total > 16
+			throw 'a damaged slice';
+		;;
+		while int l: 0; l < 2; l++;
+			if l is 1 and s.type is not 0
+				continue;
+			;;
+			int all[48];
+			bln far[48];
+			int n: 0;
+			int want: (Math.Max: s.n:l total);
+			while n < want
+				while int part: 0; part < 3; part++;
+					int many: long_n;
+					ptr<int> from: addr long_;
+					if part < 2
+						many is before_n;
+						from is addr before;
+						if part is not l
+							many is after_n;
+							from is addr after;
+						;;
+					;;
+					while int i: 0; i < many; i++;
+						all:n is from:i;
+						far:n is (part is 2);
+						n++;
+					;;
+				;;
+			;;
+			bln changed: false;
+			if now.lists_change and total > 1
+				changed is (b.Flag);
+			;;
+			while int i: 0; i < s.n:l; i++;
+				int j: i;
+				if changed
+					j is (b.U: (Bits: total));
+					if j >= total
+						throw 'a damaged slice';
+					;;
+				;;
+				ptr<MdHevcPic> p: addr pics:(all:j);
+				int at_: l * 16 + i;
+				s.slots:at_ is all:j;
+				s.pics:at_ is p;
+				s.poc:at_ is p.poc;
+				s.long_:at_ is 0;
+				if far:j
+					s.long_:at_ is 1;
+				;;
+				if p.poc > cur.poc
+					s.backward is true;
+				;;
+			;;
+		;;
+	[end]
+
+	# a slice's lists kept with the picture, for the motion of later ones
+	[Remember: ptr<MdHevcSlice> s: 0;]
+		ptr<MdHevcPic> p: cur;
+		int i: work.slice_n - 1;
+		if i >= p.slices_room
+			int more: p.slices_room * 2;
+			ptr<int> poc: new int[more * 32];
+			ptr<u8> far: new u8[more * 32];
+			if poc is 0 or far is 0
+				throw 'out of memory';
+			;;
+			call Mem.Copy: poc as ptr<u8> p.ref_poc as ptr<u8> (p.slices_room * 128) as u32;
+			call Mem.Copy: far p.ref_long (p.slices_room * 32) as u32;
+			free p.ref_poc;
+			free p.ref_long;
+			p.ref_poc is poc;
+			p.ref_long is far;
+			p.slices_room is more;
+		;;
+		while int j: 0; j < 32; j++;
+			p.ref_poc:(i * 32 + j) is s.poc:j;
+			p.ref_long:(i * 32 + j) is s.long_:j;
+		;;
+	[end]
+
+	# ---------------------------------------------------------------- made, and shown
+
+	[Run: int what: 0;]
+		stage is what;
+		int n: sps.ctb_h;
+		if run_jobs is not 0 and n > 1
+			call run_jobs: self as ptr<u8> n;
+			return;
+		;;
+		while int i: 0; i < n; i++;
+			call MdHevcDec.Job: self i;
+		;;
+	[end]
+
+	# the picture being read is all here: its samples are made
+	[Finish]
+		if cur is 0 return;
+		ptr<MdHevcPic> p: cur;
+		cur is 0;
+		call Holes: p;
+		while int i: 0; i <= sps.ctb_h; i++;
+			work.row_done:i is 0;
+		;;
+		call Run: 0;
+		if work.deblock
+			call Run: 1;
+			call Run: 2;
+		;;
+		if work.any_sao
+			if copy is 0
+				copy is new u16[(Samples) as int];
+			;;
+			if copy is 0
+				call Fail: 'out of memory';
+				return;
+			;;
+			call Run: 3;
+			call Run: 4;
+		;;
+		call Run: 5;
+		# C.5.2.3
+		while int i: 0; i < MdHevcDec.PICS; i++;
+			if pics:i.wanted and addr pics:i is not p
+				pics:i.late++;
+			;;
+		;;
+		p.late is 0;
+		while (Waiting) > sps.reorder or (Late)
+			if not (Bump)
+				break;
+			;;
+		;;
+	[end]
+
+	# blocks that never came: as the picture before had them, or gray
+	[Holes: ptr<MdHevcPic> p: 0;]
+		int cw_: sps.ctb_w;
+		ptr<MdHevcPic> from: 0;
+		while int i: 0; i < work.ctbs; i++;
+			if p.slice_of:i is not 0xFFFF
+				continue;
+			;;
+			if from is 0
+				while int j: 0; j < MdHevcDec.PICS; j++;
+					ptr<MdHevcPic> o: addr pics:j;
+					if o is not p and o.mem is not 0 and (o.state >= 2 or o.wanted) and o.ys is p.ys
+						if from is 0
+							from is o;
+						;;
+						elif o.no > from.no
+							from is o;
+						;;
+					;;
+				;;
+			;;
+			int planes: 3;
+			if sps.array is 0
+				planes is 1;
+			;;
+			while int c: 0; c < planes; c++;
+				int s: p.ys;
+				ptr<u16> to: p.y;
+				int shx: 0;
+				int shy: 0;
+				int depth: sps.depth;
+				if c > 0
+					depth is sps.depth_c;
+					s is p.uvs;
+					to is p.u;
+					if c is 2
+						to is p.v;
+					;;
+					if sps.array is not 3
+						shx is 1;
+					;;
+					if sps.array is 1
+						shy is 1;
+					;;
+				;;
+				int size: 1 << sps.log2_ctb;
+				int x: ((i % cw_) * size) >> shx;
+				int y: ((i / cw_) * size) >> shy;
+				int w_: (Math.Min: size >> shx (sps.w >> shx) - x);
+				int h_: (Math.Min: size >> shy (sps.h >> shy) - y);
+				while int r: 0; r < h_; r++;
+					ptr<u16> t: to + ((y + r) * s + x) * 2;
+					if from is not 0
+						int off: (t as i64 - p.mem as i64) as int;
+						call Mem.Copy: t as ptr<u8> (from.mem as ptr<u8>) + off (w_ * 2) as u32;
+					;;
+					else
+						while int q: 0; q < w_; q++;
+							t:q is (1 << (depth - 1)) as u16;
+						;;
+					;;
+				;;
+			;;
+		;;
+	[end]
+
+	[Waiting: : int]
+		int n: 0;
+		while int i: 0; i < MdHevcDec.PICS; i++;
+			if pics:i.wanted and addr pics:i is not cur
+				n++;
+			;;
+		;;
+	[end: n]
+
+	# one that's waited as many pictures as it may
+	[Late: : bln]
+		if sps.latency is 0 return false;
+		while int i: 0; i < MdHevcDec.PICS; i++;
+			if pics:i.wanted and addr pics:i is not cur and pics:i.late >= sps.latency return true;
+		;;
+	[end: false]
+
+	[Held: : int]
+		int n: 0;
+		while int i: 0; i < MdHevcDec.PICS; i++;
+			if pics:i.wanted or pics:i.state >= 2
+				n++;
+			;;
+		;;
+	[end: n]
+
+	# the waiting picture that's first is ready to show: false if none waits
+	[Bump: : bln]
+		int best: -1;
+		while int i: 0; i < MdHevcDec.PICS; i++;
+			if pics:i.wanted and addr pics:i is not cur
+				if best < 0 or pics:i.poc < pics:best.poc
+					best is i;
+				;;
+			;;
+		;;
+		if best < 0 return false;
+		pics:best.wanted is false;
+		if ready_n < 32
+			pics:best.taken is true;
+			ready_q:ready_n is best;
+			ready_n++;
+		;;
+	[end: true]
+
+	# the next picture to show
+	[Take: : bln]
+		if ready_n is 0 return false;
+		ptr<MdHevcPic> p: addr pics:(ready_q:0);
+		while int i: 1; i < ready_n; i++;
+			ready_q:(i - 1) is ready_q:i;
+		;;
+		ready_n--;
+		call Out: p;
+	[end: true]
+
+	[Out: ptr<MdHevcPic> p: 0;]
+		out_us is p.us;
+		w is p.w;
+		h is p.h;
+		bit_depth is (Math.Max: p.depth p.depth_c);
+		int shx: 0;
+		int shy: 0;
+		if p.array is 1 or p.array is 2
+			shx is 1;
+		;;
+		if p.array is 1
+			shy is 1;
+		;;
+		ptr<u16> y: p.y + (p.crop_y * p.ys + p.crop_x) * 2;
+		int c_at: (p.crop_y >> shy) * p.uvs + (p.crop_x >> shx);
+		# as it's kept, if that's what's wanted
+		cw is 0;
+		ch is 0;
+		if p.array is not 0
+			cw is (w + shx) >> shx;
+			ch is (h + shy) >> shy;
+		;;
+		bln same: p.depth is p.depth_c;
+		if bit_depth > 8 and same and (native or p.array is 1)
+			out_y is y as ptr<u8>;
+			out_u is (p.u + c_at * 2) as ptr<u8>;
+			out_v is (p.v + c_at * 2) as ptr<u8>;
+			ys is p.ys * 2;
+			uvs is p.uvs * 2;
+			return;
+		;;
+		if not native
+			cw is (w + 1) >> 1;
+			ch is (h + 1) >> 1;
+		;;
+		int bytes: 1;
+		if bit_depth > 8
+			bytes is 2;
+		;;
+		i64 need: ((w as i64) * h + (cw as i64) * ch * 2) * bytes;
+		if need > small_cap
+			if small is not 0
+				free small;
+			;;
+			small_cap is need;
+			small is new u8[need as int];
+			if small is 0
+				small_cap is 0;
+				call Fail: 'out of memory';
+				return;
+			;;
+		;;
+		ys is w * bytes;
+		uvs is cw * bytes;
+		out_y is small;
+		out_u is small + w * h * bytes;
+		out_v is out_u + cw * ch * bytes;
+		call Plane: y p.ys w h 0 0 p.depth out_y w h;
+		if cw is 0 return;
+		if p.array is 0
+			# (gray: colours that are none)
+			int all: cw * ch * 2;
+			if bytes is 1
+				call Mem.Fill: out_u 128 all as u32;
+			;;
+			else
+				ptr<u16> o: out_u as ptr<u16>;
+				while int i: 0; i < all; i++;
+					o:i is (1 << (bit_depth - 1)) as u16;
+				;;
+			;;
+			return;
+		;;
+		int fx: 0;
+		int fy: 0;
+		if not native
+			fx is 1 - shx;
+			fy is 1 - shy;
+		;;
+		int pw: (w + shx) >> shx;
+		int ph: (h + shy) >> shy;
+		call Plane: p.u + c_at * 2 p.uvs pw ph fx fy p.depth_c out_u cw ch;
+		call Plane: p.v + c_at * 2 p.uvs pw ph fx fy p.depth_c out_v cw ch;
+	[end]
+
+	# a plane, pw by ph, into one tw by th, of bit_depth bits: halved across (fx) or down (fy) by the mean of each two
+	[Plane: ptr<u16> f: 0; int s: 0; int pw: 0; int ph: 0; int fx: 0; int fy: 0; int depth: 8; ptr<u8> to: 0; int tw: 0; int th: 0;]
+		int up: bit_depth - depth;
+		unsafe
+			ptr<u16> wide: to as ptr<u16>;
+			while int y: 0; y < th; y++;
+				ptr<u16> l: f + (y << fy) * s * 2;
+				ptr<u16> l2: l;
+				if fy is 1 and (y << 1) + 1 < ph
+					l2 is l + s * 2;
+				;;
+				if fx is 0 and fy is 0 and bit_depth is 8
+					while int x: 0; x < tw; x++;
+						to:x is l:x as u8;
+					;;
+					to is to + tw;
+					continue;
+				;;
+				while int x: 0; x < tw; x++;
+					int a: x << fx;
+					int b: a;
+					if fx is 1 and a + 1 < pw
+						b is a + 1;
+					;;
+					int v: ((l:a + l:b + l2:a + l2:b + 2) >> 2) << up;
+					if bit_depth is 8
+						to:x is v as u8;
+					;;
+					else
+						wide:x is v as u16;
+					;;
+				;;
+				to is to + tw;
+				wide is wide + tw * 2;
+			;;
+		;;
+	[end]
+}

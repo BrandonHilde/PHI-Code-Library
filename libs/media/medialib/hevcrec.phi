@@ -1,0 +1,1043 @@
+# HEVC's samples made from what's been read (hevcdata.phi): intra prediction (8.4.4.2), inter prediction (8.5.3.3) with
+# its weights, and the residue: scaled, transformed and added (8.6).
+#
+# A row of coding tree blocks is made by one thread, each with scratch space of its own (MdHevcRow), and no further on
+# than the row over it allows: a block may use samples up to one coding tree block to the right of it, up there.
+# Samples are 16 bits each, whatever their depth.
+
+use memory.mem;
+use user.math;
+use medialib.hevctables;
+use medialib.hevcsets;
+use medialib.hevcdata;
+
+struct.MdHevcRow
+{
+	ptr<MdHevcWork> k;
+	ptr<MdHevcSps> sps;
+	ptr<MdHevcPps> pps;
+	ptr<MdHevcPic> pic;
+	ptr<MdHevcSlice> sl;
+	int res[1024];
+	int mid[1024];
+	int luma_res[1024];
+	int beside[132];               # the samples beside a block: from its bottom left up to the corner (at 2 n), and on right
+	int smooth[132];
+	int line[200];              # (along an angle: the first that counts is at 66)
+	i16 p0[4096];
+	i16 p1[4096];
+	i16 rows[4608];
+	int acc[64];
+
+	# ---------------------------------------------------------------- a row of coding tree blocks
+
+	[Make: ptr<MdHevcWork> work: 0; int row: 0;]
+		k is work;
+		sps is k.sps;
+		pps is k.pps;
+		pic is k.pic;
+		int cw: sps.ctb_w;
+		volatile ptr<int> done: k.row_done;
+		while int x: 0; x < cw; x++;
+			if row > 0
+				int want: x + 2;
+				if want > cw
+					want is cw;
+				;;
+				int spins: 0;
+				while done:(row - 1) < want
+					spins++;
+					if spins > 2000 and k.idle is not 0
+						call k.idle: 0;
+					;;
+				;;
+			;;
+			int ctb: row * cw + x;
+			if k.first:ctb is not 0
+				sl is (k.Slice: ctb);
+				call List: k.list + k.first:ctb * 4;
+			;;
+			atomic done:row is x + 1;
+		;;
+	[end]
+
+	[List: ptr<u32> o: 0;]
+		unsafe
+			while true
+				u32 w: o:0;
+				int kind: (w & 15) as int;
+				if kind is MdHevcDo.STOP return;
+				int c: ((w >> 4) & 3) as int;
+				int x: (o:1 & 0xFFFF) as int;
+				int y: (o:1 >> 16) as int;
+				if kind is MdHevcDo.RESIDUE
+					call Residue: w c x y o;
+					o is o + (4 + o:3) as int * 4;
+				;;
+				elif kind is MdHevcDo.INTRA
+					call Intra: c x y ((w >> 8) & 7) as int ((w >> 16) & 63) as int ((w >> 24) & 1) is 0;
+					o is o + 8;
+				;;
+				elif kind is MdHevcDo.INTER
+					call Inter: x y (o:2 & 0xFFFF) as int (o:2 >> 16) as int;
+					o is o + 12;
+				;;
+				else
+					int bw: (o:2 & 0xFFFF) as int;
+					int bh: (o:2 >> 16) as int;
+					int s: 0;
+					ptr<u16> to: (Plane: c x y addr s);
+					o is o + 12;
+					while int r: 0; r < bh; r++;
+						while int i: 0; i < bw; i++;
+							to:i is o:i as u16;
+						;;
+						to is to + s * 2;
+						o is o + bw * 4;
+					;;
+				;;
+			;;
+		;;
+	[end]
+
+	# where a sample of a plane is, and how many there are from row to row
+	[Plane: int c: 0; int x: 0; int y: 0; ptr<int> stride: 0; : ptr<u16>]
+		if c is 0
+			stride:0 is pic.ys;
+			return pic.y + (y * pic.ys + x) * 2;
+		;;
+		stride:0 is pic.uvs;
+		if c is 1 return pic.u + (y * pic.uvs + x) * 2;
+	[end: pic.v + (y * pic.uvs + x) * 2]
+
+	# ---------------------------------------------------------------- intra prediction
+
+	[Intra: int c: 0; int x: 0; int y: 0; int log2: 2; int dir: 0; bln edges: true;]
+		unsafe
+			int n: 1 << log2;
+			int s: 0;
+			ptr<u16> to: (Plane: c x y addr s);
+			int depth: sps.depth;
+			int shx: 0;
+			int shy: 0;
+			if c > 0
+				depth is sps.depth_c;
+				if sps.array is not 3
+					shx is 1;
+				;;
+				if sps.array is 1
+					shy is 1;
+				;;
+			;;
+			# the samples beside it, in steps of what a 4x4 of luma is here
+			int lx: x << shx;
+			int ly: y << shy;
+			int ux: 4 >> shx;
+			int uy: 4 >> shy;
+			int n2: n * 2;
+			bln any: false;
+			int first: -1;                      # the first that's there, and up to where they all are since
+			int upto: 0;
+			bln strict: pps.constrained;
+			# from the bottom left up
+			int j: n2 - uy;
+			while j >= 0
+				bln holds: (k.Has: lx ly lx - 1 ly + (j << shy));
+				if holds and strict
+					holds is (k.flags:(((ly + (j << shy)) >> 2) * k.w4 + ((lx - 1) >> 2)) & MdHevcDo.IS_INTRA) is not 0;
+				;;
+				int at_: n2 - j - uy;
+				if holds
+					ptr<u16> f: to + ((j + uy - 1) * s - 1) * 2;
+					while int i: 0; i < uy; i++;
+						beside:(at_ + i) is f:(0 - i * s);
+					;;
+					if not any
+						any is true;
+						call Back: at_;
+					;;
+				;;
+				elif any
+					int v: beside:(at_ - 1);
+					while int i: 0; i < uy; i++;
+						beside:(at_ + i) is v;
+					;;
+				;;
+				j-- uy;
+			;;
+			# the corner
+			bln has_c: (k.Has: lx ly lx - 1 ly - 1);
+			if has_c and strict
+				has_c is (k.flags:(((ly - 1) >> 2) * k.w4 + ((lx - 1) >> 2)) & MdHevcDo.IS_INTRA) is not 0;
+			;;
+			ptr<u16> top: to - (s + 1) * 2;
+			if has_c
+				beside:n2 is top:0;
+				if not any
+					any is true;
+					call Back: n2;
+				;;
+			;;
+			elif any
+				beside:n2 is beside:(n2 - 1);
+			;;
+			# and along the top
+			int i: 0;
+			while i < n2
+				bln holds: (k.Has: lx ly lx + (i << shx) ly - 1);
+				if holds and strict
+					holds is (k.flags:(((ly - 1) >> 2) * k.w4 + ((lx + (i << shx)) >> 2)) & MdHevcDo.IS_INTRA) is not 0;
+				;;
+				int at_: n2 + 1 + i;
+				if holds
+					while int q: 0; q < ux; q++;
+						beside:(at_ + q) is top:(1 + i + q);
+					;;
+					if not any
+						any is true;
+						call Back: at_;
+					;;
+				;;
+				elif any
+					int v: beside:(at_ - 1);
+					while int q: 0; q < ux; q++;
+						beside:(at_ + q) is v;
+					;;
+				;;
+				i++ ux;
+			;;
+			if not any
+				while int q: 0; q <= n * 4; q++;
+					beside:q is 1 << (depth - 1);
+				;;
+			;;
+			ptr<int> p: addr beside;
+			# smoothed (8.4.4.2.3)
+			if dir is not 1 and n > 4 and (c is 0 or sps.array is 3) and not sps.no_smoothing
+				int off: (Math.Min: (Math.Abs: dir - 26) (Math.Abs: dir - 10));
+				int least: 7;
+				if n is 16
+					least is 1;
+				;;
+				if n is 32
+					least is 0;
+				;;
+				if off > least
+					int end_: n * 4;
+					int corner: beside:n2;
+					bln strong: sps.strong and c is 0 and n is 32;
+					if strong
+						int lim: 1 << (depth - 5);
+						strong is (Math.Abs: corner + beside:end_ - 2 * beside:(n2 + n)) < lim and (Math.Abs: corner + beside:0 - 2 * beside:n) < lim;
+					;;
+					smooth:0 is beside:0;
+					smooth:end_ is beside:end_;
+					if strong
+						smooth:n2 is corner;
+						while int q: 1; q < 64; q++;
+							smooth:(64 - q) is ((64 - q) * corner + q * beside:0 + 32) >> 6;
+							smooth:(64 + q) is ((64 - q) * corner + q * beside:end_ + 32) >> 6;
+						;;
+					;;
+					else
+						while int q: 1; q < end_; q++;
+							smooth:q is (beside:(q - 1) + 2 * beside:q + beside:(q + 1) + 2) >> 2;
+						;;
+					;;
+					p is addr smooth;
+				;;
+			;;
+			ptr<int> a: p + (n2 + 1) * 4;           # along the top, from the first
+			if dir is 0
+				# planar
+				int right: a:n;
+				int bottom: p:(n - 1);
+				int sh: log2 + 1;
+				while int r: 0; r < n; r++;
+					int left: p:(n2 - 1 - r);
+					int add: n + (r + 1) * bottom + right;
+					int step: right - left;
+					int v: (n - 1) * left + add;
+					while int q: 0; q < n; q++;
+						to:q is ((v + (n - 1 - r) * a:q) >> sh) as u16;
+						v++ step;
+					;;
+					to is to + s * 2;
+				;;
+				return;
+			;;
+			if dir is 1
+				int sum: n;
+				while int q: 0; q < n; q++;
+					sum++ a:q + p:(n2 - 1 - q);
+				;;
+				int v: sum >> (log2 + 1);
+				ptr<u16> o: to;
+				while int r: 0; r < n; r++;
+					while int q: 0; q < n; q++;
+						o:q is v as u16;
+					;;
+					o is o + s * 2;
+				;;
+				if c is 0 and n < 32
+					to:0 is ((p:(n2 - 1) + 2 * v + a:0 + 2) >> 2) as u16;
+					while int q: 1; q < n; q++;
+						to:q is ((a:q + 3 * v + 2) >> 2) as u16;
+						to:(q * s) is ((p:(n2 - 1 - q) + 3 * v + 2) >> 2) as u16;
+					;;
+				;;
+				return;
+			;;
+			# along an angle (8.4.4.2.6)
+			int angle: MdHevcTables.angle:dir;
+			ptr<int> f: (addr line) as ptr<int> + 66 * 4;
+			bln up: dir >= 18;
+			# f:0 is the corner, and on from there the side it's from; before it, the other side's, if it's needed
+			if up
+				while int q: 0; q <= n; q++;
+					f:q is p:(n2 + q);
+				;;
+			;;
+			else
+				while int q: 0; q <= n; q++;
+					f:q is p:(n2 - q);
+				;;
+			;;
+			if angle < 0
+				int last: (n * angle) >> 5;
+				if last < -1
+					int inv: MdHevcTables.inverse:(dir - 11);
+					while int q: -1; q >= last; q--;
+						int w: (q * inv + 128) >> 8;
+						if up
+							f:q is p:(n2 - w);
+						;;
+						else
+							f:q is p:(n2 + w);
+						;;
+					;;
+				;;
+			;;
+			elif up
+				while int q: n + 1; q <= n2; q++;
+					f:q is p:(n2 + q);
+				;;
+			;;
+			else
+				while int q: n + 1; q <= n2; q++;
+					f:q is p:(n2 - q);
+				;;
+			;;
+			int pos: 0;
+			int top_: (1 << depth) - 1;
+			if up
+				ptr<u16> o: to;
+				while int r: 0; r < n; r++;
+					pos++ angle;
+					ptr<int> g: f + ((pos >> 5) + 1) * 4;
+					int w: pos & 31;
+					if w is 0
+						while int q: 0; q < n; q++;
+							o:q is g:q as u16;
+						;;
+					;;
+					else
+						while int q: 0; q < n; q++;
+							o:q is (((32 - w) * g:q + w * g:(q + 1) + 16) >> 5) as u16;
+						;;
+					;;
+					o is o + s * 2;
+				;;
+				if angle is 0 and edges and c is 0 and n < 32
+					while int r: 0; r < n; r++;
+						to:(r * s) is (Math.Clamp: f:1 + ((p:(n2 - 1 - r) - f:0) >> 1) 0 top_) as u16;
+					;;
+				;;
+				return;
+			;;
+			while int q: 0; q < n; q++;
+				pos++ angle;
+				ptr<int> g: f + ((pos >> 5) + 1) * 4;
+				int w: pos & 31;
+				ptr<u16> o: to + q * 2;
+				if w is 0
+					while int r: 0; r < n; r++;
+						o:0 is g:r as u16;
+						o is o + s * 2;
+					;;
+				;;
+				else
+					while int r: 0; r < n; r++;
+						o:0 is (((32 - w) * g:r + w * g:(r + 1) + 16) >> 5) as u16;
+						o is o + s * 2;
+					;;
+				;;
+			;;
+			if angle is 0 and edges and c is 0 and n < 32
+				while int q: 0; q < n; q++;
+					to:q is (Math.Clamp: f:1 + ((a:q - f:0) >> 1) 0 top_) as u16;
+				;;
+			;;
+		;;
+	[end]
+
+	# what's before the first sample that's there is that sample
+	[Back: int at_: 0;]
+		unsafe
+			int v: beside:at_;
+			while int i: 0; i < at_; i++;
+				beside:i is v;
+			;;
+		;;
+	[end]
+
+	# ---------------------------------------------------------------- inter prediction
+
+	[Inter: int x: 0; int y: 0; int bw: 8; int bh: 8;]
+		unsafe
+			int a: ((y >> 2) * k.w4 + (x >> 2)) * 2;
+			int r0: pic.refs:a;
+			int r1: pic.refs:(a + 1);
+			u32 m0: pic.mvs:a;
+			u32 m1: pic.mvs:(a + 1);
+			int planes: 3;
+			if sps.array is 0
+				planes is 1;
+			;;
+			while int c: 0; c < planes; c++;
+				int px: x;
+				int py: y;
+				int pw: bw;
+				int ph: bh;
+				int depth: sps.depth;
+				if c > 0
+					depth is sps.depth_c;
+					if sps.array is not 3
+						px is x >> 1;
+						pw is bw >> 1;
+					;;
+					if sps.array is 1
+						py is y >> 1;
+						ph is bh >> 1;
+					;;
+				;;
+				int s: 0;
+				ptr<u16> to: (Plane: c px py addr s);
+				bln both: r0 >= 0 and r1 >= 0;
+				if both and not sl.weighted and m0 is m1
+					# (the same twice comes to the same once)
+					both is (sl.slots:r0 is not sl.slots:(16 + r1));
+				;;
+				if not both
+					int i: r0;
+					u32 m: m0;
+					if r0 < 0
+						i is 16 + r1;
+						m is m1;
+					;;
+					if not sl.weighted
+						if (Copied: c px py pw ph sl.pics:i m to s) 
+							continue;
+						;;
+					;;
+					call Fetch: c px py pw ph sl.pics:i m addr p0 depth;
+					if sl.weighted
+						call Weighted: to s pw ph addr sl.weights:i c depth;
+					;;
+					else
+						call One: to s pw ph depth;
+					;;
+					continue;
+				;;
+				call Fetch: c px py pw ph sl.pics:r0 m0 addr p0 depth;
+				call Fetch: c px py pw ph sl.pics:(16 + r1) m1 addr p1 depth;
+				if sl.weighted
+					call Weighted2: to s pw ph addr sl.weights:r0 addr sl.weights:(16 + r1) c depth;
+				;;
+				else
+					call Two: to s pw ph depth;
+				;;
+			;;
+		;;
+	[end]
+
+	# a vector's whole samples and the parts of one, in a plane: parts are quarters of luma's, and eighths of chroma's
+	[From: int c: 0; int px: 0; int py: 0; int pw: 8; int ph: 8; ptr<MdHevcPic> r: 0; u32 m: 0; ptr<int> fx: 0; ptr<int> fy: 0; ptr<int> stride: 0; : ptr<u16>]
+		int vx: ((m << 16) as int) >> 16;
+		int vy: (m as int) >> 16;
+		int w: sps.w;
+		int h: sps.h;
+		ptr<u16> p: r.y;
+		int s: r.ys;
+		if c is 0
+			fx:0 is vx & 3;
+			fy:0 is vy & 3;
+			px is px + (vx >> 2);
+			py is py + (vy >> 2);
+		;;
+		else
+			p is r.u;
+			if c is 2
+				p is r.v;
+			;;
+			s is r.uvs;
+			if sps.array is 3
+				fx:0 is (vx & 3) * 2;
+				px is px + (vx >> 2);
+			;;
+			else
+				fx:0 is vx & 7;
+				px is px + (vx >> 3);
+				w is w >> 1;
+			;;
+			if sps.array is 1
+				fy:0 is vy & 7;
+				py is py + (vy >> 3);
+				h is h >> 1;
+			;;
+			else
+				fy:0 is (vy & 3) * 2;
+				py is py + (vy >> 2);
+			;;
+		;;
+		# (further out than this it's all the edge's samples, which there are enough of round the picture)
+		px is (Math.Clamp: px 0 - pw - 4 w + 3);
+		py is (Math.Clamp: py 0 - ph - 4 h + 3);
+		stride:0 is s;
+	[end: p + (py * s + px) * 2]
+
+	# one picture's samples as they are, when the vector's whole: false if it isn't
+	[Copied: int c: 0; int px: 0; int py: 0; int pw: 8; int ph: 8; ptr<MdHevcPic> r: 0; u32 m: 0; ptr<u16> to: 0; int s: 0; : bln]
+		int fx: 0;
+		int fy: 0;
+		int rs: 0;
+		ptr<u16> f: (From: c px py pw ph r m addr fx addr fy addr rs);
+		if fx is not 0 or fy is not 0 return false;
+		while int i: 0; i < ph; i++;
+			call Mem.Copy: (to + i * s * 2) as ptr<u8> (f + i * rs * 2) as ptr<u8> (pw * 2) as u32;
+		;;
+	[end: true]
+
+	# a block of a picture, between its samples if need be, as 14-bit numbers into o (64 a row)
+	[Fetch: int c: 0; int px: 0; int py: 0; int pw: 8; int ph: 8; ptr<MdHevcPic> r: 0; u32 m: 0; ptr<i16> o: 0; int depth: 8;]
+		int fx: 0;
+		int fy: 0;
+		int rs: 0;
+		ptr<u16> f: (From: c px py pw ph r m addr fx addr fy addr rs);
+		int up: 14 - depth;
+		int down: depth - 8;
+		unsafe
+			if fx is 0 and fy is 0
+				while int y: 0; y < ph; y++;
+					while int x: 0; x < pw; x++;
+						o:x is (f:x << up) as i16;
+					;;
+					f is f + rs * 2;
+					o is o + 128;
+				;;
+				return;
+			;;
+			if c is 0
+				if fy is 0
+					call Eight: f rs 1 o pw ph fx down;
+					return;
+				;;
+				if fx is 0
+					call Eight: f rs rs o pw ph fy down;
+					return;
+				;;
+				ptr<i16> t: addr rows;
+				call Eight: f - rs * 6 rs 1 t pw ph + 7 fx down;
+				ptr<i8> k8: (addr MdHevcTables.luma) as ptr<i8> + fy * 8;
+				int c0: k8:0;
+				int c1: k8:1;
+				int c2: k8:2;
+				int c3: k8:3;
+				int c4: k8:4;
+				int c5: k8:5;
+				int c6: k8:6;
+				int c7: k8:7;
+				while int y: 0; y < ph; y++;
+					while int x: 0; x < pw; x++;
+						o:x is ((c0 * t:x + c1 * t:(x + 64) + c2 * t:(x + 128) + c3 * t:(x + 192) + c4 * t:(x + 256) + c5 * t:(x + 320) + c6 * t:(x + 384) + c7 * t:(x + 448)) >> 6) as i16;
+					;;
+					t is t + 128;
+					o is o + 128;
+				;;
+				return;
+			;;
+			if fy is 0
+				call Four: f rs 1 o pw ph fx down;
+				return;
+			;;
+			if fx is 0
+				call Four: f rs rs o pw ph fy down;
+				return;
+			;;
+			ptr<i16> t: addr rows;
+			call Four: f - rs * 2 rs 1 t pw ph + 3 fx down;
+			ptr<i8> k4: (addr MdHevcTables.chroma) as ptr<i8> + fy * 4;
+			int c0: k4:0;
+			int c1: k4:1;
+			int c2: k4:2;
+			int c3: k4:3;
+			while int y: 0; y < ph; y++;
+				while int x: 0; x < pw; x++;
+					o:x is ((c0 * t:x + c1 * t:(x + 64) + c2 * t:(x + 128) + c3 * t:(x + 192)) >> 6) as i16;
+				;;
+				t is t + 128;
+				o is o + 128;
+			;;
+		;;
+	[end]
+
+	# the luma filter along a row (step 1) or down a column (step a row's length)
+	[Eight: ptr<u16> f: 0; int rs: 0; int step: 1; ptr<i16> o: 0; int pw: 8; int ph: 8; int part: 1; int down: 0;]
+		unsafe
+			ptr<i8> k8: (addr MdHevcTables.luma) as ptr<i8> + part * 8;
+			int c0: k8:0;
+			int c1: k8:1;
+			int c2: k8:2;
+			int c3: k8:3;
+			int c4: k8:4;
+			int c5: k8:5;
+			int c6: k8:6;
+			int c7: k8:7;
+			f is f - step * 6;
+			int s2: step * 2;
+			int s3: step * 3;
+			int s4: step * 4;
+			int s5: step * 5;
+			int s6: step * 6;
+			int s7: step * 7;
+			while int y: 0; y < ph; y++;
+				while int x: 0; x < pw; x++;
+					o:x is ((c0 * f:x + c1 * f:(x + step) + c2 * f:(x + s2) + c3 * f:(x + s3) + c4 * f:(x + s4) + c5 * f:(x + s5) + c6 * f:(x + s6) + c7 * f:(x + s7)) >> down) as i16;
+				;;
+				f is f + rs * 2;
+				o is o + 128;
+			;;
+		;;
+	[end]
+
+	[Four: ptr<u16> f: 0; int rs: 0; int step: 1; ptr<i16> o: 0; int pw: 8; int ph: 8; int part: 1; int down: 0;]
+		unsafe
+			ptr<i8> k4: (addr MdHevcTables.chroma) as ptr<i8> + part * 4;
+			int c0: k4:0;
+			int c1: k4:1;
+			int c2: k4:2;
+			int c3: k4:3;
+			f is f - step * 2;
+			int s2: step * 2;
+			int s3: step * 3;
+			while int y: 0; y < ph; y++;
+				while int x: 0; x < pw; x++;
+					o:x is ((c0 * f:x + c1 * f:(x + step) + c2 * f:(x + s2) + c3 * f:(x + s3)) >> down) as i16;
+				;;
+				f is f + rs * 2;
+				o is o + 128;
+			;;
+		;;
+	[end]
+
+	# p0 made samples
+	[One: ptr<u16> to: 0; int s: 0; int pw: 8; int ph: 8; int depth: 8;]
+		int down: 14 - depth;
+		int half: 1 << (down - 1);
+		int top: (1 << depth) - 1;
+		ptr<i16> a: addr p0;
+		unsafe
+			while int y: 0; y < ph; y++;
+				while int x: 0; x < pw; x++;
+					int v: (a:x + half) >> down;
+					if v < 0
+						v is 0;
+					;;
+					if v > top
+						v is top;
+					;;
+					to:x is v as u16;
+				;;
+				to is to + s * 2;
+				a is a + 128;
+			;;
+		;;
+	[end]
+
+	# the mean of p0 and p1
+	[Two: ptr<u16> to: 0; int s: 0; int pw: 8; int ph: 8; int depth: 8;]
+		int down: 15 - depth;
+		int half: 1 << (down - 1);
+		int top: (1 << depth) - 1;
+		ptr<i16> a: addr p0;
+		ptr<i16> b: addr p1;
+		unsafe
+			while int y: 0; y < ph; y++;
+				while int x: 0; x < pw; x++;
+					int v: (a:x + b:x + half) >> down;
+					if v < 0
+						v is 0;
+					;;
+					if v > top
+						v is top;
+					;;
+					to:x is v as u16;
+				;;
+				to is to + s * 2;
+				a is a + 128;
+				b is b + 128;
+			;;
+		;;
+	[end]
+
+	# 8.5.3.3.4.3: weighed as the slice says
+	[Weighted: ptr<u16> to: 0; int s: 0; int pw: 8; int ph: 8; ptr<MdHevcWeight> w: 0; int c: 0; int depth: 8;]
+		int down: sl.shift + 14 - depth;
+		if c > 0
+			down is sl.shift_c + 14 - depth;
+		;;
+		int by: w.w:c;
+		int add: w.o:c;
+		if not sps.precise_weights
+			add is add * (1 << (depth - 8));
+		;;
+		int top: (1 << depth) - 1;
+		int half: 0;
+		if down >= 1
+			half is 1 << (down - 1);
+		;;
+		ptr<i16> a: addr p0;
+		unsafe
+			while int y: 0; y < ph; y++;
+				while int x: 0; x < pw; x++;
+					to:x is (Math.Clamp: ((a:x * by + half) >> down) + add 0 top) as u16;
+				;;
+				to is to + s * 2;
+				a is a + 128;
+			;;
+		;;
+	[end]
+
+	[Weighted2: ptr<u16> to: 0; int s: 0; int pw: 8; int ph: 8; ptr<MdHevcWeight> w: 0; ptr<MdHevcWeight> v: 0; int c: 0; int depth: 8;]
+		int down: sl.shift + 14 - depth;
+		if c > 0
+			down is sl.shift_c + 14 - depth;
+		;;
+		int by: w.w:c;
+		int by2: v.w:c;
+		int add: w.o:c + v.o:c;
+		if not sps.precise_weights
+			add is add * (1 << (depth - 8));
+		;;
+		add is (add + 1) * (1 << down);
+		int top: (1 << depth) - 1;
+		ptr<i16> a: addr p0;
+		ptr<i16> b: addr p1;
+		unsafe
+			while int y: 0; y < ph; y++;
+				while int x: 0; x < pw; x++;
+					to:x is (Math.Clamp: (a:x * by + b:x * by2 + add) >> (down + 1) 0 top) as u16;
+				;;
+				to is to + s * 2;
+				a is a + 128;
+				b is b + 128;
+			;;
+		;;
+	[end]
+
+	# ---------------------------------------------------------------- residue
+
+	[Residue: u32 what: 0; int c: 0; int x: 0; int y: 0; ptr<u32> o: 0;]
+		unsafe
+			int log2: ((what >> 8) & 7) as int;
+			int n: 1 << log2;
+			int count: o:3 as int;
+			int scale: ((o:2 << 16) as int) >> 24;      # (res_scale_val)
+			int depth: sps.depth;
+			if c > 0
+				depth is sps.depth_c;
+			;;
+			ptr<int> r: addr res;
+			int s: 0;
+			ptr<u16> to: (Plane: c x y addr s);
+			int top: (1 << depth) - 1;
+			if count > 0
+				ptr<u32> q: o + 16;
+				bln one: count is 1 and (q:0 & 1023) is 0 and (what & (MdHevcDo.DST | MdHevcDo.SKIP | MdHevcDo.BYPASS) as u32) is 0;
+				if not one
+					call Mem.Fill: r as ptr<u8> 0 (n * n * 4) as u32;
+				;;
+				int far_x: 0;
+				int far_y: 0;
+				if (what & MdHevcDo.BYPASS as u32) is not 0
+					while int i: 0; i < count; i++;
+						u32 v: q:i;
+						r:((((v >> 5) & 31) as int << log2) + (v & 31) as int) is (v as int) >> 16;
+					;;
+				;;
+				else
+					# scaled (8.6.4.2)
+					int qp: (o:2 & 255) as int;
+					int down: depth + log2 - 5;
+					int by: MdHevcTables.level_scale:(qp % 6) << (qp / 6);
+					ptr<u8> f: 0;
+					int dc: 16;
+					if sps.scaling and not ((what & MdHevcDo.SKIP as u32) is not 0 and n > 4)
+						ptr<MdHevcScaling> lists: addr sps.lists;
+						if pps.scaling
+							lists is addr pps.lists;
+						;;
+						int id: ((o:2 >> 16) & 7) as int;
+						f is (lists.List: log2 - 2 id);
+						if log2 is 4
+							dc is lists.dc16:id;
+						;;
+						if log2 is 5
+							dc is lists.dc32:id;
+						;;
+					;;
+					i64 half: (1 as i64) << (down - 1);
+					int sh: log2 - 3;
+					while int i: 0; i < count; i++;
+						u32 w: q:i;
+						int cx: (w & 31) as int;
+						int cy: ((w >> 5) & 31) as int;
+						int level: (w as int) >> 16;
+						int m: 16;
+						if f is not 0
+							if log2 is 2
+								m is f:(cy * 4 + cx);
+							;;
+							else
+								m is f:((cy >> sh) * 8 + (cx >> sh));
+								if cx + cy is 0 and log2 > 3
+									m is dc;
+								;;
+							;;
+						;;
+						i64 v: ((level as i64) * (m * by) + half) >> down;
+						if v > 32767
+							v is 32767;
+						;;
+						if v < -32768
+							v is -32768;
+						;;
+						if one
+							mid:0 is v as int;
+						;;
+						else
+							r:((cy << log2) + cx) is v as int;
+						;;
+						if cx > far_x
+							far_x is cx;
+						;;
+						if cy > far_y
+							far_y is cy;
+						;;
+					;;
+				;;
+				if one
+					# only the mean: the same everywhere
+					int v: (64 * mid:0 + 64) >> 7;
+					int d2: 20 - depth;
+					v is (64 * v + (1 << (d2 - 1))) >> d2;
+					if scale is 0 and (what & MdHevcDo.KEEP as u32) is 0
+						while int i: 0; i < n; i++;
+							while int j: 0; j < n; j++;
+								int t: to:j + v;
+								if t < 0
+									t is 0;
+								;;
+								if t > top
+									t is top;
+								;;
+								to:j is t as u16;
+							;;
+							to is to + s * 2;
+						;;
+						return;
+					;;
+					while int i: 0; i < n * n; i++;
+						r:i is v;
+					;;
+				;;
+				elif (what & (MdHevcDo.SKIP | MdHevcDo.BYPASS) as u32) is not 0
+					if (what & MdHevcDo.TURN as u32) is not 0
+						while int i: 0; i < 8; i++;
+							int t: r:i;
+							r:i is r:(15 - i);
+							r:(15 - i) is t;
+						;;
+					;;
+					if (what & MdHevcDo.SKIP as u32) is not 0
+						int up: 5 + log2;
+						int d2: 20 - depth;
+						int half: 1 << (d2 - 1);
+						while int i: 0; i < n * n; i++;
+							r:i is (r:i * (1 << up) + half) >> d2;
+						;;
+					;;
+					if (what & MdHevcDo.ACROSS as u32) is not 0
+						while int i: 0; i < n; i++;
+							while int j: 1; j < n; j++;
+								r:(i * n + j) is r:(i * n + j) + r:(i * n + j - 1);
+							;;
+						;;
+					;;
+					elif (what & MdHevcDo.DOWN as u32) is not 0
+						while int i: n; i < n * n; i++;
+							r:i is r:i + r:(i - n);
+						;;
+					;;
+				;;
+				elif (what & MdHevcDo.DST as u32) is not 0
+					call Sines: r 20 - depth;
+				;;
+				else
+					call Cosines: r log2 far_x far_y 20 - depth;
+				;;
+			;;
+			else
+				call Mem.Fill: r as ptr<u8> 0 (n * n * 4) as u32;
+			;;
+			if (what & MdHevcDo.KEEP as u32) is not 0
+				call Mem.Copy: addr luma_res r as ptr<u8> (n * n * 4) as u32;
+			;;
+			if scale is not 0
+				# (7-xx: some of luma's)
+				while int i: 0; i < n * n; i++;
+					r:i is r:i + ((scale * ((luma_res:i * (1 << sps.depth_c)) >> sps.depth)) >> 3);
+				;;
+			;;
+			while int i: 0; i < n; i++;
+				while int j: 0; j < n; j++;
+					int t: to:j + r:j;
+					if t < 0
+						t is 0;
+					;;
+					if t > top
+						t is top;
+					;;
+					to:j is t as u16;
+				;;
+				to is to + s * 2;
+				r is r + n * 4;
+			;;
+		;;
+	[end]
+
+	[Clip: int v: 0; : int]
+		if v > 32767 return 32767;
+		if v < -32768 return -32768;
+	[end: v]
+
+	# the 4x4 sine transform (8.6.4.2), columns and then rows
+	[Sines: ptr<int> r: 0; int down: 12;]
+		unsafe
+			while int go: 0; go < 2; go++;
+				int step: 4;
+				int next_: 1;
+				int sh: 7;
+				if go is 1
+					step is 1;
+					next_ is 4;
+					sh is down;
+				;;
+				int half: 1 << (sh - 1);
+				while int i: 0; i < 4; i++;
+					ptr<int> p: r + i * next_ * 4;
+					int a: p:0;
+					int b: p:step;
+					int c: p:(step * 2);
+					int d: p:(step * 3);
+					p:0 is (Clip: (29 * a + 74 * b + 84 * c + 55 * d + half) >> sh);
+					p:step is (Clip: (55 * a + 74 * b - 29 * c - 84 * d + half) >> sh);
+					p:(step * 2) is (Clip: (74 * a - 74 * c + 74 * d + half) >> sh);
+					p:(step * 3) is (Clip: (84 * a - 74 * b + 55 * c - 29 * d + half) >> sh);
+				;;
+			;;
+		;;
+	[end]
+
+	# the cosine one of any size: columns (only those that have something), then rows
+	[Cosines: ptr<int> r: 0; int log2: 2; int far_x: 0; int far_y: 0; int down: 12;]
+		int n: 1 << log2;
+		unsafe
+			while int i: 0; i <= far_x; i++;
+				call Line: r + i * 4 n log2 far_y 7;
+			;;
+			while int i: 0; i < n; i++;
+				call Line: r + (i * n) * 4 1 log2 far_x down;
+			;;
+		;;
+	[end]
+
+	# One line of it, in place, its numbers step apart and none but 0 after last. Each half of a size's work is the
+	# size below's (its even rows); the odd rows are mirrored.
+	[Line: ptr<int> p: 0; int step: 1; int log2: 2; int last: 0; int down: 7;]
+		unsafe
+			int n: 1 << log2;
+			int half: 1 << (down - 1);
+			int e[32];
+			int q: n >> 2;                          # (in steps of a quarter: the 4-point one)
+			int a: p:0 * 64;
+			int b: 0;
+			int c1: 0;
+			int c3: 0;
+			if last >= 2 * q
+				b is p:(2 * q * step) * 64;
+			;;
+			if last >= q
+				c1 is p:(q * step);
+				if last >= 3 * q
+					c3 is p:(3 * q * step);
+				;;
+			;;
+			int o0: 83 * c1 + 36 * c3;
+			int o1: 36 * c1 - 83 * c3;
+			e:0 is a + b + o0;
+			e:1 is a - b + o1;
+			e:2 is a - b - o1;
+			e:3 is a + b - o0;
+			int m: 4;
+			while m < n
+				# from m points to twice as many: the odd rows of the 2m-point one
+				int gap: n / (m * 2);               # (between its rows, in the numbers given)
+				int skip: 32 / (m * 2);             # (and in the 32-point matrix)
+				if last >= gap
+					while int j: 0; j < m; j++;
+						int sum: 0;
+						int i: 1;
+						while i < m * 2 and i * gap <= last
+							sum++ p:(i * gap * step) * MdHevcTables.dct:(i * skip * 32 + j);
+							i++ 2;
+						;;
+						acc:j is sum;
+					;;
+					while int j: 0; j < m; j++;
+						e:(m * 2 - 1 - j) is e:j - acc:j;
+					;;
+					while int j: 0; j < m; j++;
+						e:j is e:j + acc:j;
+					;;
+				;;
+				else
+					while int j: 0; j < m; j++;
+						e:(m * 2 - 1 - j) is e:j;
+					;;
+				;;
+				m is m * 2;
+			;;
+			while int j: 0; j < n; j++;
+				int v: (e:j + half) >> down;
+				if v > 32767
+					v is 32767;
+				;;
+				if v < -32768
+					v is -32768;
+				;;
+				p:(j * step) is v;
+			;;
+		;;
+	[end]
+}

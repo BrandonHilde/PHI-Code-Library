@@ -1,0 +1,800 @@
+# HEVC's parameter sets (7.3.2): what a stream says once about its pictures (the SPS) and how some of them are coded
+# (the PPS), each read from its NAL unit's payload, and checked, so what's decoded with them can trust them.
+# A video parameter set says nothing a decoder of one layer needs.
+
+use memory.mem;
+use user.math;
+use medialib.h264;
+use medialib.hevctables;
+
+# a short-term reference picture set (7.4.8): which pictures near this one are kept, by how far off
+struct.MdHevcRps
+{
+	int before;                 # NumNegativePics: the first so many are shown before it
+	int count;                  # and all of them
+	int delta[16];              # DeltaPocS0, then DeltaPocS1
+	bln used[16];               # this picture may refer to it
+
+	# st_ref_pic_set(idx), of num in the SPS (and num itself is a slice's own)
+	[Read: MdH264Bits b; int idx: 0; int num: 0; ptr<MdHevcRps> all: 0;]
+		bln inter: false;
+		if idx > 0
+			inter is (b.Flag);
+		;;
+		if not inter
+			int neg: (b.Ue);
+			int pos: (b.Ue);
+			if neg > 16 or pos > 16 or neg + pos > 16 or b.bad
+				throw 'a reference picture set of more than 16 pictures';
+			;;
+			before is neg;
+			count is neg + pos;
+			int d: 0;
+			while int i: 0; i < neg; i++;
+				d-- (b.Ue) + 1;
+				delta:i is d;
+				used:i is (b.Flag);
+			;;
+			d is 0;
+			while int i: neg; i < count; i++;
+				d++ (b.Ue) + 1;
+				delta:i is d;
+				used:i is (b.Flag);
+			;;
+			return;
+		;;
+		int back: 1;
+		if idx is num
+			back is (b.Ue) + 1;
+		;;
+		if back > idx or back < 1
+			throw 'a reference picture set made from one that isn't there';
+		;;
+		bln down: (b.Flag);
+		int step: (b.Ue) + 1;
+		if step > 32768
+			throw 'a damaged reference picture set';
+		;;
+		if down
+			step is 0 - step;
+		;;
+		ptr<MdHevcRps> r: all + (idx - back) * sizeof MdHevcRps;
+		bln uses[17];
+		bln keep[17];
+		while int j: 0; j <= r.count; j++;
+			uses:j is (b.Flag);
+			keep:j is true;
+			if not uses:j
+				keep:j is (b.Flag);
+			;;
+		;;
+		# (7-61, 7-62) those before, the nearest first, then those after
+		int n: 0;
+		int far[17];
+		bln uses2[17];
+		while int j: r.count - 1; j >= r.before; j--;
+			int d: r.delta:j + step;
+			if d < 0 and keep:j
+				far:n is d;
+				uses2:n is uses:j;
+				n++;
+			;;
+		;;
+		if step < 0 and keep:(r.count)
+			far:n is step;
+			uses2:n is uses:(r.count);
+			n++;
+		;;
+		while int j: 0; j < r.before; j++;
+			int d: r.delta:j + step;
+			if d < 0 and keep:j
+				far:n is d;
+				uses2:n is uses:j;
+				n++;
+			;;
+		;;
+		int neg: n;
+		while int j: r.before - 1; j >= 0; j--;
+			int d: r.delta:j + step;
+			if d > 0 and keep:j
+				far:n is d;
+				uses2:n is uses:j;
+				n++;
+			;;
+		;;
+		if step > 0 and keep:(r.count)
+			far:n is step;
+			uses2:n is uses:(r.count);
+			n++;
+		;;
+		while int j: r.before; j < r.count; j++;
+			int d: r.delta:j + step;
+			if d > 0 and keep:j
+				far:n is d;
+				uses2:n is uses:j;
+				n++;
+			;;
+		;;
+		if n > 16
+			throw 'a reference picture set of more than 16 pictures';
+		;;
+		before is neg;
+		count is n;
+		while int j: 0; j < n; j++;
+			delta:j is far:j;
+			used:j is uses2:j;
+		;;
+	[end]
+}
+
+# scaling lists made factors (7.3.4, 7.4.5): for each size (4x4 to 32x32) and matrixId, what each place is
+# multiplied by
+struct.MdHevcScaling
+{
+	u8 fac4[96];
+	u8 fac8[384];                 # (a 16x16's and a 32x32's are these, each place spread over four or sixteen)
+	u8 fac16[384];
+	u8 fac32[384];
+	u8 dc16[6];
+	u8 dc32[6];
+
+	[Flat]
+		call Mem.Fill: (addr fac4) as ptr<u8> 16 96;
+		while int i: 0; i < 6; i++;
+			call Default: 1 i;
+			call Default: 2 i;
+			call Default: 3 i;
+		;;
+	[end]
+
+	[List: int size: 0; int id: 0; : ptr<u8>]
+		if size is 0 return (addr fac4) as ptr<u8> + id * 16;
+		if size is 1 return (addr fac8) as ptr<u8> + id * 64;
+		if size is 2 return (addr fac16) as ptr<u8> + id * 64;
+	[end: (addr fac32) as ptr<u8> + id * 64]
+
+	[Default: int size: 0; int id: 0;]
+		ptr<u8> to: (List: size id);
+		if size is 0
+			call Mem.Fill: to 16 16;
+			return;
+		;;
+		int from: 0;
+		if id >= 3
+			from is 64;
+		;;
+		while int i: 0; i < 64; i++;
+			int v: MdHevcTables.scan8:i;
+			to:((v >> 4) * 8 + (v & 15)) is MdHevcTables.scaling:(from + i);
+		;;
+		if size is 2
+			dc16:id is 16;
+		;;
+		if size is 3
+			dc32:id is 16;
+		;;
+	[end]
+
+	[Read: MdH264Bits b; int chroma: 1;]
+		while int size: 0; size < 4; size++;
+			int step: 1;
+			if size is 3
+				step is 3;
+			;;
+			while int id: 0; id < 6; id++ step;
+				ptr<u8> to: (List: size id);
+				int n: 64;
+				if size is 0
+					n is 16;
+				;;
+				if not (b.Flag)
+					# as another's, or as they start
+					int back: (b.Ue) * step;
+					if back > id or b.bad
+						throw 'a scaling list made from one that isn't there';
+					;;
+					if back is 0
+						call Default: size id;
+						continue;
+					;;
+					call Mem.Copy: to (List: size id - back) n;
+					if size is 2
+						dc16:id is dc16:(id - back);
+					;;
+					if size is 3
+						dc32:id is dc32:(id - back);
+					;;
+					continue;
+				;;
+				int next_: 8;
+				if size > 1
+					next_ is (b.Se) + 8;
+					if next_ < 1 or next_ > 255
+						throw 'a damaged scaling list';
+					;;
+					if size is 2
+						dc16:id is next_ as u8;
+					;;
+					else
+						dc32:id is next_ as u8;
+					;;
+				;;
+				while int i: 0; i < n; i++;
+					next_ is (next_ + (b.Se) + 256) & 255;
+					int v: 0;
+					if size is 0
+						v is MdHevcTables.scan4:i;
+						to:((v >> 4) * 4 + (v & 15)) is next_ as u8;
+					;;
+					else
+						v is MdHevcTables.scan8:i;
+						to:((v >> 4) * 8 + (v & 15)) is next_ as u8;
+					;;
+				;;
+			;;
+		;;
+		if chroma is 3
+			# (7-xx: the colours' 32x32s are their 16x16s' lists, spread wider)
+			while int id: 0; id < 6; id++;
+				if id % 3 is not 0
+					call Mem.Copy: (List: 3 id) (List: 2 id) 64;
+					dc32:id is dc16:id;
+				;;
+			;;
+		;;
+		if b.bad
+			throw 'scaling lists cut short';
+		;;
+	[end]
+}
+
+struct.MdHevcSps
+{
+	bln valid;
+	int chroma;                 # chroma_format_idc: 0 none, 1 4:2:0, 2 4:2:2, 3 4:4:4
+	int array;                  # ChromaArrayType: the same, or 0 if the three planes are coded apart
+	int w;                      # the pictures' size as coded, in luma samples
+	int h;
+	int crop_l;                 # and what's not to be shown, in luma samples
+	int crop_r;
+	int crop_t;
+	int crop_b;
+	int depth;                  # luma's bits, and chroma's
+	int depth_c;
+	int poc_bits;
+	int sub_layers;
+	int dpb;                    # of the highest sub-layer: how many pictures are kept,
+	int reorder;                # how many may be shown after ones decoded later,
+	int latency;                # and how many may be decoded before one's shown (0: any)
+	int log2_cb;                # the smallest coding block
+	int log2_ctb;
+	int log2_tb;                # the smallest transform block, and the biggest
+	int log2_max_tb;
+	int depth_inter;
+	int depth_intra;
+	bln scaling;
+	MdHevcScaling lists;
+	bln amp;
+	bln sao;
+	bln pcm;
+	int pcm_bits;
+	int pcm_bits_c;
+	int pcm_min;
+	int pcm_max;
+	bln pcm_no_filter;
+	int rps_n;
+	MdHevcRps rps[65];
+	bln long_term;
+	int lt_n;
+	int lt_poc[33];
+	bln lt_used[33];
+	bln tmvp;
+	bln strong;                 # strong_intra_smoothing
+	# the range extension's (7.3.2.2.2)
+	bln skip_rotate;
+	bln skip_context;
+	bln implicit_rdpcm;
+	bln explicit_rdpcm;
+	bln no_smoothing;
+	bln precise_weights;
+	bln rice;
+	# in the smallest coding blocks, coding tree blocks, and 4x4s
+	int ctb_w;
+	int ctb_h;
+	int w4;                     # (a whole number of coding tree blocks)
+	int h4;
+	# what its colours mean
+	bln full_range;
+	int matrix;
+	int transfer;
+	int primaries;
+	int aspect_w;
+	int aspect_h;
+
+	[Read: MdH264Bits b;]
+		valid is false;
+		b.pos is 16;
+		int skipped: (b.U: 4);
+		sub_layers is (b.U: 3) + 1;
+		if sub_layers > 7
+			throw 'a sequence of more than 7 layers';
+		;;
+		skipped is (b.U: 1);
+		call Profile: b;
+		int id: (b.Ue);
+		chroma is (b.Ue);
+		if chroma > 3
+			throw 'a chroma format that isn't one';
+		;;
+		array is chroma;
+		if chroma is 3
+			if (b.Flag)
+				throw 'planes coded apart, which medialib doesn't decode';
+			;;
+		;;
+		w is (b.Ue);
+		h is (b.Ue);
+		if w < 8 or h < 8 or w > 16384 or h > 16384 or (w as i64) * h > 140000000
+			throw w ' by ' h ', a size medialib doesn't decode';
+		;;
+		crop_l is 0;
+		crop_r is 0;
+		crop_t is 0;
+		crop_b is 0;
+		if (b.Flag)
+			int ux: 1;
+			int uy: 1;
+			if chroma is 1 or chroma is 2
+				ux is 2;
+			;;
+			if chroma is 1
+				uy is 2;
+			;;
+			crop_l is (b.Ue) * ux;
+			crop_r is (b.Ue) * ux;
+			crop_t is (b.Ue) * uy;
+			crop_b is (b.Ue) * uy;
+			if b.bad or crop_l < 0 or crop_r < 0 or crop_t < 0 or crop_b < 0 or crop_l > w or crop_r > w or crop_t > h or crop_b > h or crop_l + crop_r >= w or crop_t + crop_b >= h
+				throw 'a picture cropped to nothing';
+			;;
+		;;
+		depth is (b.Ue) + 8;
+		depth_c is (b.Ue) + 8;
+		if depth > 12 or depth_c > 12
+			throw depth ' bits a sample, more than medialib decodes';
+		;;
+		if chroma is 0
+			depth_c is depth;
+		;;
+		poc_bits is (b.Ue) + 4;
+		if poc_bits > 16
+			throw 'a damaged sequence parameter set';
+		;;
+		bln each_: (b.Flag);
+		int i: 0;
+		if not each_
+			i is sub_layers - 1;
+		;;
+		while i < sub_layers
+			dpb is (b.Ue) + 1;
+			reorder is (b.Ue);
+			latency is (b.Ue);
+			if latency > 0
+				latency is latency + reorder - 1;
+			;;
+			i++;
+		;;
+		if dpb > 16 or reorder > 15 or reorder > dpb
+			throw 'more pictures kept than there may be';
+		;;
+		log2_cb is (b.Ue) + 3;
+		log2_ctb is log2_cb + (b.Ue);
+		log2_tb is (b.Ue) + 2;
+		log2_max_tb is log2_tb + (b.Ue);
+		depth_inter is (b.Ue);
+		depth_intra is (b.Ue);
+		if log2_ctb > 6 or log2_ctb < 4 or log2_cb > log2_ctb or log2_tb >= log2_cb or log2_max_tb > 5 or log2_max_tb > log2_ctb or depth_inter > 4 or depth_intra > 4
+			throw 'block sizes that can't be';
+		;;
+		if w % (1 << log2_cb) is not 0 or h % (1 << log2_cb) is not 0
+			throw 'a picture that isn't of whole blocks';
+		;;
+		scaling is (b.Flag);
+		if scaling
+			call lists.Flat;
+			if (b.Flag)
+				call lists.Read: b chroma;
+			;;
+		;;
+		amp is (b.Flag);
+		sao is (b.Flag);
+		pcm is (b.Flag);
+		pcm_no_filter is false;
+		if pcm
+			pcm_bits is (b.U: 4) + 1;
+			pcm_bits_c is (b.U: 4) + 1;
+			pcm_min is (b.Ue) + 3;
+			pcm_max is pcm_min + (b.Ue);
+			pcm_no_filter is (b.Flag);
+			if pcm_bits > depth or pcm_bits_c > depth_c or pcm_max > 5 or pcm_max > log2_ctb or pcm_min < log2_cb
+				throw 'a damaged sequence parameter set';
+			;;
+		;;
+		rps_n is (b.Ue);
+		if rps_n > 64
+			throw 'more than 64 reference picture sets';
+		;;
+		while int k: 0; k < rps_n; k++;
+			call rps:k.Read: b k rps_n addr rps;
+		;;
+		long_term is (b.Flag);
+		lt_n is 0;
+		if long_term
+			lt_n is (b.Ue);
+			if lt_n > 32
+				throw 'more than 32 long-term pictures';
+			;;
+			while int k: 0; k < lt_n; k++;
+				lt_poc:k is (b.U: poc_bits);
+				lt_used:k is (b.Flag);
+			;;
+		;;
+		tmvp is (b.Flag);
+		strong is (b.Flag);
+		full_range is false;
+		matrix is 2;
+		transfer is 2;
+		primaries is 2;
+		aspect_w is 0;
+		aspect_h is 0;
+		if b.bad
+			throw 'a sequence parameter set cut short';
+		;;
+		if (b.Flag)
+			call Vui: b;
+		;;
+		skip_rotate is false;
+		skip_context is false;
+		implicit_rdpcm is false;
+		explicit_rdpcm is false;
+		no_smoothing is false;
+		precise_weights is false;
+		rice is false;
+		if not b.bad
+			if (b.Flag)
+				bln range: (b.Flag);
+				skipped is (b.U: 7);
+				if range and not b.bad
+					skip_rotate is (b.Flag);
+					skip_context is (b.Flag);
+					implicit_rdpcm is (b.Flag);
+					explicit_rdpcm is (b.Flag);
+					bln wide: (b.Flag);
+					no_smoothing is (b.Flag);
+					precise_weights is (b.Flag);
+					rice is (b.Flag);
+					bln aligned: (b.Flag);
+					if wide or aligned
+						throw 'HEVC of 16 bits a sample, which medialib doesn't decode';
+					;;
+				;;
+				if (skipped & 16) is not 0 and not b.bad
+					throw 'HEVC's screen content coding, which medialib doesn't decode';
+				;;
+			;;
+		;;
+		int ctb: 1 << log2_ctb;
+		ctb_w is (w + ctb - 1) >> log2_ctb;
+		ctb_h is (h + ctb - 1) >> log2_ctb;
+		w4 is ctb_w << (log2_ctb - 2);
+		h4 is ctb_h << (log2_ctb - 2);
+		valid is true;
+	[end]
+
+	# profile_tier_level(1, sub_layers - 1): passed over
+	[Profile: MdH264Bits b;]
+		b.pos++ 96;
+		bln has_p[8];
+		bln has_l[8];
+		while int i: 0; i < sub_layers - 1; i++;
+			has_p:i is (b.Flag);
+			has_l:i is (b.Flag);
+		;;
+		if sub_layers > 1
+			b.pos++ (9 - sub_layers) * 2;
+		;;
+		while int i: 0; i < sub_layers - 1; i++;
+			if has_p:i
+				b.pos++ 88;
+			;;
+			if has_l:i
+				b.pos++ 8;
+			;;
+		;;
+	[end]
+
+	# E.2.1: of which only what colours mean and the samples' shape matter here
+	[Vui: MdH264Bits b;]
+		if (b.Flag)
+			int idc: (b.U: 8);
+			if idc is 255
+				aspect_w is (b.U: 16);
+				aspect_h is (b.U: 16);
+			;;
+			elif idc >= 1 and idc <= 16
+				int ws: 1 12 10 16 40 24 20 32 80 18 15 64 160 4 3 2;
+				int hs: 1 11 11 11 33 11 11 11 33 11 11 33 99 3 2 1;
+				aspect_w is ws:(idc - 1);
+				aspect_h is hs:(idc - 1);
+			;;
+		;;
+		if (b.Flag)
+			bln over: (b.Flag);
+		;;
+		if (b.Flag)
+			int format: (b.U: 3);
+			full_range is (b.Flag);
+			if (b.Flag)
+				primaries is (b.U: 8);
+				transfer is (b.U: 8);
+				matrix is (b.U: 8);
+			;;
+		;;
+		if (b.Flag)
+			int a: (b.Ue);
+			a is (b.Ue);
+		;;
+		int flags: (b.U: 3);
+		if (b.Flag)
+			# (a default display window: for a screen of another shape)
+			while int i: 0; i < 4; i++;
+				int a: (b.Ue);
+			;;
+		;;
+		if (b.Flag)
+			b.pos++ 64;
+			if (b.Flag)
+				int a: (b.Ue);
+			;;
+			if (b.Flag)
+				call Hrd: b;
+			;;
+		;;
+		if (b.Flag)
+			int three: (b.U: 3);
+			while int i: 0; i < 5; i++;
+				int a: (b.Ue);
+			;;
+		;;
+	[end]
+
+	# E.2.2: passed over
+	[Hrd: MdH264Bits b;]
+		bln nal: (b.Flag);
+		bln vcl: (b.Flag);
+		bln sub: false;
+		if nal or vcl
+			sub is (b.Flag);
+			if sub
+				b.pos++ 19;
+			;;
+			b.pos++ 8;
+			if sub
+				b.pos++ 4;
+			;;
+			b.pos++ 15;
+		;;
+		while int i: 0; i < sub_layers and not b.bad; i++;
+			bln fixed: (b.Flag);
+			bln within: true;
+			if not fixed
+				within is (b.Flag);
+			;;
+			bln low: false;
+			if within
+				int a: (b.Ue);
+			;;
+			else
+				low is (b.Flag);
+			;;
+			int many: 1;
+			if not low
+				many is (b.Ue) + 1;
+			;;
+			if many > 32
+				b.bad is true;
+				return;
+			;;
+			while int k: 0; k < 2; k++;
+				if (k is 0 and nal) or (k is 1 and vcl)
+					while int j: 0; j < many; j++;
+						int a: (b.Ue);
+						a is (b.Ue);
+						if sub
+							a is (b.Ue);
+							a is (b.Ue);
+						;;
+						b.pos++;
+					;;
+				;;
+			;;
+		;;
+	[end]
+}
+
+struct.MdHevcPps
+{
+	bln valid;
+	int sps;
+	bln dependent;              # dependent_slice_segments_enabled_flag
+	bln output_flag;
+	int extra_bits;
+	bln hide_signs;
+	bln cabac_init;
+	int refs0;
+	int refs1;
+	int qp;                     # init_qp: 26 and what it says
+	bln constrained;            # constrained_intra_pred_flag
+	bln tskip;
+	bln qp_delta;
+	int qp_depth;
+	int cb_qp;
+	int cr_qp;
+	bln slice_chroma_qp;
+	bln weighted;
+	bln weighted_bi;
+	bln bypass;
+	bln tiles;
+	bln wpp;
+	int cols;
+	int rows;
+	bln uniform;
+	int col_w[21];
+	int row_h[23];
+	bln across_tiles;
+	bln across_slices;
+	bln deblock_override;
+	bln no_deblock;
+	int beta;
+	int tc;
+	bln scaling;
+	MdHevcScaling lists;
+	bln lists_change;
+	int merge_level;            # Log2ParMrgLevel
+	bln header_extension;
+	# the range extension's
+	int max_tskip;              # Log2MaxTransformSkipSize
+	bln cross;                  # cross_component_prediction
+	bln chroma_offsets;
+	int chroma_offset_depth;
+	int chroma_offset_n;
+	int cb_list[6];
+	int cr_list[6];
+	int sao_shift;
+	int sao_shift_c;
+
+	[Read: MdH264Bits b; ptr<MdHevcSps> all: 0;]
+		valid is false;
+		b.pos is 16;
+		int id: (b.Ue);
+		sps is (b.Ue);
+		if sps > 15 or b.bad
+			throw 'a damaged picture parameter set';
+		;;
+		dependent is (b.Flag);
+		output_flag is (b.Flag);
+		extra_bits is (b.U: 3);
+		hide_signs is (b.Flag);
+		cabac_init is (b.Flag);
+		refs0 is (b.Ue) + 1;
+		refs1 is (b.Ue) + 1;
+		qp is 26 + (b.Se);
+		constrained is (b.Flag);
+		tskip is (b.Flag);
+		qp_delta is (b.Flag);
+		qp_depth is 0;
+		if qp_delta
+			qp_depth is (b.Ue);
+		;;
+		cb_qp is (b.Se);
+		cr_qp is (b.Se);
+		slice_chroma_qp is (b.Flag);
+		weighted is (b.Flag);
+		weighted_bi is (b.Flag);
+		bypass is (b.Flag);
+		tiles is (b.Flag);
+		wpp is (b.Flag);
+		if refs0 > 15 or refs1 > 15 or cb_qp < -12 or cb_qp > 12 or cr_qp < -12 or cr_qp > 12 or qp_depth > 3 or qp < -22 or qp > 51
+			throw 'a damaged picture parameter set';
+		;;
+		cols is 1;
+		rows is 1;
+		uniform is true;
+		across_tiles is true;
+		if tiles
+			cols is (b.Ue) + 1;
+			rows is (b.Ue) + 1;
+			if cols > 20 or rows > 22 or b.bad
+				throw 'more tiles than there may be';
+			;;
+			uniform is (b.Flag);
+			if not uniform
+				while int i: 0; i < cols - 1; i++;
+					col_w:i is (b.Ue) + 1;
+				;;
+				while int i: 0; i < rows - 1; i++;
+					row_h:i is (b.Ue) + 1;
+				;;
+			;;
+			across_tiles is (b.Flag);
+		;;
+		across_slices is (b.Flag);
+		deblock_override is false;
+		no_deblock is false;
+		beta is 0;
+		tc is 0;
+		if (b.Flag)
+			deblock_override is (b.Flag);
+			no_deblock is (b.Flag);
+			if not no_deblock
+				beta is (b.Se) * 2;
+				tc is (b.Se) * 2;
+				if beta < -12 or beta > 12 or tc < -12 or tc > 12
+					throw 'a damaged picture parameter set';
+				;;
+			;;
+		;;
+		scaling is (b.Flag);
+		if scaling
+			call lists.Flat;
+			# (for 4:4:4 the colours have 32x32s too: which the SPS says, if it's here already)
+			ptr<MdHevcSps> s: all + sps * sizeof MdHevcSps;
+			int chroma: 1;
+			if s.valid
+				chroma is s.chroma;
+			;;
+			call lists.Read: b chroma;
+		;;
+		lists_change is (b.Flag);
+		merge_level is (b.Ue) + 2;
+		header_extension is (b.Flag);
+		max_tskip is 2;
+		cross is false;
+		chroma_offsets is false;
+		chroma_offset_depth is 0;
+		chroma_offset_n is 0;
+		sao_shift is 0;
+		sao_shift_c is 0;
+		if b.bad
+			throw 'a picture parameter set cut short';
+		;;
+		if (b.Flag)
+			bln range: (b.Flag);
+			int others: (b.U: 7);
+			if range and not b.bad
+				if tskip
+					max_tskip is (b.Ue) + 2;
+				;;
+				cross is (b.Flag);
+				chroma_offsets is (b.Flag);
+				if chroma_offsets
+					chroma_offset_depth is (b.Ue);
+					chroma_offset_n is (b.Ue) + 1;
+					if chroma_offset_n > 6 or chroma_offset_depth > 3
+						throw 'a damaged picture parameter set';
+					;;
+					while int i: 0; i < chroma_offset_n; i++;
+						cb_list:i is (b.Se);
+						cr_list:i is (b.Se);
+					;;
+				;;
+				sao_shift is (b.Ue);
+				sao_shift_c is (b.Ue);
+				if max_tskip > 5 or sao_shift > 4 or sao_shift_c > 4
+					throw 'a damaged picture parameter set';
+				;;
+			;;
+		;;
+		valid is true;
+	[end]
+}
