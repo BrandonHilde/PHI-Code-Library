@@ -79,9 +79,19 @@ struct.MdMedia
 	int held_n;
 	int held_at;
 	ptr<u8> own;            # bytes the MdMedia made itself (Ogg's packets, put together), or 0
-	int wav_bits;           # WAV: bits a sample, 32 being float if wav_float
+	ptr<u8> a_own;          # the sound's bytes, put together from a container's pieces (its packets are
+	                        # places in it, not in data), or 0
+	i64 a_start_us;         # when the sound starts (a container's can be later than its pictures'):
+	i64 quiet;              # ReadAudio gives silence until then, so many samples of it still to come
+	bln v_in_order;         # the video's packets' times are only in the order they're decoded (AVI
+	                        # has no other): MdVideo gives them to the pictures in the order they're shown
+	int wav_bits;           # PCM: bits a sample, 32 being float if wav_float (64 always is)
 	bln wav_float;
+	bln wav_big;            # each sample's highest byte first
+	int wav_law;            # 8 bits that are a logarithm's: 1 A-law, 2 mu-law
+	bln wav_signed;         # 8 bits that are signed
 	int wav_block;          # bytes a frame
+	i64 pcm_frames;         # (AddPcm) how many are listed
 	# Media Source (MdSource): own is the store its sources' bytes are kept in, which grows (and
 	# moves: packets are places in it, never pointers); the codecs' setups are kept apart from it
 	bln growing;
@@ -108,6 +118,17 @@ struct.MdMedia
 		frames is 0;
 		# (a container's rate is the file's: one of 0 is no sound to read, not a division by 0)
 		if rate < 1 return 0;
+		if quiet > 0
+			int n: 8192;
+			if quiet < 8192
+				n is quiet as int;
+			;;
+			call Mem.Fill: addr pcm as ptr<u8> 0 (n * 4) as u32;
+			audio_us is a_start_us - quiet * 1000000 / rate as i64;
+			quiet-- n as i64;
+			frames is n;
+			return n;
+		;;
 		while frames is 0
 			if held_at >= held_n and next >= packet_count return 0;
 			ptr<MdPacket> p: packets + next * sizeof MdPacket;
@@ -161,7 +182,7 @@ struct.MdMedia
 				call Mem.Move: addr pcm as ptr<u8> (addr pcm as ptr<u8>) + drop * 4 (keep * 4) as u32;
 			;;
 			frames is keep;
-			audio_us is given * 1000000 / rate as i64;
+			audio_us is a_start_us + given * 1000000 / rate as i64;
 			given++ keep as i64;
 			if keep is 0 and total >= 0 and given >= total
 				next is packet_count;
@@ -170,6 +191,11 @@ struct.MdMedia
 			;;
 		;;
 	[end: frames]
+
+	# where a sound packet's bytes are
+	[Bytes: ptr<MdPacket> p: 0; : ptr<u8>]
+		if a_own is not 0 return a_own + p.pos;
+	[end: data + p.pos]
 
 	# the next of what a decoder made, as much as pcm holds
 	[Held]
@@ -184,10 +210,10 @@ struct.MdMedia
 	[DecodeFlac: ptr<MdPacket> p: 0;]
 		if flac is 0 return 0;
 		held_at is 0;
-		held_n is (flac.Decode: data + p.pos p.size as int);
+		held_n is (flac.Decode: (Bytes: p) p.size as int);
 		if held_n < 0
 			# (a damaged frame: silence as long as it says it is, so what's after it stays in time)
-			held_n is (flac.Silence: data + p.pos p.size);
+			held_n is (flac.Silence: (Bytes: p) p.size);
 		;;
 		held is flac.pcm;
 		if held_n is 0 return 0;
@@ -199,7 +225,7 @@ struct.MdMedia
 			mp3 is (MdMp3.New);
 			if mp3 is 0 return 0;
 		;;
-		int n: (mp3.Frame: data + p.pos p.size as int);
+		int n: (mp3.Frame: (Bytes: p) p.size as int);
 		if n <= 0 return 0;
 		if mp3.channels is 1
 			# one channel to both, from the end back
@@ -217,7 +243,7 @@ struct.MdMedia
 
 	[DecodeVorbis: ptr<MdPacket> p: 0;]
 		if vorbis is 0 return 0;
-		int n: (vorbis.Decode: data + p.pos p.size as int);
+		int n: (vorbis.Decode: (Bytes: p) p.size as int);
 		if n <= 0 return 0;
 		if n > 8192
 			n is 8192;
@@ -227,17 +253,17 @@ struct.MdMedia
 
 	[DecodeAac: ptr<MdPacket> p: 0;]
 		if aac is 0 return 0;
-		int n: (aac.Decode: data + p.pos p.size as int);
+		int n: (aac.Decode: (Bytes: p) p.size as int);
 		if n <= 0 return 0;
 		call Mem.Copy: addr pcm as ptr<u8> (addr aac.pcm) as ptr<u8> (n * 4) as u32;
 	[end: n]
 
 	[DecodeOpus: ptr<MdPacket> p: 0;]
 		if opus is 0 return 0;
-		int n: (opus.Decode: data + p.pos p.size as int);
+		int n: (opus.Decode: (Bytes: p) p.size as int);
 		if n <= 0
 			# (a damaged packet: silence as long as it says it is, so what's after it stays in time)
-			n is (MdOpus.Samples: data + p.pos p.size);
+			n is (MdOpus.Samples: (Bytes: p) p.size);
 			call Mem.Fill: addr pcm as ptr<u8> 0 (n * 4) as u32;
 			return n;
 		;;
@@ -247,7 +273,7 @@ struct.MdMedia
 	[DecodeAlac: ptr<MdPacket> p: 0;]
 		if alac is 0 return 0;
 		held_at is 0;
-		held_n is (alac.Decode: data + p.pos p.size as int);
+		held_n is (alac.Decode: (Bytes: p) p.size as int);
 		held is alac.pcm;
 		if held_n < 0
 			held_n is 0;
@@ -265,19 +291,66 @@ struct.MdMedia
 		if n > 2304
 			n is 2304;
 		;;
-		ptr<u8> b: data + p.pos;
+		ptr<u8> b: (Bytes: p);
 		int bytes: wav_bits / 8;
 		while int i: 0; i < n; i++;
 			ptr<u8> f: b + i * wav_block;
-			int left: (MdMedia.Sample: f wav_bits wav_float);
+			int left: (PcmSample: f);
 			int right: left;
 			if channels > 1
-				right is (MdMedia.Sample: f + bytes wav_bits wav_float);
+				right is (PcmSample: f + bytes);
 			;;
 			pcm:(i * 2) is left as i16;
 			pcm:(i * 2 + 1) is right as i16;
 		;;
 	[end: n]
+
+	[PcmSample: ptr<u8> f: 0; : int]
+		if wav_law is not 0 return (MdMedia.Law: f:0 wav_law is 1);
+		if wav_big and wav_bits > 8
+			u8 turned[8];
+			int n: wav_bits / 8;
+			while int i: 0; i < n; i++;
+				turned:i is f:(n - 1 - i);
+			;;
+			return (MdMedia.Sample: addr turned wav_bits wav_float);
+		;;
+		if wav_signed and wav_bits is 8
+			int v: f:0;
+			if v >= 128
+				v is v - 256;
+			;;
+			return v << 8;
+		;;
+	[end: (MdMedia.Sample: f wav_bits wav_float)]
+
+	# what a container says its PCM is: false if medialib doesn't read that
+	[PcmSetup: int ch: 0; int hz: 0; int bits: 0; bln is_float: false; : bln]
+		if ch < 1 or ch > 64 or hz < 1000 or hz > 768000 return false;
+		if bits is not 8 and bits is not 16 and bits is not 24 and bits is not 32 and not (bits is 64 and is_float) return false;
+		codec is MdMedia.CODEC_PCM;
+		channels is ch;
+		rate is hz;
+		wav_bits is bits;
+		wav_float is is_float;
+		wav_block is ch * (bits / 8);
+	[end: true]
+
+	# PCM that's size bytes from pos: packets of it, as long as ReadAudio gives at once
+	[AddPcm: u32 pos: 0; u32 size: 0;]
+		if wav_block < 1 or rate < 1 return;
+		u32 per: 2048 * wav_block as u32;
+		while size >= wav_block as u32
+			u32 n: per;
+			if n > size
+				n is size;
+			;;
+			call AddPacket: pos n (MdFlac.Us: pcm_frames rate) 0;
+			pcm_frames++ (n / wav_block as u32) as i64;
+			pos++ n;
+			size-- n;
+		;;
+	[end]
 
 	# To (about) the given time: the next ReadAudio starts at the packet that holds it. (MP3 decodes two
 	# frames before it and drops them, so its reservoir and filters are as they'd have been; AAC one; Opus,
@@ -285,6 +358,12 @@ struct.MdMedia
 	[SeekAudio: i64 us: 0;]
 		if packet_count is 0 or rate < 1 return;
 		held_n is 0;
+		us is us - a_start_us;
+		quiet is 0;
+		if us < 0
+			quiet is (0 - us) * rate as i64 / 1000000;
+			us is 0;
+		;;
 		u32 k: 0;
 		while k + 1 < packet_count
 			ptr<MdPacket> p: packets + (k + 1) * sizeof MdPacket;
@@ -399,6 +478,10 @@ phi.MdMedia:Library
 	const int OGG: 4;
 	const int MP4: 5;
 	const int FLAC: 6;
+	const int AVI: 7;
+	const int TS: 8;            # MPEG's transport stream
+	const int PS: 9;            # and its program stream
+	const int STREAM: 10;       # one sound stream, as its codec made it (ADTS AAC)
 
 	const int CODEC_NONE: 0;
 	const int CODEC_MP3: 1;
@@ -515,6 +598,9 @@ phi.MdMedia:Library
 				m.opus is 0;
 			;;
 		;;
+		if m.has_audio and m.a_start_us > 0 and m.rate > 0
+			m.quiet is m.a_start_us * m.rate as i64 / 1000000;
+		;;
 	[end: m]
 
 	# Opus's decoder, from the header the container keeps (WebM's OpusHead, MP4's dOps; Ogg's made
@@ -564,6 +650,23 @@ phi.MdMedia:Library
 		m.duration_us is m.total * 1000000 / 48000;
 	[end: true]
 
+	# a logarithmic sample as 16 bits (ITU-T G.711)
+	[Law: int v: 0; bln a: false; : int]
+		if a
+			v is v ^ 0x55;
+			int e: (v >> 4) & 7;
+			int x: ((v & 15) << 4) + 8;
+			if e > 0
+				x is (x + 0x100) << (e - 1);
+			;;
+			if (v & 0x80) is 0 return 0 - x;
+			return x;
+		;;
+		v is v ^ 0xFF;
+		int x: ((((v & 15) << 3) + 0x84) << ((v >> 4) & 7)) - 0x84;
+		if (v & 0x80) is not 0 return 0 - x;
+	[end: x]
+
 	[OpenInner: ptr<u8> data: 0; u32 length: 0;]
 		call MdMp3Math.Start;
 		ptr<MdMedia> m: new MdMedia;
@@ -595,6 +698,9 @@ phi.MdMedia:Library
 		if length >= 12 and (Is: data 'RIFF') and (Is: data + 8 'WAVE')
 			call ok is OpenWav: m;
 		;;
+		elif length >= 12 and (Is: data 'RIFF') and (Is: data + 8 'AVI ')
+			call ok is MdAvi.Open: m;
+		;;
 		elif length >= 4 and data:0 is 0x1A and data:1 is 0x45 and data:2 is 0xDF and data:3 is 0xA3
 			call ok is MdWebm.Open: m;
 		;;
@@ -607,10 +713,32 @@ phi.MdMedia:Library
 		elif length >= 12 and ((Is: data + 4 'ftyp') or (Is: data + 4 'moov') or (Is: data + 4 'mdat') or (Is: data + 4 'free') or (Is: data + 4 'wide'))
 			call ok is MdMp4.Open: m;
 		;;
+		elif length >= 4 and data:0 is 0 and data:1 is 0 and data:2 is 1 and data:3 is 0xBA
+			call ok is MdMpeg.OpenPs: m;
+		;;
+		elif (MdMpeg.IsTs: data length)
+			call ok is MdMpeg.OpenTs: m;
+		;;
+		elif (MdEs.OpenSound: m CODEC_AAC (Id3: data length))
+			ok is true;
+		;;
 		else
 			call ok is OpenMp3: m;
 		;;
 	[end: ok]
+
+	# the bytes an ID3v2 tag (or several) takes at the start
+	[Id3: ptr<u8> d: 0; u32 n: 0; : u32]
+		u32 pos: 0;
+		while pos + 10 <= n and d:pos is 'I' and d:(pos + 1) is 'D' and d:(pos + 2) is '3'
+			u32 size: ((d:(pos + 6) as u32 & 127) << 21) | ((d:(pos + 7) as u32 & 127) << 14) | ((d:(pos + 8) as u32 & 127) << 7) | (d:(pos + 9) as u32 & 127);
+			if (d:(pos + 5) & 0x10) is not 0
+				size++ 10;                   # (a footer)
+			;;
+			if size > n - pos - 10 return n;
+			pos++ 10 + size;
+		;;
+	[end: pos]
 
 	[Close: ptr<MdMedia> m: 0;]
 		if m is 0 return;
@@ -640,6 +768,9 @@ phi.MdMedia:Library
 		;;
 		if m.own is not 0
 			free m.own;
+		;;
+		if m.a_own is not 0
+			free m.a_own;
 		;;
 		if m.a_priv_own is not 0
 			free m.a_priv_own;
@@ -690,6 +821,23 @@ phi.MdMedia:Library
 			;;
 			return v;
 		;;
+		if bits is 64
+			# an f64's top bits, as an f32's
+			u32 hi: (U32LE: f + 4);
+			u32 e64: (hi >> 20) & 0x7FF;
+			if e64 < 1023 - 20 return 0;
+			u32 e32: e64 - 1023 + 127;
+			if e64 > 1023 + 20
+				e32 is 147;
+			;;
+			u8 as32[4];
+			u32 w: (hi & 0x80000000) | (e32 << 23) | ((hi & 0xFFFFF) << 3) | ((U32LE: f) >> 29);
+			as32:0 is (w & 255) as u8;
+			as32:1 is ((w >> 8) & 255) as u8;
+			as32:2 is ((w >> 16) & 255) as u8;
+			as32:3 is (w >> 24) as u8;
+			return (Sample: addr as32 32 true);
+		;;
 		if bits is 32 and is_float
 			# an f32's bits, to 16 bits without the x87: its exponent says the shift
 			u32 b: (U32LE: f);
@@ -739,6 +887,10 @@ phi.MdMedia:Library
 				if tag is 0xFFFE and size >= 26
 					tag is (U16LE: m.data + body + 24) as int;      # (WAVE_FORMAT_EXTENSIBLE: its subformat)
 				;;
+				if (tag is 6 or tag is 7) and m.wav_bits is 8
+					m.wav_law is tag - 5;
+					tag is 1;
+				;;
 				m.wav_float is (tag is 3);
 				if m.rate < 1
 					error is 'a WAV file of no sample rate';
@@ -760,7 +912,7 @@ phi.MdMedia:Library
 			error is 'a WAV file without what it needs';
 			return false;
 		;;
-		if m.wav_bits is not 8 and m.wav_bits is not 16 and m.wav_bits is not 24 and m.wav_bits is not 32
+		if m.wav_bits is not 8 and m.wav_bits is not 16 and m.wav_bits is not 24 and m.wav_bits is not 32 and not (m.wav_bits is 64 and m.wav_float)
 			error is 'a WAV file of samples I can\'t read';
 			return false;
 		;;
@@ -790,16 +942,9 @@ phi.MdMedia:Library
 	# how many frames there are, and LAME's after it how many samples to drop at either end.
 
 	[OpenMp3: ptr<MdMedia> m: 0;]
-		u32 pos: 0;
 		ptr<u8> d: m.data;
 		u32 n: m.length;
-		while pos + 10 <= n and d:pos is 'I' and d:(pos + 1) is 'D' and d:(pos + 2) is '3'
-			u32 size: ((d:(pos + 6) as u32 & 127) << 21) | ((d:(pos + 7) as u32 & 127) << 14) | ((d:(pos + 8) as u32 & 127) << 7) | (d:(pos + 9) as u32 & 127);
-			pos++ 10 + size;
-			if (d:(pos - size - 10 + 5) & 0x10) is not 0
-				pos++ 10;                    # (a footer)
-			;;
-		;;
+		u32 pos: (Id3: d n);
 		# (some programs put an ID3v2 tag before a FLAC file too)
 		if pos > 0 and pos < n and n - pos >= 4 and (Is: d + pos 'fLaC') return (MdFlac.Open: m pos);
 		# the first frame: four in a row that agree (or as many as there are), within the first 64 KB

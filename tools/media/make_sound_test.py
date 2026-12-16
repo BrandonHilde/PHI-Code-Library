@@ -23,10 +23,13 @@ EXACT = [
     ('wide.flac', 96000, 2, 0.3, ['-sample_fmt', 's16', '-frame_size', '20000', '-strict', '-2']),
     ('alac.m4a', 44100, 2, 0.4, ['-c:a', 'alac', '-sample_fmt', 's16p']),
     ('alac24.m4a', 48000, 2, 0.15, ['-c:a', 'alac', '-sample_fmt', 's32p']),
+    ('big24.mov', 48000, 2, 0.1, ['-c:a', 'pcm_s24be']),
+    ('mulaw.wav', 8000, 1, 0.5, ['-c:a', 'pcm_mulaw']),
     ('alac6.m4a', 48000, 6, 0.1, ['-c:a', 'alac', '-sample_fmt', 's16p']),
 ]
 CLOSE = [
     ('layer2.mp2', 48000, 2, 0.3, ['-c:a', 'mp2', '-b:a', '128k']),
+    ('adts.aac', 44100, 2, 0.4, ['-c:a', 'aac', '-b:a', '128k', '-aac_pns', '0']),
 ]
 MADE = [
     ('joint.mp2', lambda: mas.stream(2, 3, 0, 9, 1, 8, 5)),

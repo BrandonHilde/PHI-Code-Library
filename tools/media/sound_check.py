@@ -177,6 +177,16 @@ def pcm():
     for codec in ('pcm_u8', 'pcm_s16le', 'pcm_s24le', 'pcm_s32le'):
         cases.append((codec + '.wav', 44100, 2, ['-c:a', codec]))
     cases.append(('mono.wav', 8000, 1, ['-c:a', 'pcm_s16le']))
+    for codec in ('pcm_alaw', 'pcm_mulaw', 'pcm_f32le', 'pcm_f64le'):
+        cases.append((codec + '.wav', 44100, 2, ['-c:a', codec]))
+    for codec in ('pcm_s8', 'pcm_s16le', 'pcm_s16be', 'pcm_s24be', 'pcm_s24le', 'pcm_s32be', 'pcm_f32be', 'pcm_f64be', 'pcm_alaw',
+                  'pcm_mulaw'):
+        cases.append((codec + '.mov', 48000, 2, ['-c:a', codec]))
+    for codec in ('pcm_s16le', 'pcm_s16be', 'pcm_s24le', 'pcm_f32le', 'pcm_u8'):
+        cases.append((codec + '.mkv', 48000, 2, ['-c:a', codec]))
+    for codec in ('pcm_s16le', 'pcm_u8', 'pcm_s24le', 'pcm_alaw'):
+        cases.append((codec + '.avi', 48000, 2, ['-c:a', codec]))
+    cases.append(('pcm_s16be.mp4', 48000, 2, ['-c:a', 'pcm_s16be']))
     return 999.0, cases
 
 
@@ -190,7 +200,8 @@ def mp2():
     for k in (32, 56, 96, 192):
         cases.append(('mono%d.mp2' % k, 44100, 1, ['-c:a', 'mp2', '-b:a', '%dk' % k]))
     cases.append(('in.mka', 48000, 2, ['-c:a', 'mp2', '-b:a', '192k']))
-    cases.append(('in.mp4', 48000, 2, ['-c:a', 'mp2', '-b:a', '192k']))
+    for ext in ('mp4', 'ts', 'mpg', 'avi'):
+        cases.append(('in.%s' % ext, 48000, 2, ['-c:a', 'mp2', '-b:a', '192k']))
     return 70.0, cases
 
 
@@ -214,6 +225,8 @@ def aac():
     cases = []
     for rate, ch, kbps in ((44100, 2, 128), (48000, 2, 192), (48000, 1, 64), (22050, 2, 48), (32000, 2, 96)):
         cases.append(('%d.%d.m4a' % (rate, ch), rate, ch, ['-c:a', 'aac', '-b:a', '%dk' % kbps, '-aac_pns', '0']))
+    for ext in ('aac', 'mka', 'ts', 'mov'):
+        cases.append(('in.%s' % ext, 48000, 2, ['-c:a', 'aac', '-b:a', '128k', '-aac_pns', '0']))
     return 60.0, cases
 
 
@@ -259,7 +272,9 @@ def main():
     bad = 0
     for fmt in names or FORMATS:
         want, cases = FORMATS[fmt]()
+        most = want
         for name, rate, ch, args in cases:
+            want = most
             path = os.path.join(tmp, name)
             if isinstance(args, list):
                 ff('-i', source(rate, ch, 1.5), *args, path)
@@ -270,6 +285,8 @@ def main():
                 bad += 1
                 continue
             snr, worst = compare(got, ref)
+            if fmt == 'pcm' and '_f' in name:
+                want = 75                                     # (made whole numbers by rounding differently)
             # a seek must give what the whole file has from where it says it starts
             sought, sinfo = ours(prog, path, 700)
             at = int(sinfo['from_ms']) * rate // 1000

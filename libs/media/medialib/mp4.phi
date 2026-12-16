@@ -191,6 +191,12 @@ phi.MdMp4:Library
 	int channels: 0;
 	int rate: 0;
 	i64 edit_start: 0;          # in the track's time scale
+	i64 empty_us: 0;            # how long nothing plays before it starts (an empty edit)
+	int pcm_bits: 0;            # PCM's samples (QuickTime's): see MdMedia's wav_...
+	bln pcm_float: false;
+	bln pcm_big: false;
+	bln pcm_signed: false;
+	int pcm_law: 0;
 	u64 edit_length: 0;         # the first edit's, in the movie's time scale (movie_scale)
 	u32 movie_scale: 0;
 	u32 stsz_at: 0;
@@ -211,6 +217,7 @@ phi.MdMp4:Library
 		cfg_len is 0;
 		edit_start is 0;
 		edit_length is 0;
+		empty_us is 0;
 		stsz_at is 0;
 		stco_at is 0;
 		stsc_at is 0;
@@ -224,7 +231,17 @@ phi.MdMp4:Library
 			return;
 		;;
 		if sound and not m.has_audio and (MdMedia.Decodes: codec)
-			call Samples: true;
+			m.a_start_us is empty_us;
+			if codec is MdMedia.CODEC_PCM
+				if not (m.PcmSetup: channels rate pcm_bits pcm_float) return;
+				m.wav_big is pcm_big;
+				m.wav_signed is pcm_signed;
+				m.wav_law is pcm_law;
+				call Chunks;
+			;;
+			else
+				call Samples: true;
+			;;
 			m.has_audio is true;
 			m.codec is codec;
 			m.rate is rate;
@@ -292,9 +309,31 @@ phi.MdMp4:Library
 			elif (Is: pos + 4 'elst')
 				# the first edit: an empty one (-1) delays, one that starts at a time drops that much
 				u32 count: (U32: b + 4);
+				u32 one: 12;
+				if d:b is 1
+					one is 20;
+				;;
+				# (nothing plays at first: how long, then the edit after it)
+				if count >= 2 and movie_scale > 0
+					u64 wait: 0;
+					bln blank: false;
+					if d:b is 1
+						wait is (U64: b + 8);
+						blank is ((U32: b + 16) is 0xFFFFFFFF);
+					;;
+					else
+						wait is (U32: b + 8) as u64;
+						blank is ((U32: b + 12) is 0xFFFFFFFF);
+					;;
+					if blank and wait / movie_scale as u64 < 3600
+						empty_us is (wait * 1000000 / movie_scale as u64) as i64;
+						count--;
+						b++ one;
+					;;
+				;;
 				if count >= 1
 					i64 media_time: 0;
-					if d:b is 1
+					if one is 20
 						media_time is (U64: b + 16) as i64;
 					;;
 					else
@@ -304,7 +343,7 @@ phi.MdMp4:Library
 						edit_start is media_time;
 					;;
 					if media_time >= 0
-						if d:b is 1
+						if one is 20
 							edit_length is (U64: b + 8);
 						;;
 						else
@@ -389,6 +428,68 @@ phi.MdMp4:Library
 			channels is (U16: b + 16) as int;
 			rate is ((U32: b + 24) >> 16) as int;
 			call Inner: b + (SoundEntry: b) e 'alac';
+		;;
+		elif (Is: pos + 4 'sowt') or (Is: pos + 4 'twos') or (Is: pos + 4 'raw ') or (Is: pos + 4 'in24') or (Is: pos + 4 'in32') or (Is: pos + 4 'fl32') or (Is: pos + 4 'fl64') or (Is: pos + 4 'alaw') or (Is: pos + 4 'ulaw') or (Is: pos + 4 'lpcm') or (Is: pos + 4 'ipcm') or (Is: pos + 4 'fpcm')
+			codec is MdMedia.CODEC_PCM;
+			channels is (U16: b + 16) as int;
+			rate is ((U32: b + 24) >> 16) as int;
+			pcm_bits is (U16: b + 18) as int;
+			pcm_float is false;
+			pcm_big is not (Is: pos + 4 'sowt');
+			pcm_signed is not (Is: pos + 4 'raw ');
+			pcm_law is 0;
+			if (Is: pos + 4 'in24')
+				pcm_bits is 24;
+			;;
+			elif (Is: pos + 4 'in32')
+				pcm_bits is 32;
+			;;
+			elif (Is: pos + 4 'fl32')
+				pcm_bits is 32;
+				pcm_float is true;
+			;;
+			elif (Is: pos + 4 'fl64')
+				pcm_bits is 64;
+				pcm_float is true;
+			;;
+			elif (Is: pos + 4 'alaw')
+				pcm_bits is 8;
+				pcm_law is 1;
+			;;
+			elif (Is: pos + 4 'ulaw')
+				pcm_bits is 8;
+				pcm_law is 2;
+			;;
+			elif (Is: pos + 4 'lpcm') and (U16: b + 8) is 2
+				# (QuickTime's version 2: the rate an f64, then the channels, the bits and flags)
+				rate is (Rate64: b + 32);
+				channels is (U32: b + 40) as int;
+				pcm_bits is (U32: b + 48) as int;
+				u32 flags: (U32: b + 52);
+				pcm_float is (flags & 1) is not 0;
+				pcm_big is (flags & 2) is not 0;
+				pcm_signed is (flags & 4) is not 0;
+			;;
+			elif (Is: pos + 4 'ipcm') or (Is: pos + 4 'fpcm')
+				# (ISO/IEC 23003-5: a pcmC box says which end first, and the bits)
+				pcm_float is (Is: pos + 4 'fpcm');
+				call Inner: b + (SoundEntry: b) e 'pcmC';
+				if cfg_len >= 6
+					pcm_big is (d:(cfg_at + 4) & 1) is 0;
+					pcm_bits is d:(cfg_at + 5);
+				;;
+			;;
+			if (SoundEntry: b) is 44
+				# (and 'little endian', in a box QuickTime puts in 'wave')
+				u32 q: b + 44;
+				while q + 10 <= e
+					if (Is: q 'enda')
+						pcm_big is ((U16: q + 4) is 0);
+						break;
+					;;
+					q++;
+				;;
+			;;
 		;;
 		elif (Is: pos + 4 '.mp3')
 			codec is MdMedia.CODEC_MP3;
@@ -483,6 +584,42 @@ phi.MdMp4:Library
 		;;
 	[end]
 
+	# an f64's whole number (a sample rate)
+	[Rate64: u32 pos: 0; : int]
+		u32 hi: (U32: pos);
+		int e: ((hi >> 20) & 0x7FF) as int - 1023;
+		if e < 0 or e > 30 return 0;
+		u64 m53: (((hi & 0xFFFFF) | 0x100000) as u64 << 32) | (U32: pos + 4) as u64;
+	[end: (m53 >> (52 - e)) as int]
+
+	# PCM's chunks, each its run's number of frames
+	[Chunks]
+		u32 chunks: (U32: stco_at + 4);
+		u32 runs: (U32: stsc_at + 4);
+		u32 run: 0;
+		u32 chunk: 1;
+		while chunk <= chunks and not failed and m.packet_count < 10000000
+			while run + 1 < runs and (U32: stsc_at + 8 + (run + 1) * 12) <= chunk and not failed
+				run++;
+			;;
+			u64 size: ((U32: stsc_at + 8 + run * 12 + 4) as u64) * m.wav_block as u64;
+			u64 off: 0;
+			if co64
+				off is (U64: stco_at + 8 + (chunk - 1) * 8);
+			;;
+			else
+				off is (U32: stco_at + 8 + (chunk - 1) * 4) as u64;
+			;;
+			if off < n as u64
+				if size > n as u64 - off
+					size is n as u64 - off;
+				;;
+				call m.AddPcm: off as u32 size as u32;
+			;;
+			chunk++;
+		;;
+	[end]
+
 	# the track's samples as packets: from the chunks they're in, in decode order, each at the time it's
 	# shown (its decode time plus its composition offset), key frames marked
 	[Samples: bln audio: false;]
@@ -557,7 +694,7 @@ phi.MdMp4:Library
 				;;
 				# when it's shown
 				i64 pts: dts as i64 + ct_off as i64 - edit_start;
-				i64 us: pts * 1000000 / timescale as i64;
+				i64 us: pts * 1000000 / timescale as i64 + empty_us;
 				u32 flags: 0;
 				if stss_at is 0 or sample + 1 is ss_next
 					flags is MdMedia.KEY;

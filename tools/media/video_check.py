@@ -1,0 +1,171 @@
+#!/usr/bin/env python3
+"""Check medialib's video decoders and containers against ffmpeg's, over files made here:
+
+    python3 tools/media/video_check.py [SET ...] [--keep]         (every set without any named)
+    python3 tools/media/video_check.py --files FILE ...           (files there are already)
+
+It builds tools/media/mdvideo.phi against this repo's medialib, makes each set's files with ffmpeg's
+encoders from flower.mp4 and ffmpeg's test patterns, and compares every picture (CRCs of its planes) and when it's
+shown with ffmpeg's decoding. Then a seek to the middle must give what the whole file has from there.
+Its exit code is how many files are wrong. Needs ffmpeg; nothing it makes is kept (--keep: in
+build/video).
+"""
+import os, re, shutil, subprocess, sys, tempfile, zlib
+
+repo = os.path.realpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..'))
+media = os.path.join(repo, 'libs', 'media', 'tests', 'media')
+keep = '--keep' in sys.argv or __name__ != '__main__'
+tmp = os.path.join(repo, 'build', 'video') if keep else tempfile.mkdtemp()
+os.makedirs(tmp, exist_ok=True)
+
+
+def ff(*args):
+    r = subprocess.run(['ffmpeg', '-v', 'error', '-nostdin', '-y'] + [str(a) for a in args], capture_output=True, text=True)
+    if r.returncode:
+        raise RuntimeError(r.stderr[-800:])
+
+
+def build():
+    d = os.path.join(tmp, 'prog')
+    os.makedirs(d, exist_ok=True)
+    for name, src in (('medialib', 'libs/media/medialib'), ('medialib.phi', 'libs/media/medialib.phi'),
+                      ('mdvideo.phi', 'tools/media/mdvideo.phi')):
+        link = os.path.join(d, name)
+        if not os.path.islink(link):
+            os.symlink(os.path.join(repo, src), link)
+    r = subprocess.run(['phi', 'build', 'mdvideo.phi', '--target', 'linux64', '-o', 'out'], cwd=d,
+                       env=dict(os.environ, NASMENV='-O1'), capture_output=True, text=True)
+    if r.returncode or 'error:' in r.stdout + r.stderr:
+        sys.exit(r.stdout + r.stderr)
+    return os.path.join(d, 'out', 'mdvideo')
+
+
+def reference(path, args=()):
+    """ffmpeg's pictures: (microseconds from the first shown of the file's streams, w, h, crc Y, crc UV)"""
+    pix = subprocess.run(['ffprobe', '-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=pix_fmt', '-of',
+                          'csv=p=0', path], capture_output=True, text=True).stdout.split('\n')[0].strip(',')
+    deep = re.search(r'(9|10|12|14|16)(le|be)$', pix)
+    fmt = 'yuv420p10le' if deep else 'yuv420p'
+    if pix.startswith('gray'):
+        fmt = 'gray10le' if deep else 'gray'
+    raw = os.path.join(tmp, 'ref.yuv')
+    r = subprocess.run(['ffmpeg', '-v', 'info', '-nostdin', '-y', *args, '-i', path, '-map', '0:v:0', '-noautoscale', '-fps_mode',
+                        'passthrough', '-vf', 'showinfo', '-pix_fmt', fmt, '-f', 'rawvideo', raw], capture_output=True, text=True)
+    if r.returncode:
+        return None
+    out = []
+    bps = 2 if deep else 1
+    with open(raw, 'rb') as f:
+        for t, w, h in re.findall(r'Parsed_showinfo.*? n: *\d+ .*?pts_time:(\S+) .*? s:(\d+)x(\d+)', r.stderr):
+            w, h = int(w), int(h)
+            y = f.read(w * h * bps)
+            c = ((w + 1) // 2) * ((h + 1) // 2) * 2
+            uv = (bytes([0, 2]) * c if bps == 2 else bytes([128]) * c) if fmt.startswith('gray') else f.read(c * bps)
+            us = 0 if t == 'NOPTS' else int(round(float(t) * 1e6))
+            out.append((us, w, h, zlib.crc32(y), zlib.crc32(uv)))
+    os.remove(raw)
+    return out
+
+
+def ours(prog, path, *args):
+    r = subprocess.run([prog, path] + [str(a) for a in args], capture_output=True, text=True)
+    out = [tuple(int(x) for x in m) for m in re.findall(r'^frame \d+ us (-?\d+) size (\d+)x(\d+) crc (\d+)/(\d+)$', r.stdout, re.M)]
+    rest = [l for l in r.stdout.split('\n') if l and not l.startswith('frame ')]
+    if r.returncode:
+        rest.append('stopped (%d) %s' % (r.returncode, r.stderr.strip()[-200:]))
+    return out, rest
+
+
+def check(prog, path, name, seek=True, times=True):
+    """one file: a line about it, and whether it's right"""
+    ref = reference(path)
+    got, said = ours(prog, path)
+    if ref is None:
+        print('%-34s ffmpeg refused it; medialib: %s' % (name, said[-1] if said else ''))
+        return True
+    same = 0
+    while same < min(len(ref), len(got)) and ref[same][1:] == got[same][1:]:
+        same += 1
+    good = sum(a[1:] == b[1:] for a, b in zip(ref, got))
+    off = max([abs(a[0] - b[0] - (ref[0][0] - got[0][0])) for a, b in zip(ref, got)] or [0])
+    start = got[0][0] - ref[0][0] if got and ref else 0
+    ok = len(ref) == len(got) == good and (off < 2500 or not times)
+    took = re.search(r'took (\d+)', said[-1]) if said else None
+    text = '%d of %d pictures right' % (good, len(ref))
+    if len(got) != len(ref):
+        text += ', %d shown' % len(got)
+    if good != len(ref):
+        text += ', the first wrong %d' % same
+    if off >= 2500:
+        text += ', times %d us off' % off
+    if took:
+        text += ', %s ms' % took.group(1)
+    for l in said[1:-1]:
+        text += ' [' + l + ']'
+    if not got:
+        text = ' '.join(said)
+    if seek and ok and len(got) > 8:
+        at = got[len(got) // 2][0]
+        part, _ = ours(prog, path, at // 1000 + 1)
+        want = [g for g in got if g[0] >= (at // 1000 + 1) * 1000]
+        if part != want:
+            right = sum(a == b for a, b in zip(reversed(part), reversed(want)))
+            text += ', SEEK: %d of %d right' % (right, len(want))
+            ok = False
+    print('%-34s %s%s' % (name, text, '' if ok else '   <-- WRONG'), flush=True)
+    return ok
+
+
+FLOWER = ['-i', os.path.join(media, 'flower.mp4')]
+
+
+def containers():
+    """H.264 and sound in every container: pictures and when they're shown"""
+    x = ['-t', '2', '-c:v', 'libx264', '-preset', 'veryfast', '-g', '25', '-pix_fmt', 'yuv420p']
+    small = ['-vf', 'scale=320:180'] + x
+    return [(n, FLOWER + small + a) for n, a in (
+        ('aac.mkv', ['-bf', '2', '-c:a', 'aac']), ('aac.mov', ['-bf', '2', '-c:a', 'aac']), ('aac.mp4', ['-bf', '2', '-c:a', 'aac']),
+        ('flac.mkv', ['-bf', '3', '-c:a', 'flac']), ('pcm.mkv', ['-c:a', 'pcm_s16le']), ('pcm.mov', ['-c:a', 'pcm_s16be']),
+        ('aac.ts', ['-bf', '2', '-c:a', 'aac']), ('mp2.ts', ['-c:a', 'mp2']), ('noaud.ts', ['-bf', '3', '-an', '-x264-params', 'aud=0']),
+        ('m2ts.m2ts', ['-c:a', 'mp2']), ('open.ts', ['-bf', '3', '-x264-params', 'open-gop=1', '-c:a', 'aac']),
+        ('slices.ts', ['-x264-params', 'slices=4', '-c:a', 'aac']),
+        ('mp3.avi', ['-bf', '0', '-c:a', 'libmp3lame']), ('bf.avi', ['-bf', '2', '-c:a', 'libmp3lame']), ('pcm.avi', ['-c:a', 'pcm_s16le']),
+        ('mp2.mpg', ['-f', 'vob', '-c:a', 'mp2']))]
+
+
+SETS = {'containers': containers}
+
+
+def main():
+    prog = build()
+    names = [a for a in sys.argv[1:] if not a.startswith('--')]
+    if '--files' in sys.argv:
+        for path in names:
+            link = os.path.join(tmp, 'file' + os.path.splitext(path)[1])
+            if os.path.lexists(link):
+                os.remove(link)
+            os.symlink(os.path.realpath(path), link)
+            check(prog, link, os.path.basename(path)[:60])
+        return
+    bad = 0
+    for s in names or SETS:
+        for name, args in SETS[s]():
+            path = os.path.join(tmp, s + '.' + name)
+            if not (keep and os.path.exists(path)):
+                try:
+                    ff(*args, path)
+                except RuntimeError as e:
+                    print('%-34s ffmpeg can\'t make it: %s' % (s + ' ' + name, str(e).strip().split('\n')[-1][:150]))
+                    if os.path.exists(path):
+                        os.remove(path)
+                    continue
+            # (a program stream gives few of its pictures times, and ffmpeg guesses the rest its own way)
+            bad += not check(prog, path, s + ' ' + name, times=not name.endswith('.mpg'))
+    print('%d wrong' % bad)
+    if not keep:
+        shutil.rmtree(tmp)
+    sys.exit(min(bad, 100))
+
+
+if __name__ == '__main__':
+    main()

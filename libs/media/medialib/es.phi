@@ -1,0 +1,422 @@
+# Elementary streams: what a codec made, one frame after another, as containers that don't keep to its
+# frames carry it (AVI's sound, MPEG's transport and program streams), or as a file of its own.
+#
+# A container's reader gives its pieces, each with the time the container says (or none); Cut finds the
+# codec's frames in them and lists them as an MdMedia's packets, each at its time.
+#
+#   MdEs v;
+#   call v.Start: MdMedia.CODEC_H264;
+#   call v.Add: bytes length us;              # (us -1: the container doesn't say)
+#   call v.CutVideo: m;                       # m's video: its bytes are m.data now
+#   call s.CutSound: m;                       # m's sound: m.a_own
+
+use memory.mem;
+
+# where in the gathered bytes a time was given, and the time
+struct.MdMark
+{
+	u32 pos;
+	i64 us;
+}
+
+struct.MdEs
+{
+	int codec;
+	ptr<u8> buf;
+	u32 n;
+	u32 room;
+	ptr<MdMark> marks;
+	int mark_n;
+	int mark_room;
+
+	[Start: int of: 0;]
+		codec is of;
+		buf is 0;
+		n is 0;
+		room is 0;
+		marks is 0;
+		mark_n is 0;
+		mark_room is 0;
+	[end]
+
+	[Add: ptr<u8> p: 0; u32 size: 0; i64 us: 0;]
+		if us >= 0
+			if mark_n is mark_room
+				int more: mark_room * 2 + 256;
+				ptr<MdMark> grown: new MdMark[more];
+				if grown is 0
+					throw 'out of memory';
+				;;
+				if marks is not 0
+					call Mem.Copy: grown as ptr<u8> marks as ptr<u8> (mark_n * sizeof MdMark) as u32;
+					free marks;
+				;;
+				marks is grown;
+				mark_room is more;
+			;;
+			ptr<MdMark> k: marks + mark_n * sizeof MdMark;
+			k.pos is n;
+			k.us is us;
+			mark_n++;
+		;;
+		if size is 0 return;
+		if size > room - n
+			if size > 0x7FFFFFFF - n
+				throw 'a stream too long';
+			;;
+			u32 more: n + size;
+			if more < 0x30000000
+				more is more + more / 2 + 65536;
+			;;
+			ptr<u8> grown: new u8[more];
+			if grown is 0
+				throw 'out of memory';
+			;;
+			if buf is not 0
+				call Mem.Copy: grown buf n;
+				free buf;
+			;;
+			buf is grown;
+			room is more;
+		;;
+		call Mem.Copy: buf + n p size;
+		n++ size;
+	[end]
+
+	[Free]
+		if buf is not 0
+			free buf;
+		;;
+		if marks is not 0
+			free marks;
+		;;
+		buf is 0;
+		marks is 0;
+		n is 0;
+		mark_n is 0;
+	[end]
+
+	# the sound's frames, as m's packets. What isn't a frame is passed over. False if there are none.
+	[CutSound: ptr<MdMedia> m: 0; : bln]
+		m.a_own is buf;
+		buf is 0;
+		ptr<u8> d: m.a_own;
+		u32 pos: 0;
+		i64 sample: 0;
+		int rate: 0;
+		while pos + 4 <= n
+			if not (MdEs.Frame: codec d + pos n - pos)
+				pos++;
+				continue;
+			;;
+			if rate is 0
+				rate is MdEs.f_rate;
+				m.rate is rate;
+				m.channels is MdEs.f_channels;
+				if codec is MdMedia.CODEC_AAC
+					m.a_priv_own is new u8[2];
+					if m.a_priv_own is 0
+						throw 'out of memory';
+					;;
+					m.a_priv_own:0 is MdEs.f_setup:0;
+					m.a_priv_own:1 is MdEs.f_setup:1;
+					m.a_priv is m.a_priv_own;
+					m.a_priv_len is 2;
+				;;
+			;;
+			if MdEs.f_size > n - pos
+				break;
+			;;
+			call m.AddPacket: pos + MdEs.f_skip MdEs.f_size - MdEs.f_skip (MdFlac.Us: sample rate) 0;
+			sample++ MdEs.f_samples as i64;
+			pos++ MdEs.f_size;
+		;;
+		n is 0;
+		if m.packet_count is 0 return false;
+		m.has_audio is true;
+		m.codec is codec;
+		if m.duration_us < 0
+			m.duration_us is sample * 1000000 / rate as i64;
+		;;
+	[end: true]
+
+	# the first time that was given, or -1
+	[First: : i64]
+		if mark_n is 0 return -1 as i64;
+	[end: marks:0.us]
+
+	# The video's pictures, as m's packets, each at the time given where (or just before) it starts; one
+	# no time was given for is each_us after the one before. False if there are none.
+	[CutVideo: ptr<MdMedia> m: 0; i64 each_us: 40000; : bln]
+		m.own is buf;
+		m.data is buf;
+		buf is 0;
+		ptr<u8> d: m.own;
+		int k: 0;
+		i64 last: 0 - each_us;
+		int untimed: 0;
+		i64 low: -1;
+		i64 high: -1;
+		# where the picture being gathered starts, and whether it has its own data yet
+		u32 from: 0;
+		bln have: false;
+		u32 q: 0;
+		while q <= n
+			u32 code: n;              # the next start code (00 00 01), or the end
+			bln begins: false;        # the picture before it is over
+			bln body: false;          # it's a picture's data, not its headers
+			if q + 4 <= n
+				unsafe
+					code is q;
+					while code + 4 <= n and not (d:code is 0 and d:(code + 1) is 0 and d:(code + 2) is 1)
+						code++;
+					;;
+				;;
+				if code + 4 > n
+					code is n;
+				;;
+			;;
+			if code < n
+				int kind: (MdEs.UnitOf: codec d + code + 3 n - code - 3);
+				begins is have and kind >= 1;
+				body is (kind is 2 or kind is 3);
+				if kind is 3
+					# (another part of the same picture)
+					begins is false;
+				;;
+			;;
+			else
+				begins is have;
+			;;
+			if begins
+				u32 start: from;
+				u32 stop: code;
+				# (a zero byte before a start code is part of it)
+				if stop < n and stop > start and d:(stop - 1) is 0
+					stop--;
+				;;
+				i64 us: last + each_us;
+				bln given: false;
+				while k < mark_n
+					ptr<MdMark> t: marks + k * sizeof MdMark;
+					if t.pos >= stop
+						break;
+					;;
+					if not given
+						us is t.us;
+						given is true;
+					;;
+					k++;
+				;;
+				if not given
+					untimed++;
+				;;
+				else
+					if low < 0 or us < low
+						low is us;
+					;;
+					if us > high
+						high is us;
+					;;
+				;;
+				u32 flags: 0;
+				if (MdEs.Key: codec d + start stop - start)
+					flags is MdMedia.KEY;
+				;;
+				call m.AddVideoPacket: start stop - start us flags;
+				last is us;
+				from is stop;
+				have is false;
+			;;
+			if code >= n
+				break;
+			;;
+			if body
+				have is true;
+			;;
+			q is code + 4;
+		;;
+		n is 0;
+		if m.vcount is 0 return false;
+		m.has_video is true;
+		m.vcodec is codec;
+		m.v_priv is 0;
+		m.v_priv_len is 0;
+		if untimed > 0 and m.vcount > 1 and high > low
+			# (a program stream's pictures needn't all have times: they're taken as evenly spaced, from
+			# the earliest there is, in the order they're shown)
+			m.v_in_order is true;
+			while u32 i: 0; i < m.vcount; i++;
+				ptr<MdPacket> p: m.vpackets + i * sizeof MdPacket;
+				p.us is low + (high - low) * i as i64 / (m.vcount - 1) as i64;
+			;;
+		;;
+		call MdEs.Size: m;
+	[end: true]
+}
+
+phi.MdEs:Library
+{
+	# what Frame found
+	u32 f_size: 0;              # its bytes, header and all
+	u32 f_skip: 0;              # the header's, which the decoder doesn't want
+	int f_samples: 0;
+	int f_rate: 0;
+	int f_channels: 0;
+	u8 f_setup: 0 0;            # (AAC's AudioSpecificConfig, from its ADTS header)
+
+	u32 adts_rates: 96000 88200 64000 48000 44100 32000 24000 22050 16000 12000 11025 8000 7350;
+
+	# whether a sound frame starts at p
+	[Frame: int codec: 0; ptr<u8> p: 0; u32 n: 0; : bln]
+		f_skip is 0;
+		if codec is MdMedia.CODEC_MP3 or codec is MdMedia.CODEC_MP2
+			if n < 4 or not (MdMp3.Header: p) return false;
+			f_size is MdMp3.h_length as u32;
+			f_samples is MdMp3.h_samples;
+			f_rate is MdMp3.h_rate;
+			f_channels is MdMp3.h_channels;
+			return f_size >= 4;
+		;;
+		if codec is MdMedia.CODEC_AAC
+			if n < 7 or p:0 is not 0xFF or (p:1 & 0xF6) is not 0xF0 return false;
+			int object: (p:2 >> 6) as int + 1;
+			int rate: ((p:2 >> 2) & 15) as int;
+			int ch: (((p:2 & 1) << 2) | (p:3 >> 6)) as int;
+			if rate > 12 return false;
+			f_size is (((p:3 & 3) as u32) << 11) | ((p:4 as u32) << 3) | ((p:5 as u32) >> 5);
+			f_skip is 7;
+			if (p:1 & 1) is 0
+				f_skip is 9;
+			;;
+			if f_size <= f_skip return false;
+			f_samples is 1024;
+			f_rate is adts_rates:rate as int;
+			f_channels is ch;
+			f_setup:0 is ((object << 3) | (rate >> 1)) as u8;
+			f_setup:1 is (((rate & 1) << 7) | (ch << 3)) as u8;
+			return true;
+		;;
+	[end: false]
+
+	# what a video start code's unit is: 0, of no matter to where a picture begins; 1, a header that
+	# can only come before one; 2, a picture's first data; 3, more of the same picture's
+	[UnitOf: int codec: 0; ptr<u8> p: 0; u32 n: 0; : int]
+		if codec is MdMedia.CODEC_H264
+			int type: (p:0 & 31) as int;
+			if type is 1 or type is 5
+				# (first_mb_in_slice, an Exp-Golomb number: 0 is one bit, a 1)
+				if n > 1 and (p:1 & 0x80) is not 0 return 2;
+				return 3;
+			;;
+			if type >= 2 and type <= 4 return 3;
+			if type is 6 or type is 7 or type is 8 or type is 9 return 1;
+			return 0;
+		;;
+	[end: 0]
+
+	# whether decoding can start at a picture
+	[Key: int codec: 0; ptr<u8> p: 0; u32 n: 0; : bln]
+		if codec is MdMedia.CODEC_H264
+			# an IDR picture, or one with the stream's setup before it (broadcast streams have no other
+			# mark where a receiver may start)
+			u32 q: 0;
+			while q + 4 <= n
+				if p:q is 0 and p:(q + 1) is 0 and p:(q + 2) is 1
+					int type: (p:(q + 3) & 31) as int;
+					if type is 5 or type is 7 return true;
+					if type is 1 return false;
+					q++ 3;
+				;;
+				q++;
+			;;
+			return false;
+		;;
+		if codec is MdMedia.CODEC_VP8 return n > 0 and (p:0 & 1) is 0;
+	[end: true]
+
+	# a video's width and height, from its own headers
+	[Size: ptr<MdMedia> m: 0;]
+		if m.vcodec is MdMedia.CODEC_H264
+			ptr<MdH264> h: (MdH264.New);
+			if h is 0 return;
+			ptr<MdPacket> p: m.vpackets;
+			u32 q: 0;
+			ptr<u8> d: m.data + p.pos;
+			while q + 4 < p.size
+				if d:q is 0 and d:(q + 1) is 0 and d:(q + 2) is 1 and (d:(q + 3) & 31) is 7
+					u32 e: q + 4;
+					while e + 3 <= p.size and not (d:e is 0 and d:(e + 1) is 0 and d:(e + 2) <= 1)
+						e++;
+					;;
+					if e + 3 > p.size
+						e is p.size;
+					;;
+					call h.Nal: d + q + 3 (e - q - 3) as int;
+					while int i: 0; i < 32; i++;
+						ptr<MdH264Sps> s: (h.Sps: i);
+						if s.valid
+							m.width is s.mb_w * 16 - 2 * (s.crop_l + s.crop_r);
+							m.height is s.mb_h * 16 - 2 * (s.crop_t + s.crop_b);
+							break;
+						;;
+					;;
+					break;
+				;;
+				q++;
+			;;
+			call MdH264.Free: h;
+		;;
+	[end]
+
+	# a four-letter code's codec (AVI's video, Matroska's V_MS/VFW/FOURCC)
+	[FourCc: ptr<u8> p: 0; : int]
+		u8 c[4];
+		while int i: 0; i < 4; i++;
+			c:i is p:i;
+			if c:i >= 'a' and c:i <= 'z'
+				c:i is (c:i - 32) as u8;
+			;;
+		;;
+		ptr<u8> s: addr c;
+		if (MdMedia.Is: s 'H264') or (MdMedia.Is: s 'X264') or (MdMedia.Is: s 'AVC1') or (MdMedia.Is: s 'DAVC') return MdMedia.CODEC_H264;
+		if (MdMedia.Is: s 'VP80') return MdMedia.CODEC_VP8;
+		if (MdMedia.Is: s 'VP90') return MdMedia.CODEC_VP9;
+		if (MdMedia.Is: s 'AV01') return MdMedia.CODEC_AV1;
+	[end: MdMedia.CODEC_NONE]
+
+	# a WAVEFORMATEX's format tag's codec (WAV, AVI, Matroska's A_MS/ACM)
+	[WaveTag: int tag: 0; : int]
+		if tag is 1 or tag is 3 or tag is 6 or tag is 7 return MdMedia.CODEC_PCM;
+		if tag is 0x50 return MdMedia.CODEC_MP2;
+		if tag is 0x55 return MdMedia.CODEC_MP3;
+		if tag is 0xFF or tag is 0x706D or tag is 0x1600 or tag is 0x1610 return MdMedia.CODEC_AAC;
+	[end: MdMedia.CODEC_NONE]
+
+	# A file that's one sound stream: frames from its start (or near it), several in a row.
+	[OpenSound: ptr<MdMedia> m: 0; int codec: 0; u32 pos: 0; : bln]
+		u32 look: pos;
+		bln found: false;
+		while look + 8 <= m.length and look < pos + 4096 and not found
+			u32 at_: look;
+			int agree: 0;
+			while agree < 4 and at_ + 8 <= m.length and (Frame: codec m.data + at_ m.length - at_)
+				at_++ f_size;
+				agree++;
+			;;
+			if agree is 4 or (agree > 0 and at_ is m.length)
+				found is true;
+			;;
+			else
+				look++;
+			;;
+		;;
+		if not found return false;
+		MdEs s;
+		call s.Start: codec;
+		call s.Add: m.data + look m.length - look (-1);
+		bln ok: (s.CutSound: m);
+		call s.Free;
+		m.format is MdMedia.STREAM;
+	[end: ok]
+}

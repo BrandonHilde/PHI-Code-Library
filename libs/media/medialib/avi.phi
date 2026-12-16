@@ -1,0 +1,212 @@
+# AVI (Microsoft's RIFF, and OpenDML's files past 1 GB): a header for each stream (strh, what it is and
+# its rate; strf, its format), then the streams' chunks in turn (the movi list: ##dc or ##db a picture,
+# ##wb sound). The first video and the first sound stream of codecs medialib plays become an MdMedia's.
+#
+# AVI says when nothing plays. A picture's chunk is the next in the order they're decoded, and the order
+# they're shown can be another (B pictures): so each packet's time is its place's, and m.v_in_order says
+# MdVideo must give the pictures the times in order. Sound chunks don't keep to a codec's frames, so
+# they're gathered and cut again (MdEs); PCM plays from where it is.
+
+use memory.mem;
+use medialib.es;
+
+phi.MdAvi:Library
+{
+	# the streams' headers, as they're read
+	int streams: 0;
+	int video: -1;              # which streams are taken
+	int sound: -1;
+	i64 frame_us: 0;            # (a picture's time is its number times scale over rate)
+	i64 scale: 1;
+	i64 rate: 25;
+	i64 shown: 0;               # pictures so far
+	i64 sound_start: 0;         # (a stream can start later)
+	bln pcm: false;
+	MdEs es;
+	u8 kind[4];                 # the stream header's type
+	int lists: 0;
+
+	[Open: ptr<MdMedia> m: 0; : bln]
+		streams is 0;
+		video is -1;
+		sound is -1;
+		shown is 0;
+		pcm is false;
+		lists is 0;
+		sound_start is 0;
+		call es.Start: 0;
+		ptr<u8> d: m.data;
+		u32 pos: 0;
+		bln ok: true;
+		# a RIFF AVI, then as many RIFF AVIX as it takes
+		while pos + 12 <= m.length and (MdMedia.Is: d + pos 'RIFF')
+			u32 size: (MdMedia.U32LE: d + pos + 4);
+			if size > m.length - pos - 8
+				size is m.length - pos - 8;
+			;;
+			if size < 4
+				break;
+			;;
+			call List: m pos + 12 pos + 8 + size;
+			pos++ 8 + size + (size & 1);
+		;;
+		m.format is MdMedia.AVI;
+		if m.vcount > 0
+			m.has_video is true;
+			m.v_in_order is true;
+			m.duration_us is shown * 1000000 * scale / rate;
+			if m.width is 0
+				call MdEs.Size: m;
+			;;
+		;;
+		if sound >= 0 and not pcm
+			i64 before: m.duration_us;
+			m.duration_us is -1 as i64;
+			if not (es.CutSound: m)
+				m.has_audio is false;
+			;;
+			if m.duration_us < before
+				m.duration_us is before;
+			;;
+		;;
+		call es.Free;
+		if pcm and m.packet_count > 0
+			m.has_audio is true;
+		;;
+		if m.has_audio and sound_start > 0
+			m.a_start_us is sound_start;
+		;;
+		if not m.has_audio and not m.has_video
+			MdMedia.error is 'an AVI file with no sound or video I can play';
+			return false;
+		;;
+	[end: true]
+
+	# the chunks in a list, and the lists in it
+	[List: ptr<MdMedia> m: 0; u32 pos: 0; u32 stop: 0;]
+		ptr<u8> d: m.data;
+		if lists > 32 return;
+		lists++;
+		while pos + 8 <= stop
+			ptr<u8> id: d + pos;
+			u32 size: (MdMedia.U32LE: d + pos + 4);
+			u32 body: pos + 8;
+			if size > stop - body
+				size is stop - body;
+			;;
+			if (MdMedia.Is: id 'LIST')
+				if size >= 4
+					int was: lists;
+					lists is was - 1;
+					if (MdMedia.Is: d + body 'rec ')
+						# (a file can have thousands, side by side)
+						call List: m body + 4 body + size;
+					;;
+					elif (MdMedia.Is: d + body 'hdrl') or (MdMedia.Is: d + body 'strl') or (MdMedia.Is: d + body 'movi')
+						lists is was;
+						call List: m body + 4 body + size;
+					;;
+					lists is was;
+				;;
+			;;
+			elif (MdMedia.Is: id 'strh') and size >= 48
+				call Mem.Copy: addr kind d + body 4;
+				if (MdMedia.Is: addr kind 'vids') and video < 0
+					scale is (MdMedia.U32LE: d + body + 20) as i64;
+					rate is (MdMedia.U32LE: d + body + 24) as i64;
+					if scale < 1 or rate < 1
+						scale is 1;
+						rate is 25;
+					;;
+				;;
+				if (MdMedia.Is: addr kind 'auds') and sound < 0
+					i64 sc: (MdMedia.U32LE: d + body + 20) as i64;
+					i64 ra: (MdMedia.U32LE: d + body + 24) as i64;
+					i64 st: (MdMedia.U32LE: d + body + 28) as i64;
+					sound_start is 0;
+					if ra > 0 and st < 100000000
+						sound_start is st * 1000000 * sc / ra;
+						if sound_start > 60000000
+							sound_start is 0;
+						;;
+					;;
+				;;
+				streams++;
+			;;
+			elif (MdMedia.Is: id 'strf') and streams > 0
+				call Format: m d + body size;
+			;;
+			elif size > 0 and id:0 >= '0' and id:0 <= '9' and id:1 >= '0' and id:1 <= '9'
+				int which: (id:0 - '0') as int * 10 + (id:1 - '0') as int;
+				if which is video and id:2 is 'd'
+					u32 flags: 0;
+					if (MdEs.Key: m.vcodec d + body size)
+						flags is MdMedia.KEY;
+					;;
+					call m.AddVideoPacket: body size shown * 1000000 * scale / rate flags;
+					shown++;
+				;;
+				elif which is sound and id:2 is 'w' and id:3 is 'b'
+					if pcm
+						call m.AddPcm: body size;
+					;;
+					else
+						call es.Add: d + body size (-1);
+					;;
+				;;
+			;;
+			elif size is 0 and id:0 >= '0' and id:0 <= '9' and id:2 is 'd'
+				# (a picture that's the one before again)
+				int which: (id:0 - '0') as int * 10 + (id:1 - '0') as int;
+				if which is video
+					shown++;
+				;;
+			;;
+			pos is body + size + (size & 1);
+		;;
+		lists--;
+	[end]
+
+	# a stream's format: a BITMAPINFOHEADER for video, a WAVEFORMATEX for sound
+	[Format: ptr<MdMedia> m: 0; ptr<u8> p: 0; u32 size: 0;]
+		if (MdMedia.Is: addr kind 'vids') and video < 0 and size >= 40
+			int codec: (MdEs.FourCc: p + 16);
+			if not (MdMedia.Decodes: codec) return;
+			video is streams - 1;
+			m.vcodec is codec;
+			m.width is (MdMedia.U32LE: p + 4) as int;
+			m.height is (MdMedia.U32LE: p + 8) as int;
+			if m.height < 0
+				m.height is 0 - m.height;
+			;;
+			if size > 40
+				m.v_priv is p + 40;
+				m.v_priv_len is size - 40;
+			;;
+		;;
+		elif (MdMedia.Is: addr kind 'auds') and sound < 0 and size >= 14
+			int tag: (MdMedia.U16LE: p) as int;
+			int bits: 16;
+			if size >= 16
+				bits is (MdMedia.U16LE: p + 14) as int;
+			;;
+			if tag is 0xFFFE and size >= 26
+				tag is (MdMedia.U16LE: p + 24) as int;
+			;;
+			int codec: (MdEs.WaveTag: tag);
+			if not (MdMedia.Decodes: codec) return;
+			if codec is MdMedia.CODEC_PCM
+				if not (m.PcmSetup: (MdMedia.U16LE: p + 2) as int (MdMedia.U32LE: p + 4) as int bits tag is 3) return;
+				if tag is 6 or tag is 7
+					m.wav_law is tag - 5;
+				;;
+				pcm is true;
+			;;
+			else
+				call es.Start: codec;
+			;;
+			sound is streams - 1;
+			m.codec is codec;
+		;;
+	[end]
+}

@@ -1,0 +1,164 @@
+# A media file damaged at random, over and over, each time opened and played a little: for finding
+# crashes and hangs in a container or a codec (tools/media/fuzz.py builds it and runs it on many files).
+# Each line says which round it is before it's tried, so the last line is the one that stopped it; the
+# same numbers give the same damage.
+#
+#   mdfuzz FILE ROUNDS FIRST         # rounds FIRST to FIRST + ROUNDS - 1
+use medialib;
+use memory.mem;
+use user.wholefile;
+
+phi.MdFuzzTool:Program
+{
+	u32 seed: 0;
+	str args: '';
+	args is (OS.Arguments);
+	str word[3];
+	int words: 0;
+	int i: 0;
+	while words < 3 and args:i is not 0
+		str w: '';
+		while args:i is ' '
+			i++;
+		;;
+		while args:i is not 0 and args:i is not ' '
+			w++ args:i as chr;
+			i++;
+		;;
+		if w.len > 0
+			word:words is w;
+			words++;
+		;;
+	;;
+	int size: 0;
+	if words is 3
+		size is (WholeFile.Size: word:0);
+	;;
+	if size <= 0
+		log 'mdfuzz FILE ROUNDS FIRST\n';
+		exit 2;
+	;;
+	ptr<u8> data: new u8[size];
+	int got: (OS.ReadFile: word:0 data size);
+	u32 len: got as u32;
+	call MediaLib.Start;
+	int rounds: (Number: word:1);
+	int first: (Number: word:2);
+	int refused: 0;
+	int sounds: 0;
+	int pictures: 0;
+	while int n: first; n < first + rounds; n++;
+		log n '\r';
+		seed is (n as u32) * 2654435761 + 12345;
+		call Damage;
+	;;
+	log '\ndone: ' rounds ' rounds, ' refused ' refused, ' sounds ' sound packets, ' pictures ' pictures\n';
+
+	[Damage]
+		# at the very end of a block, so a read past the file is past the block
+		u32 k: len;
+		u32 how: (Next) % 8;
+		if how is 0
+			k is 1 + (Next) % len;
+		;;
+		u32 whole: (k + 15) & 0xFFFFFFF0;
+		ptr<u8> block: new u8[whole];
+		ptr<u8> w: block + whole - k;
+		call Mem.Copy: w data k;
+		u32 span: k;
+		if (Next) % 2 is 0 and span > 2048
+			span is 2048;
+		;;
+		u32 changes: 1 + (Next) % 6;
+		while u32 c: 0; c < changes; c++;
+			u32 at_byte: (Next) % span;
+			u32 kind: (Next) % 4;
+			if kind is 0
+				w:at_byte is (w:at_byte ^ (1 << ((Next) % 8))) as u8;
+			;;
+			elif kind is 1
+				w:at_byte is ((Next) & 255) as u8;
+			;;
+			elif kind is 2
+				u32 v: 0xFFFFFFFF;
+				u32 which: (Next) % 5;
+				if which is 0
+					v is 0;
+				;;
+				elif which is 1
+					v is 0x7FFFFFFF;
+				;;
+				elif which is 2
+					v is 0x80000000;
+				;;
+				elif which is 3
+					v is (Next) & 0xFFFF;
+				;;
+				while u32 b: 0; b < 4 and at_byte + b < k; b++;
+					w:(at_byte + b) is ((v >> (24 - b * 8)) & 255) as u8;
+				;;
+			;;
+			else
+				u32 run: 1 + (Next) % 40;
+				while u32 b: 0; b < run and at_byte + b < k; b++;
+					w:(at_byte + b) is ((Next) & 255) as u8;
+				;;
+			;;
+		;;
+		call Play: w k;
+		free block;
+	[end]
+
+	[Play: ptr<u8> w: 0; u32 k: 0;]
+		ptr<MdMedia> m: (MdMedia.Open: w k);
+		if m is 0
+			refused++;
+			return;
+		;;
+		if m.has_audio
+			int s: 0;
+			while s < 60 and (m.ReadAudio) > 0
+				s++;
+			;;
+			call m.SeekAudio: ((Next) % 3000000) as i64;
+			while s < 80 and (m.ReadAudio) > 0
+				s++;
+			;;
+			sounds++ s;
+		;;
+		if m.has_video
+			ptr<MdVideo> v: (MdVideo.Open: m);
+			if v is not 0
+				u32 p: 0;
+				while p < 16 and p < m.vcount
+					int r: (v.Decode: m.vpackets + p * sizeof MdPacket);
+					while (v.Peek)
+						bln took: (v.Take);
+						pictures++;
+					;;
+					p++;
+				;;
+				call v.Flush;
+				while (v.Peek)
+					bln took: (v.Take);
+					pictures++;
+				;;
+				call MdVideo.Free: v;
+			;;
+		;;
+		call MdMedia.Close: m;
+	[end]
+
+	[Next: : u32]
+		seed is seed * 1664525 + 1013904223;
+	[end: seed >> 8]
+
+	[Number: str t: ''; : int]
+		int v: 0;
+		int j: 0;
+		while t:j >= '0' and t:j <= '9'
+			v is v * 10 + (t:j - '0') as int;
+			j++;
+		;;
+	[end: v]
+}

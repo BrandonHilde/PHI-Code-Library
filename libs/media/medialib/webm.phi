@@ -29,6 +29,7 @@ phi.MdWebm:Library
 	const u32 ID_AUDIO: 0xE1;
 	const u32 ID_RATE: 0xB5;
 	const u32 ID_CHANNELS: 0x9F;
+	const u32 ID_DEPTH: 0x6264;
 	const u32 ID_ENCODINGS: 0x6D80;
 	const u32 ID_CLUSTER: 0x1F43B675;
 	const u32 ID_TIMECODE: 0xE7;
@@ -237,6 +238,7 @@ phi.MdWebm:Library
 		u64 height: 0;
 		f64 rate: 0.0;
 		u64 channels: 1;
+		u64 depth: 0;
 		u64 delay_ns: 0;
 		bln encoded: false;
 		while pos < stop and (Head: d stop pos)
@@ -280,6 +282,9 @@ phi.MdWebm:Library
 					elif id is ID_CHANNELS
 						channels is (Uint: d body size);
 					;;
+					elif id is ID_DEPTH
+						depth is (Uint: d body size);
+					;;
 					q is body + size as u32;
 				;;
 			;;
@@ -287,6 +292,17 @@ phi.MdWebm:Library
 		;;
 		if encoded or number is 0 return;
 		int codec: (Codec: d codec_at codec_len);
+		# (what Windows's programs called a codec, kept in the setup)
+		if (Is: d codec_at codec_len 'V_MS/VFW/FOURCC') and priv_len >= 40
+			codec is (MdEs.FourCc: d + priv_at + 16);
+			priv_at++ 40;
+			priv_len-- 40;
+			m.v_in_order is type is 1 and video_track is 0 and (MdMedia.Decodes: codec);
+		;;
+		elif (Is: d codec_at codec_len 'A_MS/ACM') and priv_len >= 16
+			codec is (MdEs.WaveTag: (MdMedia.U16LE: d + priv_at) as int);
+			depth is (MdMedia.U16LE: d + priv_at + 14) as u64;
+		;;
 		if type is 2 and audio_track is 0 and (MdMedia.Decodes: codec)
 			audio_track is number;
 			m.has_audio is true;
@@ -296,6 +312,13 @@ phi.MdWebm:Library
 			m.a_priv is d + priv_at;
 			m.a_priv_len is priv_len;
 			m.a_delay_us is (delay_ns / 1000) as i64;
+			if codec is MdMedia.CODEC_PCM
+				m.wav_big is (Is: d codec_at codec_len 'A_PCM/INT/BIG');
+				if not (m.PcmSetup: channels as int rate as int depth as int (Is: d codec_at codec_len 'A_PCM/FLOAT/IEEE'))
+					m.has_audio is false;
+					audio_track is 0xFFFFFFFF;
+				;;
+			;;
 		;;
 		elif type is 1 and video_track is 0 and (MdMedia.Decodes: codec)
 			video_track is number;
@@ -313,6 +336,10 @@ phi.MdWebm:Library
 		if (Is: d pos len 'A_OPUS') return MdMedia.CODEC_OPUS;
 		if (Is: d pos len 'A_FLAC') return MdMedia.CODEC_FLAC;
 		if (Is: d pos len 'A_ALAC') return MdMedia.CODEC_ALAC;
+		if (Is: d pos len 'A_AAC') return MdMedia.CODEC_AAC;
+		if (Is: d pos len 'A_PCM/INT/LIT') return MdMedia.CODEC_PCM;
+		if (Is: d pos len 'A_PCM/INT/BIG') return MdMedia.CODEC_PCM;
+		if (Is: d pos len 'A_PCM/FLOAT/IEEE') return MdMedia.CODEC_PCM;
 		if (Is: d pos len 'A_MPEG/L3') return MdMedia.CODEC_MP3;
 		if (Is: d pos len 'A_MPEG/L2') return MdMedia.CODEC_MP2;
 		if (Is: d pos len 'A_MPEG/L1') return MdMedia.CODEC_MP2;
@@ -501,7 +528,15 @@ phi.MdWebm:Library
 
 	[Add: bln audio: false; u32 pos: 0; u32 len: 0; i64 us: 0; u32 flags: 0;]
 		if audio
-			call m.AddPacket: pos len us flags;
+			if m.packet_count is 0 and us > 0
+				# (the sound starts later than the pictures)
+				m.a_start_us is us;
+			;;
+			if m.codec is MdMedia.CODEC_PCM
+				call m.AddPcm: pos len;
+				return;
+			;;
+			call m.AddPacket: pos len us - m.a_start_us flags;
 		;;
 		else
 			call m.AddVideoPacket: pos len us flags;

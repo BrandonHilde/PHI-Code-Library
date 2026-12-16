@@ -1,0 +1,415 @@
+# MPEG's transport stream (ISO/IEC 13818-1: .ts, .m2ts: broadcasts and discs) and program stream (.mpg,
+# .vob), and MPEG-1's system stream: the streams in them, each in pieces (PES packets) that say when
+# some of it plays, put together again and cut at its own frames (MdEs).
+#
+# A transport stream is packets of 188 bytes (Blu-ray's have 4 before each, and some have 16 of error
+# correction after), each of one stream (its PID); a program's map says what each stream is. A
+# program stream's packets say what they are by their numbers. The first video and the first sound
+# medialib plays are taken. Times are a 90 kHz clock's that starts anywhere and wraps after 26 hours:
+# they're made microseconds from the earliest there is.
+
+use memory.mem;
+use medialib.es;
+
+phi.MdMpeg:Library
+{
+	MdEs ves;
+	MdEs aes;
+	int vpid: -1;
+	int apid: -1;
+	i64 vlast: -1;              # each stream's last time, in the clock's ticks, its wraps undone
+	i64 alast: -1;
+	i64 first: -1;              # the earliest time of either
+
+	[Reset]
+		call ves.Start: 0;
+		call aes.Start: 0;
+		vpid is -1;
+		apid is -1;
+		vlast is -1 as i64;
+		alast is -1 as i64;
+		first is -1 as i64;
+	[end]
+
+	# ticks (33 bits) with its wraps undone, against one it should be near
+	[Unwrap: i64 t: 0; i64 near: 0; : i64]
+		if near < 0 return t;
+		i64 wrap: (1 as i64) << 33;
+		i64 v: t + (near / wrap) * wrap;
+		if v < near - wrap / 2
+			v is v + wrap;
+		;;
+		elif v > near + wrap / 2 and v >= wrap
+			v is v - wrap;
+		;;
+	[end: v]
+
+	# The header of a PES packet at p: where its data begins (0 if it's none, or damaged), its
+	# presentation time in pes_pts (-1 for none)
+	i64 pes_pts: -1;
+	[Pes: ptr<u8> p: 0; u32 n: 0; : u32]
+		pes_pts is -1 as i64;
+		if n < 9 return 0;
+		u32 q: 6;
+		if (p:6 & 0xC0) is 0x80
+			# MPEG-2's
+			if (p:7 & 0x80) is not 0 and n >= 14
+				pes_pts is (Stamp: p + 9);
+			;;
+			q is 9 + p:8 as u32;
+			if q > n return 0;
+			return q;
+		;;
+		# MPEG-1's: stuffing, a buffer size, then the times
+		while q < n and q < 24 and p:q is 0xFF
+			q++;
+		;;
+		if q + 2 <= n and (p:q & 0xC0) is 0x40
+			q++ 2;
+		;;
+		if q >= n return 0;
+		if (p:q & 0xF0) is 0x20 and q + 5 <= n
+			pes_pts is (Stamp: p + q);
+			return q + 5;
+		;;
+		if (p:q & 0xF0) is 0x30 and q + 10 <= n
+			pes_pts is (Stamp: p + q);
+			return q + 10;
+		;;
+		if p:q is 0x0F return q + 1;
+	[end: 0]
+
+	[Stamp: ptr<u8> p: 0; : i64]
+	[end: (((p:0 >> 1) & 7) as i64 << 30) | ((p:1 as i64) << 22) | (((p:2 >> 1) as i64) << 15) | ((p:3 as i64) << 7) | ((p:4 >> 1) as i64)]
+
+	# a piece of the video or the sound
+	[Piece: bln video: false; ptr<u8> p: 0; u32 n: 0; i64 pts: 0;]
+		i64 us: -1;
+		if pts >= 0
+			i64 near: vlast;
+			if not video
+				near is alast;
+			;;
+			if near < 0
+				near is first;
+			;;
+			i64 t: (Unwrap: pts near);
+			if video
+				vlast is t;
+			;;
+			else
+				alast is t;
+			;;
+			if first < 0 or t < first
+				first is t;
+			;;
+			us is t * 100 / 9;
+		;;
+		if video
+			call ves.Add: p n us;
+		;;
+		else
+			call aes.Add: p n us;
+		;;
+	[end]
+
+	# what was gathered, cut and timed
+	[Done: ptr<MdMedia> m: 0; int format: 0; : bln]
+		m.format is format;
+		i64 zero: first * 100 / 9;
+		if aes.n > 0
+			i64 a0: (aes.First);
+			if (aes.CutSound: m) and a0 > zero
+				m.a_start_us is a0 - zero;
+			;;
+		;;
+		if ves.n > 0
+			if (ves.CutVideo: m 40000)
+				i64 last: 0;
+				while u32 k: 0; k < m.vcount; k++;
+					ptr<MdPacket> p: m.vpackets + k * sizeof MdPacket;
+					p.us is p.us - zero;
+					if p.us < 0
+						p.us is 0;
+					;;
+					if p.us > last
+						last is p.us;
+					;;
+				;;
+				if last > m.duration_us
+					m.duration_us is last;
+				;;
+			;;
+		;;
+		call ves.Free;
+		call aes.Free;
+		if not m.has_audio and not m.has_video
+			MdMedia.error is 'an MPEG stream with no sound or video I can play';
+			return false;
+		;;
+		if not m.has_video and m.own is 0 and m.a_start_us > 0
+			m.a_start_us is 0;
+		;;
+	[end: true]
+
+	# ---- the transport stream
+
+	int size: 188;              # from a packet to the next
+	u32 lead: 0;                # what's before its 0x47
+
+	# whether the bytes are a transport stream, and its packets' size
+	[IsTs: ptr<u8> d: 0; u32 n: 0; : bln]
+		int sizes: 188 192 204;
+		while int k: 0; k < 3; k++;
+			u32 s: sizes:k as u32;
+			u32 from: 0;
+			if s is 192
+				from is 4;
+			;;
+			if from + s * 4 > n
+				continue;
+			;;
+			bln all: true;
+			while u32 i: 0; i < 8 and from + s * i < n; i++;
+				if d:(from + s * i) is not 0x47
+					all is false;
+				;;
+			;;
+			if all
+				size is s as int;
+				lead is from;
+				return true;
+			;;
+		;;
+	[end: false]
+
+	# a stream of a program's map: taken if it's the first video or sound medialib plays
+	[Stream: int type: 0; int pid: 0; ptr<u8> info: 0; int n: 0;]
+		int codec: MdMedia.CODEC_NONE;
+		bln video: false;
+		when type
+			is 0x03 0x04
+				codec is MdMedia.CODEC_MP2;
+			;;
+			is 0x0F
+				codec is MdMedia.CODEC_AAC;
+			;;
+			is 0x1B
+				codec is MdMedia.CODEC_H264;
+				video is true;
+			;;
+			else
+			;;
+		;;
+		if not (MdMedia.Decodes: codec) return;
+		if video
+			if vpid < 0
+				vpid is pid;
+				call ves.Start: codec;
+			;;
+		;;
+		elif apid < 0
+			apid is pid;
+			call aes.Start: codec;
+		;;
+	[end]
+
+	[OpenTs: ptr<MdMedia> m: 0; : bln]
+		call Reset;
+		ptr<u8> d: m.data;
+		int map_pid: -1;
+		bln mapped: false;
+		u8 table[1024];             # a program map, put together
+		int have: 0;
+		int want: 0;
+		u32 pos: lead;
+		u32 step: size as u32;
+		while pos + 188 <= m.length
+			ptr<u8> p: d + pos;
+			if p:0 is not 0x47
+				# (bytes lost: on to where packets are again)
+				pos++;
+				while pos + 188 + step <= m.length and not (d:pos is 0x47 and d:(pos + step) is 0x47)
+					pos++;
+				;;
+				if pos + 188 + step > m.length
+					break;
+				;;
+				continue;
+			;;
+			pos++ step;
+			int pid: (((p:1 & 31) as int) << 8) | p:2 as int;
+			bln start: (p:1 & 0x40) is not 0;
+			int at_: 4;
+			if (p:3 & 0x20) is not 0
+				at_ is 5 + p:4 as int;
+			;;
+			if (p:3 & 0x10) is 0 or at_ >= 188 or (p:1 & 0x80) is not 0 or (p:3 & 0xC0) is not 0
+				# (no data, or damaged, or scrambled)
+				continue;
+			;;
+			ptr<u8> b: p + at_;
+			int n: 188 - at_;
+			if pid is 0 and start and map_pid < 0
+				# the program association table: the first program's map's PID
+				int q: 1 + b:0 as int;
+				if q + 12 > n
+					continue;
+				;;
+				int e: q + 3 + ((((b:(q + 1) & 15) as int) << 8) | b:(q + 2) as int) - 4;
+				int i: q + 8;
+				while i + 4 <= e and i + 4 <= n
+					int program: ((b:i as int) << 8) | b:(i + 1) as int;
+					if program is not 0
+						map_pid is (((b:(i + 2) & 31) as int) << 8) | b:(i + 3) as int;
+						break;
+					;;
+					i++ 4;
+				;;
+			;;
+			elif pid is map_pid and not mapped
+				if start
+					int q: 1 + b:0 as int;
+					if q + 3 > n
+						continue;
+					;;
+					b is b + q;
+					n is n - q;
+					want is 3 + ((((b:1 & 15) as int) << 8) | b:2 as int);
+					have is 0;
+					if want > 1024 or b:0 is not 2
+						want is 0;
+						continue;
+					;;
+				;;
+				if want is 0
+					continue;
+				;;
+				if n > want - have
+					n is want - have;
+				;;
+				call Mem.Copy: (addr table) + have b n as u32;
+				have++ n;
+				if have >= want
+					call Map: addr table want - 4;
+					mapped is true;
+				;;
+			;;
+			elif pid is vpid or pid is apid
+				i64 pts: -1;
+				if start
+					if n < 9 or b:0 is not 0 or b:1 is not 0 or b:2 is not 1
+						continue;
+					;;
+					u32 q: (Pes: b n as u32);
+					if q is 0
+						continue;
+					;;
+					pts is pes_pts;
+					b is b + q;
+					n is n - q as int;
+				;;
+				bln picture: (pid is vpid);
+				call Piece: picture b n as u32 pts;
+			;;
+		;;
+	[end: (Done: m MdMedia.TS)]
+
+	[Map: ptr<u8> b: 0; int n: 0;]
+		if n < 12 return;
+		int i: 12 + ((((b:10 & 15) as int) << 8) | b:11 as int);
+		while i + 5 <= n
+			int type: b:i;
+			int pid: (((b:(i + 1) & 31) as int) << 8) | b:(i + 2) as int;
+			int len: (((b:(i + 3) & 15) as int) << 8) | b:(i + 4) as int;
+			if i + 5 + len > n
+				len is n - i - 5;
+			;;
+			call Stream: type pid b + i + 5 len;
+			i++ 5 + len;
+		;;
+	[end]
+
+	# ---- the program stream
+
+	[OpenPs: ptr<MdMedia> m: 0; : bln]
+		call Reset;
+		ptr<u8> d: m.data;
+		u32 n: m.length;
+		u32 pos: 0;
+		int sub: -1;                # (which of private stream 1's: sound that isn't MPEG's)
+		while pos + 6 <= n
+			if d:pos is not 0 or d:(pos + 1) is not 0 or d:(pos + 2) is not 1
+				pos++;
+				continue;
+			;;
+			int id: d:(pos + 3);
+			if id is 0xB9
+				break;
+			;;
+			if id is 0xBA
+				# a pack header: 14 bytes and stuffing, or MPEG-1's 12
+				if (d:(pos + 4) & 0xC0) is 0x40 and pos + 14 <= n
+					pos++ 14 + (d:(pos + 13) & 7) as u32;
+				;;
+				else
+					pos++ 12;
+				;;
+				continue;
+			;;
+			if id < 0xBB
+				# (a video start code, in a file cut short)
+				pos++ 4;
+				continue;
+			;;
+			u32 len: ((d:(pos + 4) as u32) << 8) | d:(pos + 5) as u32;
+			if pos + 6 + len > n
+				len is n - pos - 6;
+			;;
+			bln video: id >= 0xE0 and id <= 0xEF;
+			bln sound: id >= 0xC0 and id <= 0xDF;
+			if video or sound or id is 0xBD
+				u32 q: (Pes: d + pos 6 + len);
+				if q > 0 and q < 6 + len
+					ptr<u8> b: d + pos + q;
+					u32 size_: 6 + len - q;
+					if video and vpid < 0
+						int codec: (VideoOf: b size_);
+						if (MdMedia.Decodes: codec)
+							vpid is id;
+							call ves.Start: codec;
+						;;
+					;;
+					elif sound and apid < 0
+						int codec: MdMedia.CODEC_MP2;
+						if size_ >= 2 and b:0 is 0xFF and (b:1 & 0xF6) is 0xF0
+							codec is MdMedia.CODEC_AAC;
+						;;
+						if (MdMedia.Decodes: codec)
+							apid is id;
+							call aes.Start: codec;
+						;;
+					;;
+					if id is vpid
+						call Piece: true b size_ pes_pts;
+					;;
+					elif id is apid and id is not 0xBD
+						call Piece: false b size_ pes_pts;
+					;;
+				;;
+			;;
+			pos++ 6 + len;
+		;;
+	[end: (Done: m MdMedia.PS)]
+
+	# what a program stream's video is, from its first bytes
+	[VideoOf: ptr<u8> b: 0; u32 n: 0; : int]
+		u32 i: 0;
+		while i + 5 < n and i < 256
+			if b:i is 0 and b:(i + 1) is 0 and b:(i + 2) is 1
+				if (b:(i + 3) & 0x9F) is 7 or (b:(i + 3) is 9 and b:(i + 4) is not 0) return MdMedia.CODEC_H264;
+			;;
+			i++;
+		;;
+	[end: MdMedia.CODEC_NONE]
+}

@@ -35,7 +35,7 @@ call MdMedia.Close: m;
 | Format | Codec | Checked against | Result (2026-11-23) |
 |---|---|---|---|
 | MP3 (MPEG-1, 2 and 2.5 Layer III) | | Apple's decoder (`afconvert`), `tools/media/check_mp3.py` | MDN's `t-rex-roar.mp3`: every sample within 1 of Apple's (82 dB), the same length, gapless (LAME's delay and padding) |
-| WAV | PCM 8, 16, 24, 32 bits, float | made by the test | as made |
+| WAV, MOV, MP4, Matroska, AVI | PCM: 8 to 32 bits, 32- and 64-bit float, either end first, signed or not, A-law and mu-law | ffmpeg, `tools/media/sound_check.py` | as made (floats within 1) |
 | FLAC, Ogg, Matroska, MP4 | FLAC: every block size, predictor and channel mode, 4 to 32 bits, any rate, up to 8 channels (mixed to two), files numbered by sample or frame | ffmpeg, and the IETF's conformance files (github.com/ietf-wg-cellar/flac-test-files), `tools/media/sound_check.py` | Every sample the same in 40 made files and all 64 of the conformance set's `subset` (2026-12-15); 24 bits and more given as their top 16, as medialib's sound is. Not followed: a rate or channel count that changes mid-file |
 | MP4, MOV, Matroska | ALAC (Apple Lossless), 16 to 32 bits, up to 8 channels (mixed to two) | ffmpeg, `tools/media/sound_check.py` | Every sample the same in 19 made files (2026-12-15) |
 | MP2, MP1, Matroska, MP4 | MPEG audio Layers II and I (MPEG-1 and MPEG-2's lower rates; stereo, joint, dual and mono) | ffmpeg, `tools/media/sound_check.py` | 25 files by ffmpeg's encoder and 60 made streams (`mpeg_audio_streams.py`: joint stereo and Layer I, which no encoder here makes): every sample within 1 (2026-12-15) |
@@ -48,7 +48,7 @@ call MdMedia.Close: m;
 
 The everyday test (`test_media`) checks VP8 and H.264 to the bit, MP3's length and samples, and
 Vorbis and AAC against those references (`tests/media/*.ref.raw`); `test_opus` checks a file of
-each Opus mode in each container (and 5.1); `test_sound` a file of each other sound codec; both seeking, damaged files and headers it must refuse.
+each Opus mode in each container (and 5.1); `test_sound` a file of each other sound codec, and `test_video` of each other container and video codec; all of them seeking, damaged files and headers it must refuse.
 
 Opus is decoded at 200 to 600 times real time on a 64-bit Linux PC (2026-12-14: CELT stereo at
 128 kbit/s about 225 times, hybrid about 200, SILK about 600). A seek decodes from 80 ms before the
@@ -74,6 +74,13 @@ filter, CDEF, film grain and motion field in bands: the target stream's 4K pictu
 with 15 threads of a Core Ultra 9 185H (2026-12-14: 23.976 frames a second needs 41.7), 83 ms on one
 (decoding alone). A stream of one tile decodes on one thread but for its filters. PHI Media
 plays it in real time so, making each picture BGRA on the same threads (`ArgbRows`).
+
+Containers: MP4 and MOV, Matroska (WebM and `.mkv`), Ogg, AVI (and OpenDML's past 1 GB), MPEG's
+transport stream (`.ts`, `.m2ts`) and program stream (`.mpg`, `.vob`, MPEG-1's too), and files of one
+sound stream (MP3, MP2, FLAC, WAV, ADTS AAC). The first video and the first sound track of codecs it
+decodes are taken. `tools/media/video_check.py` checks every picture and when it's shown, with H.264
+in 16 kinds of file, against ffmpeg (2026-12-15); `tools/media/fuzz.py` damages files of every kind at
+random and plays them. Sound that starts later than the pictures has silence put before it.
 
 Not yet: VP9; AV1's High and
 Professional profiles (12 bits, 4:2:2 and 4:4:4) and its large scale tiles and spatial layers; H.264's interlacing (fields, MBAFF), 4:2:2, 4:4:4 and more than 8 bits,

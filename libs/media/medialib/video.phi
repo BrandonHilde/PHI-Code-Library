@@ -54,10 +54,25 @@ struct.MdVideo
 	int table_kind;             # what they're for: 1 + matrix * 2 + full range, 0 not made
 	u8 clip[1024];              # a sum of those, less 384 and kept to 0..255 (from -384 to 639: more than any sum reaches)
 	int setup_now;              # which of m's setups it's set up for (MdMedia.SetupOf; 0: m.v_priv, as Open left it)
+	i64 in_order[17];           # (m.v_in_order) the times of packets whose pictures aren't taken yet, sorted
+	int in_order_n;
 	bln setup_flushed;          # (Setup: the pictures of the setup before have been let out)
 
 	[Decode: ptr<MdPacket> pk: 0;]
 		ptr<u8> data: m.data + pk.pos;
+		if m.v_in_order
+			# (no more wait than any stream reorders: one left over was of a picture that never came)
+			if in_order_n is 17
+				call Waited;
+			;;
+			int at_: in_order_n;
+			while at_ > 0 and in_order:(at_ - 1) > pk.us
+				in_order:at_ is in_order:(at_ - 1);
+				at_--;
+			;;
+			in_order:at_ is pk.us;
+			in_order_n++;
+		;;
 		# a packet of another setup than the last: the decoder's set up for it first
 		int s: (MdMedia.SetupOf: pk.flags);
 		if s is not 0 and s is not setup_now and s <= m.v_setup_n
@@ -90,8 +105,23 @@ struct.MdVideo
 		;;
 	[end: n]
 
+	# the first of in_order, taken
+	[Waited]
+		in_order_n--;
+		while int i: 0; i < in_order_n; i++;
+			in_order:i is in_order:(i + 1);
+		;;
+	[end]
+
 	# a picture ready: true, its time in ahead_us
 	[Peek: : bln]
+		if not (PeekOne) return false;
+		if m.v_in_order and in_order_n > 0
+			ahead_us is in_order:0;
+		;;
+	[end: true]
+
+	[PeekOne: : bln]
 		if codec is MdMedia.CODEC_VP8
 			if not vp8_ready return false;
 			ahead_us is vp8_us;
@@ -107,6 +137,14 @@ struct.MdVideo
 	[end: true]
 
 	[Take: : bln]
+		if not (TakeOne) return false;
+		if m.v_in_order and in_order_n > 0
+			us is in_order:0;
+			call Waited;
+		;;
+	[end: true]
+
+	[TakeOne: : bln]
 		if codec is MdMedia.CODEC_VP8
 			if not vp8_ready return false;
 			vp8_ready is false;
@@ -174,6 +212,7 @@ struct.MdVideo
 
 	[Reset]
 		vp8_ready is false;
+		in_order_n is 0;
 		if codec is MdMedia.CODEC_AV1
 			call MdAv1Dec.Reset: av1;
 		;;
