@@ -224,3 +224,7 @@ size sets is made.
   `sound/` and `video/` aren't in the repository: make them with that and
   `tools/media/make_video_test.py` (they need ffmpeg; another version of it than 7.1's may make them a
   little differently) before running `test_sound` and `test_video`, which stop without them.
+
+The AV1 and Opus test files aren't in the repository, which keeps to code and documents: `test_opus`
+needs `make_opus_test.py` run first (with ffmpeg), and `test_av1` and `test_av1_fuzz` need the files
+in `tests/media/av1/`, which its history has (commit 079345a, on the branch `formats`).
