@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Check medialib's HEVC decoder against ffmpeg's, every sample of every picture.
 
+    python3 tools/media/hevc_check.py --cases        (make libs/media/hevccases.phi, for test_hevc)
     python3 tools/media/hevc_check.py FILE|DIR ... [--threads 8] [--plain] [--first] [--match TEXT]
 
 Files are streams of start codes: the conformance streams of ITU-T H.265.1 (from
@@ -87,7 +88,48 @@ def one(exe, f, a):
         return 'WRONG', note
 
 
+def small_cases(exe):
+    """libs/media/hevccases.phi: short streams of each kind, and HEICs, with the CRC-32 of what ffmpeg makes of them (of the
+    HEICs, of medialib's own pixels once heic_check.py says they're right)"""
+    import zlib
+    import heic_check
+    d = tempfile.mkdtemp()
+    cases = []
+    for name, fmt, p in (('420', 'yuv420p', ''), ('intra', 'yuv420p', ':keyint=1'), ('420.10', 'yuv420p10le', ''), ('422.10', 'yuv422p10le', ''), ('444', 'yuv444p', ''), ('444.12', 'yuv444p12le', ''),
+                         ('gray', 'gray', ''), ('wpp', 'yuv420p', ':wpp=1:ctu=16'), ('slices', 'yuv420p', ':slices=2:ctu=16'), ('tskip', 'yuv420p', ':tskip=1:crf=14'), ('lossless', 'yuv420p', ':lossless=1:frames=1'),
+                         ('scaling', 'yuv420p', ':scaling-list=default'), ('weights', 'yuv420p', ':weightb=1:bframes=3'), ('amp', 'yuv420p', ':rect=1:amp=1:ref=4:b-pyramid=1:bframes=4'), ('qg', 'yuv420p', ':aq-mode=3:qg-size=8:crf=24')):
+        f = d + '/x.hevc'
+        subprocess.run(['ffmpeg', '-v', 'error', '-y', '-f', 'lavfi', '-i', 'testsrc2=size=104x72:rate=10,fade=in:0:8', '-frames:v', '1' if 'lossless' in p else '6', '-pix_fmt', fmt, '-c:v', 'libx265', '-x265-params',
+                        'log-level=none:info=0:crf=34' + p, f], check=True)
+        subprocess.run([exe, f, d + '/a', '0'], check=True, capture_output=True)
+        subprocess.run(['ffmpeg', '-v', 'error', '-y', '-i', f, '-fps_mode', 'passthrough', '-f', 'rawvideo', d + '/b'], check=True)
+        a, b = open(d + '/a', 'rb').read(), open(d + '/b', 'rb').read()
+        if a != b:
+            sys.exit(name + ' is wrong')
+        cases.append((name, open(f, 'rb').read(), zlib.crc32(b)))
+    tool = heic_check.build()
+    for name, data in heic_check.made(heic_check.scene(88, 72), 64):
+        if name in ('yuv420p', 'yuv444p10le', 'turn 1, mirror 1', 'grid', 'alpha'):
+            f = d + '/x.heic'
+            open(f, 'wb').write(data)
+            if heic_check.check(tool, heic_check.Heif(), f, name):
+                sys.exit(1)
+            subprocess.run([tool, f, d + '/a'], check=True, capture_output=True)
+            cases.append(('heic ' + name, data, zlib.crc32(open(d + '/a', 'rb').read())))
+    data, starts = b''.join(c[1] for c in cases), [0]
+    for c in cases:
+        starts.append(starts[-1] + len(c[1]))
+    rows = lambda v, n=24: '\n'.join('\t\t' + ' '.join(str(x) for x in v[i:i + n]) for i in range(0, len(v), n))
+    with open(os.path.join(REPO, 'libs', 'media', 'hevccases.phi'), 'w', newline='\n') as o:
+        o.write("# Short HEVC streams and HEIC files for test_hevc, and the CRC-32 of the samples (or the pixels) each holds: made by\n# tools/media/hevc_check.py --cases (libx265), and checked there against ffmpeg and libheif. Don't change them by hand.\n\n"
+                "phi.MdHevcCases:Library\n{\n\tstr names:\n\t\t%s;\n\tu32 starts:\n%s;\n\tu32 crcs:\n%s;\n\tu8 data:\n%s;\n}\n" % (
+                    ' '.join("'%s'" % c[0] for c in cases), rows(starts), rows([c[2] for c in cases], 8), rows(data, 40)))
+    print(len(cases), 'cases,', len(data), 'bytes')
+
+
 def main():
+    if '--cases' in sys.argv:
+        return small_cases(build())
     ap = argparse.ArgumentParser()
     ap.add_argument('paths', nargs='+')
     ap.add_argument('--threads', type=int, default=0)

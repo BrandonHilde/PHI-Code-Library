@@ -23,6 +23,7 @@ use memory.mem;
 use medialib.media;
 use medialib.vp8;
 use medialib.h264;
+use medialib.hevc;
 use medialib.av1;
 use medialib.mpeg2;
 
@@ -32,6 +33,7 @@ struct.MdVideo
 	int codec;
 	ptr<MdVp8> vp8;
 	ptr<MdH264> h264;
+	ptr<MdHevc> hevc;
 	ptr<MdAv1> av1;
 	ptr<MdMpeg2> mpeg2;
 	bln vp8_ready;              # VP8: a picture from the last packet, not taken
@@ -114,6 +116,13 @@ struct.MdVideo
 			;;
 			return got;
 		;;
+		if codec is MdMedia.CODEC_HEVC
+			int n: (hevc.Decode: data pk.size pk.us);
+			if n < 0
+				MdMedia.error is MdHevcDec.error;
+			;;
+			return n;
+		;;
 		int n: (h264.Decode: data pk.size pk.us);
 		if n < 0
 			MdMedia.error is MdH264.error;
@@ -150,6 +159,11 @@ struct.MdVideo
 		if codec is MdMedia.CODEC_MPEG2
 			if mpeg2.ready_n is 0 return false;
 			ahead_us is (mpeg2.Ahead);
+			return true;
+		;;
+		if codec is MdMedia.CODEC_HEVC
+			if hevc.ready_n is 0 return false;
+			ahead_us is hevc.pics:(hevc.ready_q:0).us;
 			return true;
 		;;
 		if h264.ready_n is 0 return false;
@@ -207,6 +221,26 @@ struct.MdVideo
 			aspect_h is mpeg2.aspect_h;
 			return true;
 		;;
+		if codec is MdMedia.CODEC_HEVC
+			if not (hevc.Take) return false;
+			out_y is hevc.out_y;
+			out_u is hevc.out_u;
+			out_v is hevc.out_v;
+			ys is hevc.ys;
+			uvs is hevc.uvs;
+			bit_depth is hevc.bit_depth;
+			w is hevc.w;
+			h is hevc.h;
+			us is hevc.out_us;
+			# (VUI's sample shape, as the whole picture's)
+			aspect_w is 0;
+			aspect_h is 0;
+			if hevc.own.aspect_w > 0 and hevc.own.aspect_h > 0 and hevc.own.aspect_w is not hevc.own.aspect_h
+				aspect_w is hevc.own.aspect_w * w;
+				aspect_h is hevc.own.aspect_h * h;
+			;;
+			return true;
+		;;
 		if not (h264.Take) return false;
 		out_y is h264.out_y;
 		out_u is h264.out_u;
@@ -222,6 +256,9 @@ struct.MdVideo
 	[Flush]
 		if codec is MdMedia.CODEC_H264
 			call h264.Flush;
+		;;
+		if codec is MdMedia.CODEC_HEVC
+			int rest: (hevc.Flush);
 		;;
 		if codec is MdMedia.CODEC_MPEG2
 			call mpeg2.Flush;
@@ -257,6 +294,9 @@ struct.MdVideo
 		if codec is MdMedia.CODEC_H264
 			call h264.Reset;
 		;;
+		if codec is MdMedia.CODEC_HEVC
+			call hevc.Reset;
+		;;
 		if codec is MdMedia.CODEC_MPEG2
 			call mpeg2.Reset;
 		;;
@@ -285,6 +325,10 @@ struct.MdVideo
 		;;
 		elif codec is MdMedia.CODEC_MPEG2
 			matrix is mpeg2.matrix;
+		;;
+		elif codec is MdMedia.CODEC_HEVC
+			matrix is hevc.own.matrix;
+			full is hevc.own.full_range;
 		;;
 		else
 			matrix is h264.sps.matrix;
@@ -460,7 +504,7 @@ phi.MdVideo:Library
 
 	[Open: ptr<MdMedia> m: 0;]
 		if m is 0 or not m.has_video return 0 as ptr<MdVideo>;
-		if m.vcodec is not MdMedia.CODEC_VP8 and m.vcodec is not MdMedia.CODEC_H264 and m.vcodec is not MdMedia.CODEC_AV1 and m.vcodec is not MdMedia.CODEC_MPEG2
+		if m.vcodec is not MdMedia.CODEC_VP8 and m.vcodec is not MdMedia.CODEC_H264 and m.vcodec is not MdMedia.CODEC_AV1 and m.vcodec is not MdMedia.CODEC_MPEG2 and m.vcodec is not MdMedia.CODEC_HEVC
 			MdMedia.error is 'a video codec medialib doesn't decode';
 			return 0 as ptr<MdVideo>;
 		;;
@@ -502,6 +546,19 @@ phi.MdVideo:Library
 			;;
 			return v;
 		;;
+		if v.codec is MdMedia.CODEC_HEVC
+			v.hevc is (MdHevcDec.New);
+			if v.hevc is 0
+				free v;
+				return 0 as ptr<MdVideo>;
+			;;
+			if not (v.hevc.Configure: m.v_priv m.v_priv_len)
+				MdMedia.error is MdHevcDec.error;
+				call Free: v;
+				return 0 as ptr<MdVideo>;
+			;;
+			return v;
+		;;
 		v.h264 is (MdH264.New);
 		if v.h264 is 0
 			free v;
@@ -521,6 +578,9 @@ phi.MdVideo:Library
 		;;
 		if v.h264 is not 0
 			call MdH264.Free: v.h264;
+		;;
+		if v.hevc is not 0
+			call MdHevcDec.Free: v.hevc;
 		;;
 		if v.av1 is not 0
 			call MdAv1Dec.Free: v.av1;

@@ -177,7 +177,18 @@ def mpeg2():
     return out
 
 
-SETS = {'containers': containers, 'mpeg2': mpeg2}
+def hevc():
+    """HEVC in every container, and what its encoder can be asked for (every other thing is hevc_check.py's)"""
+    v = FLOWER + ['-t', '2', '-vf', 'scale=416:240', '-c:v', 'libx265']
+    x = lambda *p: ['-x265-params', ':'.join(('log-level=none',) + p)]
+    return [('b.mp4', v + x('bframes=3') + ['-tag:v', 'hvc1', '-c:a', 'aac']), ('hev1.mp4', v + x('keyint=20') + ['-c:a', 'aac']), ('nob.mov', v + x('bframes=0') + ['-c:a', 'aac']),
+            ('open.mkv', v + x('open-gop=1', 'keyint=20', 'bframes=4') + ['-c:a', 'libopus']), ('b.ts', v + x() + ['-c:a', 'aac']), ('m2ts.m2ts', v + x() + ['-c:a', 'ac3']),
+            ('raw.hevc', v + x() + ['-an']), ('ten.mp4', v + x() + ['-pix_fmt', 'yuv420p10le', '-an']), ('wpp.mkv', v + x('wpp=1', 'ctu=16') + ['-an']),
+            ('slices.mkv', v + x('slices=3') + ['-an']), ('weights.mkv', v + x('weightb=1', 'weightp=1') + ['-an']), ('gray.mkv', v + x() + ['-pix_fmt', 'gray', '-an']),
+            ('refs.mkv', v + x('ref=6', 'bframes=8', 'b-pyramid=1') + ['-an']), ('lossless.mkv', v + x('lossless=1') + ['-t', '0.5', '-an'])]
+
+
+SETS = {'containers': containers, 'mpeg2': mpeg2, 'hevc': hevc}
 
 
 def main():

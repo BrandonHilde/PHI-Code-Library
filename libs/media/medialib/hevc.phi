@@ -34,6 +34,7 @@ phi.MdHevcDec:Library
 {
 	str error: [120];
 	const int PICS: 20;
+	method<int> batch: 0;               # (avif.phi's: what Job does for no decoder in particular)
 
 	[New: : ptr<MdHevc>]
 		call MdHevcDo.Ready;
@@ -85,7 +86,12 @@ phi.MdHevcDec:Library
 	const int HANDS: 8;                 # how many jobs run_jobs is asked to run: more threads than this get in each other's way
 
 	# one of the jobs run_jobs is asked to run
-	[Job: ptr<MdHevc> d: 0; int i: 0;]
+	[Job: ptr<u8> of: 0; int i: 0;]
+		if of is 0
+			call batch: i;
+			return;
+		;;
+		ptr<MdHevc> d: of as ptr<MdHevc>;
 		if i is 0 and d.reading
 			call d.Units: d.in_data d.in_n;
 		;;
@@ -588,6 +594,10 @@ struct.MdHevc
 		ptr<MdHevcPps> pp: addr pps_mem:pid;
 		if first
 			call Finish;
+			if not reading
+				# (one after another in one sample: each is done with before the next)
+				call Made;
+			;;
 			if fresh and not irap return;               # (nothing to go on from yet)
 			if not pp.valid
 				throw 'a slice without its parameter sets';
@@ -1045,7 +1055,9 @@ struct.MdHevc
 		if rows is 0 or done is 0
 			throw 'out of memory';
 		;;
-		call Mem.Fill: rows as ptr<u8> 0 (row_n * 8) as u32;
+		while int i: 0; i < row_n; i++;
+			rows:i is 0;
+		;;
 		while int i: 0; i < row_n; i++;
 			rows:i is new MdHevcRow;
 			if rows:i is 0
@@ -1319,7 +1331,7 @@ struct.MdHevc
 			call run_jobs: self as ptr<u8> MdHevcDec.HANDS;
 		;;
 		else
-			call MdHevcDec.Job: self 0;
+			call MdHevcDec.Job: self as ptr<u8> 0;
 		;;
 	[end]
 

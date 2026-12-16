@@ -1,32 +1,33 @@
-# AVIF pictures (AV1 Image File Format, on ISO/IEC 23008-12's HEIF): an AV1 key frame in MP4's boxes,
-# made pixels.
+# AVIF and HEIC pictures (ISO/IEC 23008-12's HEIF): a key frame of AV1, or of HEVC as phones' cameras take them, in MP4's
+# boxes, made pixels.
 #
 #   ptr<u32> px: (MdAvif.Decode: bytes length most_pixels);    # 0xAARRGGBB, MdAvif.w by MdAvif.h,
 #   if px is 0 ... MdAvif.error says why ...                    # a row at a time from the top; free it
 #
-# imagelib reads AVIF with it, in a program that has both and says Img.avif is addr MdAvif.ForImg.
+# imagelib reads both with it, in a program that has both and says Img.avif is addr MdAvif.ForImg.
 #
-# The file's a list of items: the primary one is the picture, AV1 or a grid of AV1 tiles; another may be its
+# The file's a list of items: the primary one is the picture, or a grid of tiles (as an iPhone's photographs are); another may be its
 # alpha; and properties say its size, what its colours mean, and how it's turned. A moving AVIF
-# shows its still picture. Any bit depth and chroma AV1 has; pictures of more than 8 bits are rounded to it.
+# or HEIC shows its still picture. Any bit depth and chroma the decoders have; pictures of more than 8 bits are rounded to it.
 # Colours are as the file's numbers (nclx, or the stream's) have them; an ICC profile isn't applied, and
 # HDR's (PQ, HLG) is shown as it is.
 
 use memory.mem;
 use medialib.av1;
+use medialib.hevc;
 
 # an item, as the file describes it
 struct.MdAvifItem
 {
 	int id;
-	int type;                   # 1 AV1, 2 a grid, 0 another
+	int type;                   # 1 AV1, 2 a grid, 3 HEVC, 4 another picture as it is (iden), 0 something else
 	# where its bytes are: at most so many pieces, put together
 	int pieces;
 	u32 from[16];
 	u32 size[16];
 	int base;                   # 0 the file, 1 the idat box
 	int alpha_of;               # the item it's the alpha of, or 0
-	int tiles[64];              # a grid's
+	int tiles[256];             # a grid's
 	int tile_n;
 	# its properties
 	int w;
@@ -40,6 +41,8 @@ struct.MdAvifItem
 	u32 crop[8];                # clean aperture, as four fractions
 	bln cropped;
 	bln hard;                   # it has one that must be understood and isn't
+	u32 setup;                  # HEVC's parameter sets (hvcC): where, and how long
+	u32 setup_n;
 }
 
 # what's being decoded into: a picture's planes' worth, as bytes or 16-bit samples
@@ -64,11 +67,13 @@ phi.MdAvif:Library
 	int h: 0;
 	bln has_alpha: false;
 	method<ptr<u8> int> run_jobs;       # as MdAv1's: the program's threads, if it gives any
+	method<ptr<u8> int> hevc_jobs;      # and as MdHevc's, with its idle
+	method<int> hevc_idle;
 
 	bln keep_planes: false;     # (for tools/media/avif_check.py: kept has the last one's planes)
 	MdAvifPlanes kept;
 
-	const int MOST_ITEMS: 80;
+	const int MOST_ITEMS: 400;
 
 	ptr<u8> d: 0;
 	u32 n: 0;
@@ -83,7 +88,7 @@ phi.MdAvif:Library
 	u32 prop_n[256];
 	int props: 0;
 
-	# whether the bytes are an AVIF: ftyp, with a brand of its
+	# whether the bytes are an AVIF or a HEIC: ftyp, with a brand of its
 	[Is: ptr<u8> data: 0; u32 length: 0; : bln]
 		if length < 16 or not (Tag: data + 4 'ftyp') return false;
 		u32 size: ((data:0 as u32) << 24) | ((data:1 as u32) << 16) | ((data:2 as u32) << 8) | data:3;
@@ -96,7 +101,7 @@ phi.MdAvif:Library
 		u32 p: 8;
 		while p + 4 <= size
 			if p is not 12
-				if (Tag: data + p 'avif') or (Tag: data + p 'avis') return true;
+				if (Tag: data + p 'avif') or (Tag: data + p 'avis') or (Tag: data + p 'heic') or (Tag: data + p 'heix') or (Tag: data + p 'hevc') or (Tag: data + p 'heim') or (Tag: data + p 'heis') or (Tag: data + p 'hevx') return true;
 			;;
 			p++ 4;
 		;;
@@ -141,6 +146,10 @@ phi.MdAvif:Library
 		;;
 		free items;
 		items is 0;
+		if hevc is not 0
+			call MdHevcDec.Free: hevc;
+			hevc is 0;
+		;;
 	[end: px]
 
 	# ---------------------------------------------------------------- boxes
@@ -165,7 +174,7 @@ phi.MdAvif:Library
 		if size is 0 return 0;
 		if size is 4 return (U32: p);
 		if (U32: p) is not 0
-			throw 'an AVIF of more than 4 GB';
+			throw 'a picture file of more than 4 GB';
 		;;
 	[end: (U32: p + 4)]
 
@@ -200,7 +209,7 @@ phi.MdAvif:Library
 			p is e;
 		;;
 		if not found
-			throw 'an AVIF with no still picture in it';
+			throw 'a file with no still picture in it';
 		;;
 		ptr<MdAvifItem> it: (Item: primary);
 		if it is 0
@@ -253,7 +262,7 @@ phi.MdAvif:Library
 		ptr<MdAvifItem> it: (Item: id);
 		if it is not 0 return it;
 		if item_n >= MOST_ITEMS
-			throw 'an AVIF of more pictures than medialib takes';
+			throw 'a file of more pictures than medialib takes';
 		;;
 		it is items + item_n * sizeof MdAvifItem;
 		it.id is id;
@@ -299,12 +308,26 @@ phi.MdAvif:Library
 						;;
 						u32 kind: (U32: t);
 						# (only those that can matter: a file can list a great many others)
-						if kind is 0x61763031 or kind is 0x67726964
-							ptr<MdAvifItem> it: (Need: id);
-							it.type is 1;
-							if kind is 0x67726964
-								it.type is 2;
+						int type: 0;
+						when kind
+							is 0x61763031
+								type is 1;
 							;;
+							is 0x67726964
+								type is 2;
+							;;
+							is 0x68766331 0x68657631
+								type is 3;
+							;;
+							is 0x6964656E
+								type is 4;
+							;;
+							else
+							;;
+						;;
+						if type > 0
+							ptr<MdAvifItem> it: (Need: id);
+							it.type is type;
 						;;
 					;;
 					q is next_;
@@ -415,8 +438,8 @@ phi.MdAvif:Library
 						it.alpha_of is to_;
 					;;
 					elif (Tag: d + q + 4 'dimg')
-						if it.tile_n >= 64
-							throw 'a grid of more than 64 tiles';
+						if it.tile_n >= 256
+							throw 'a grid of more than 256 tiles';
 						;;
 						it.tiles:(it.tile_n) is to_;
 						it.tile_n++;
@@ -437,6 +460,7 @@ phi.MdAvif:Library
 	const int IROT: 4;
 	const int IMIR: 5;
 	const int CLAP: 6;
+	const int HVCC: 7;
 
 	[Properties: u32 b: 0; u32 e: 0;]
 		u32 q: b;
@@ -469,6 +493,9 @@ phi.MdAvif:Library
 					;;
 					elif (Tag: tag 'clap')
 						prop_kind:props is CLAP;
+					;;
+					elif (Tag: tag 'hvcC')
+						prop_kind:props is HVCC;
 					;;
 					elif not (Tag: tag 'av1C') and not (Tag: tag 'pixi') and not (Tag: tag 'pasp')
 						prop_kind:props is -1;
@@ -535,6 +562,10 @@ phi.MdAvif:Library
 					;;
 					k++;
 				;;
+			;;
+			is HVCC
+				it.setup is p;
+				it.setup_n is size;
 			;;
 			is IROT
 				it.turn is ((U8: p) & 3) as int;
@@ -607,9 +638,40 @@ phi.MdAvif:Library
 	[end: made]
 
 	# the picture's pixels: its planes, its alpha's, and then turned as it says
-	[Made: ptr<MdAvifItem> it: 0; ptr<MdAvifPlanes> main: 0; ptr<MdAvifPlanes> clear: 0; u32 most: 0; : ptr<u32>]
+	[Made: ptr<MdAvifItem> it: 0; ptr<MdAvifPlanes> main: 0; ptr<MdAvifPlanes> clear: 0; u32 most: 0; int deep: 0; : ptr<u32>]
+		ptr<u32> px: 0;
+		if it.type is 4
+			# another picture, as that's shown, and turned once more
+			if it.tile_n is not 1 or deep > 4
+				throw 'a picture made from others in a way medialib doesn't know';
+			;;
+			ptr<MdAvifItem> from: (Item: it.tiles:0);
+			if from is 0
+				throw 'a picture made from one that isn't there';
+			;;
+			if from.hard
+				throw 'a picture with a property medialib doesn't know';
+			;;
+			px is (Made: from main clear most deep + 1);
+		;;
+		else
+			px is (Decoded: it main clear most);
+		;;
+		if it.cropped
+			px is (Cropped: it px);
+		;;
+		while int k: 0; k < it.turn; k++;
+			px is (Turned: px);
+		;;
+		if it.mirror > 0
+			call Mirrored: px it.mirror;
+		;;
+	[end: px]
+
+	# an item's pixels, before it's turned
+	[Decoded: ptr<MdAvifItem> it: 0; ptr<MdAvifPlanes> main: 0; ptr<MdAvifPlanes> clear: 0; u32 most: 0; : ptr<u32>]
 		if it.type is 0
-			throw 'a picture that isn't AV1';
+			throw 'a picture that isn't AV1 or HEVC';
 		;;
 		call Planes: it main most;
 		if it.nclx
@@ -627,31 +689,22 @@ phi.MdAvif:Library
 		if px is 0
 			throw 'out of memory';
 		;;
-		call Colours: main px;
+		call Coloured: main px;
 		if has_alpha
 			call Alpha: clear px;
 		;;
 		w is main.w;
 		h is main.h;
-		if it.cropped
-			px is (Cropped: it px);
-		;;
-		while int k: 0; k < it.turn; k++;
-			px is (Turned: px);
-		;;
-		if it.mirror > 0
-			call Mirrored: px it.mirror;
-		;;
 	[end: px]
 
 	# an item decoded: its own picture, or its grid's
 	[Planes: ptr<MdAvifItem> it: 0; ptr<MdAvifPlanes> to_: 0; u32 most: 0;]
-		if it.type is 1
+		if it.type is 1 or it.type is 3
 			call One: it to_ most 0 0 0 0;
 			return;
 		;;
 		if it.type is not 2
-			throw 'a picture that isn't AV1';
+			throw 'a picture that isn't AV1 or HEVC';
 		;;
 		u32 size: 0;
 		ptr<u8> g: (Bytes: it addr size);
@@ -682,19 +735,161 @@ phi.MdAvif:Library
 		if (gw as u64) * (gh as u64) > most as u64
 			throw gw ' by ' gh ' is more than the limit of ' most ' pixels';
 		;;
+		if (AtOnce: it to_ most cols gw gh) return;
 		while int i: 0; i < it.tile_n; i++;
 			ptr<MdAvifItem> t: (Item: it.tiles:i);
 			if t is 0
 				throw 'a grid's tile isn't there';
 			;;
-			if t.type is not 1
-				throw 'a grid's tile isn't AV1';
+			if t.type is not 1 and t.type is not 3
+				throw 'a grid's tile isn't AV1 or HEVC';
 			;;
 			call One: t to_ most i % cols i / cols gw gh;
 		;;
 	[end]
 
-	# An AV1 picture into planes: they're made for it, or (in a grid, gw by gh) for the first tile, and it
+	# ---- on the program's threads: an HEVC grid's tiles, each by a decoder of its own, and rows made pixels
+
+	const int WORKERS: 12;
+	ptr<MdAvifPlanes> batch_to: 0;
+	ptr<MdAvifItem> batch_of: 0;
+	ptr<u32> batch_px: 0;
+	int batch_cols: 1;
+	u32 batch_most: 0;
+	int batch_next: 0;              # (under batch_lock)
+	int batch_n: 0;
+	str batch_wrong: [120];
+	lock batch_lock;
+
+	# the grid's tiles at once: false if they aren't the kind it can be done with
+	[AtOnce: ptr<MdAvifItem> it: 0; ptr<MdAvifPlanes> to_: 0; u32 most: 0; int cols: 1; int gw: 0; int gh: 0; : bln]
+		if hevc_jobs is 0 or it.tile_n < 4 return false;
+		u32 setup: 0;
+		while int i: 0; i < it.tile_n; i++;
+			ptr<MdAvifItem> t: (Item: it.tiles:i);
+			if t is 0 return false;
+			if t.type is not 3 or t.pieces is not 1 or t.base > 1 or t.setup_n is 0 return false;
+			if i is 0
+				setup is t.setup;
+			;;
+			if t.setup is not setup return false;
+		;;
+		# (the first here: it says what the planes are)
+		call One: (Item: it.tiles:0) to_ most 0 0 gw gh;
+		while int i: 1; i < it.tile_n; i++;
+			u32 size: 0;
+			ptr<u8> none: (Bytes: (Item: it.tiles:i) addr size);
+		;;
+		batch_of is it;
+		batch_to is to_;
+		batch_cols is cols;
+		batch_most is most;
+		batch_next is 1;
+		batch_n is it.tile_n;
+		batch_wrong is '';
+		MdHevcDec.batch is addr TileWork;
+		call hevc_jobs: 0 WORKERS;
+		if batch_wrong.len > 0
+			throw batch_wrong;
+		;;
+	[end: true]
+
+	[TileWork: int worker: 0;]
+		ptr<MdHevc> h: 0;
+		while true
+			int i: -1;
+			locked batch_lock
+				if batch_next < batch_n and batch_wrong.len is 0
+					i is batch_next;
+					batch_next++;
+				;;
+			;;
+			if i < 0
+				break;
+			;;
+			ptr<MdAvifItem> t: (Item: batch_of.tiles:i);
+			if h is 0
+				h is (MdHevcDec.New);
+				if h is not 0
+					h.native is true;
+					h.limit is batch_most;
+					bln set: (h.Configure: d + t.setup t.setup_n);
+				;;
+			;;
+			else
+				call h.Reset;
+			;;
+			bln ok: h is not 0;
+			if ok
+				int got: (h.Decode: d + t.from:0 t.size:0 0);
+				ok is (h.Take);
+				if not ok
+					got is (h.Flush);
+					ok is (h.Take);
+				;;
+			;;
+			if ok
+				ptr<MdAvifPlanes> p: batch_to;
+				# (as the first is)
+				ok is (h.bit_depth is p.bits) and ((h.cw is 0) is (p.cw is 0)) and h.w <= p.w and h.h <= p.h and (p.cw is 0 or ((h.cw is h.w) is (p.cw is p.w) and (h.ch is h.h) is (p.ch is p.h)));
+				if ok
+					call Tile: p h.out_y h.out_u h.out_v h.ys h.uvs h.w h.h h.cw h.ch i % batch_cols i / batch_cols;
+				;;
+			;;
+			if not ok
+				locked batch_lock
+					batch_wrong is 'a grid's tile can't be read';
+				;;
+			;;
+		;;
+		if h is not 0
+			call MdHevcDec.Free: h;
+		;;
+	[end]
+
+	# bands of rows made pixels
+	[ColourWork: int worker: 0;]
+		while true
+			int i: -1;
+			locked batch_lock
+				if batch_next < batch_n
+					i is batch_next;
+					batch_next++;
+				;;
+			;;
+			if i < 0 return;
+			int h_: batch_to.h;
+			if call Colours: batch_to batch_px (h_ * i / batch_n) (h_ * (i + 1) / batch_n) throws err
+				locked batch_lock
+					batch_wrong is err.text;
+				;;
+			;;
+		;;
+	[end]
+
+	# all a picture's rows
+	[Coloured: ptr<MdAvifPlanes> p: 0; ptr<u32> px: 0;]
+		if hevc_jobs is 0 or p.w * p.h < 500000
+			if call Colours: p px 0 p.h throws err
+				free px;
+				throw err.text;
+			;;
+			return;
+		;;
+		batch_to is p;
+		batch_px is px;
+		batch_next is 0;
+		batch_n is WORKERS * 2;
+		batch_wrong is '';
+		MdHevcDec.batch is addr ColourWork;
+		call hevc_jobs: 0 WORKERS;
+		if batch_wrong.len > 0
+			free px;
+			throw batch_wrong;
+		;;
+	[end]
+
+	# A coded picture into planes: they're made for it, or (in a grid, gw by gh) for the first tile, and it
 	# goes where column col and row row of tiles its size are.
 	[One: ptr<MdAvifItem> it: 0; ptr<MdAvifPlanes> to_: 0; u32 most: 0; int col: 0; int row: 0; int gw: 0; int gh: 0;]
 		# (what the file says it is, before anything that big is decoded)
@@ -704,6 +899,19 @@ phi.MdAvif:Library
 		u32 size: 0;
 		ptr<u8> bytes: (Bytes: it addr size);
 		ptr<u8> mine: made;
+		if it.type is 3
+			str wrong: '';
+			if call Hevc: it bytes size to_ most col row gw gh throws err
+				wrong is err.text;
+			;;
+			if mine is not 0
+				free mine;
+			;;
+			if wrong.len > 0
+				throw wrong;
+			;;
+			return;
+		;;
 		ptr<MdAv1> a: (MdAv1Dec.New);
 		if a is 0
 			if mine is not 0
@@ -741,25 +949,43 @@ phi.MdAvif:Library
 	[end]
 
 	[Keep: ptr<MdAv1> a: 0; ptr<MdAvifPlanes> to_: 0; int col: 0; int row: 0; int gw: 0; int gh: 0;]
-		int sx: a.subsampling_x;
-		int sy: a.subsampling_y;
-		bln gray: a.mono_chrome is 1;
+		int cw: 0;
+		int ch: 0;
+		if a.mono_chrome is not 1
+			cw is (a.w + a.subsampling_x) >> a.subsampling_x;
+			ch is (a.h + a.subsampling_y) >> a.subsampling_y;
+		;;
+		call Into: to_ a.w a.h cw ch a.out_bit_depth a.matrix_coefficients a.color_range is 1 gw gh;
+		call Tile: to_ a.out_y a.out_u a.out_v a.ys a.uvs a.w a.h cw ch col row;
+	[end]
+
+	# planes made for pictures of a kind (the first of a grid's, or the only one), or checked to be of it: w by h each, their
+	# colours cw by ch (0: gray)
+	[Into: ptr<MdAvifPlanes> to_: 0; int w_: 0; int h_: 0; int cw: 0; int ch: 0; int bits: 8; int matrix: 2; bln full: false; int gw: 0; int gh: 0;]
+		int sx: 0;
+		int sy: 0;
+		if cw > 0 and cw is not w_
+			sx is 1;
+		;;
+		if ch > 0 and ch is not h_
+			sy is 1;
+		;;
 		if to_.y is 0
-			to_.w is a.w;
-			to_.h is a.h;
+			to_.w is w_;
+			to_.h is h_;
 			if gw > 0
 				to_.w is gw;
 				to_.h is gh;
 			;;
-			to_.cw is (to_.w + sx) >> sx;
-			to_.ch is (to_.h + sy) >> sy;
-			if gray
-				to_.cw is 0;
-				to_.ch is 0;
+			to_.cw is 0;
+			to_.ch is 0;
+			if cw > 0
+				to_.cw is (to_.w + sx) >> sx;
+				to_.ch is (to_.h + sy) >> sy;
 			;;
-			to_.bits is a.out_bit_depth;
-			to_.matrix is a.matrix_coefficients;
-			to_.full is (a.color_range is 1);
+			to_.bits is bits;
+			to_.matrix is matrix;
+			to_.full is full;
 			int all: to_.w * to_.h + to_.cw * to_.ch * 2;
 			to_.y is new u16[all];
 			if to_.y is 0
@@ -768,19 +994,75 @@ phi.MdAvif:Library
 			call Mem.Fill: to_.y as ptr<u8> 0 (all * 2) as u32;
 			to_.u is to_.y + to_.w * to_.h * 2;
 			to_.v is to_.u + to_.cw * to_.ch * 2;
+			return;
 		;;
-		elif to_.bits is not a.out_bit_depth or (to_.cw is 0) is not gray or (not gray and to_.cw is not (to_.w + sx) >> sx)
+		bln alike: to_.bits is bits and (to_.cw is 0) is (cw is 0);
+		if alike and cw > 0
+			alike is to_.cw is (to_.w + sx) >> sx and to_.ch is (to_.h + sy) >> sy;
+		;;
+		if not alike
 			throw 'a grid of tiles that aren't alike';
 		;;
-		int x: col * a.w;
-		int y: row * a.h;
-		call Plane: a.out_y a.ys a.out_bit_depth > 8 a.w a.h to_.y to_.w to_.h x y;
-		if not gray
-			int cw: (a.w + sx) >> sx;
-			int ch: (a.h + sy) >> sy;
-			call Plane: a.out_u a.uvs a.out_bit_depth > 8 cw ch to_.u to_.cw to_.ch x >> sx y >> sy;
-			call Plane: a.out_v a.uvs a.out_bit_depth > 8 cw ch to_.v to_.cw to_.ch x >> sx y >> sy;
+	[end]
+
+	# a decoded picture put where it goes
+	[Tile: ptr<MdAvifPlanes> to_: 0; ptr<u8> y_: 0; ptr<u8> u_: 0; ptr<u8> v_: 0; int ys: 0; int uvs: 0; int w_: 0; int h_: 0; int cw: 0; int ch: 0; int col: 0; int row: 0;]
+		bln wide: to_.bits > 8;
+		call Plane: y_ ys wide w_ h_ to_.y to_.w to_.h col * w_ row * h_;
+		if cw > 0
+			call Plane: u_ uvs wide cw ch to_.u to_.cw to_.ch col * cw row * ch;
+			call Plane: v_ uvs wide cw ch to_.v to_.cw to_.ch col * cw row * ch;
 		;;
+	[end]
+
+	# an HEVC picture: a grid's tiles have one decoder between them, as they have the same setup
+	ptr<MdHevc> hevc: 0;
+	u32 hevc_setup: 0;
+
+	[Hevc: ptr<MdAvifItem> it: 0; ptr<u8> bytes: 0; u32 size: 0; ptr<MdAvifPlanes> to_: 0; u32 most: 0; int col: 0; int row: 0; int gw: 0; int gh: 0;]
+		if it.setup_n is 0
+			throw 'an HEVC picture without its parameter sets';
+		;;
+		if hevc is not 0 and hevc_setup is not it.setup
+			call MdHevcDec.Free: hevc;
+			hevc is 0;
+		;;
+		MdHevcDec.error is '';
+		if hevc is 0
+			hevc is (MdHevcDec.New);
+			if hevc is 0
+				throw 'out of memory';
+			;;
+			hevc.native is true;
+			hevc.limit is most;
+			hevc.run_jobs is hevc_jobs;
+			hevc.idle is hevc_idle;
+			hevc_setup is it.setup;
+			if not (hevc.Configure: d + it.setup it.setup_n)
+				throw 'its HEVC: ' MdHevcDec.error;
+			;;
+		;;
+		else
+			call hevc.Reset;
+		;;
+		int got: (hevc.Decode: bytes size 0);
+		bln ok: (hevc.Take);
+		if not ok
+			got is (hevc.Flush);
+			ok is (hevc.Take);
+		;;
+		if not ok
+			if MdHevcDec.error.len > 0
+				throw 'its HEVC: ' MdHevcDec.error;
+			;;
+			throw 'its HEVC has no picture in it';
+		;;
+		if (hevc.w as i64) * hevc.h > most
+			throw 'more pixels than the limit';
+		;;
+		ptr<MdHevcSps> s: hevc.sps;
+		call Into: to_ hevc.w hevc.h hevc.cw hevc.ch hevc.bit_depth s.matrix s.full_range gw gh;
+		call Tile: to_ hevc.out_y hevc.out_u hevc.out_v hevc.ys hevc.uvs hevc.w hevc.h hevc.cw hevc.ch col row;
 	[end]
 
 	# a decoded plane, pw by ph, into one tw by th at (x, y)
@@ -812,7 +1094,7 @@ phi.MdAvif:Library
 
 	# Y, U and V made pixels. Colours at half size are brought up by how near each is: three parts of
 	# the nearest to one of the next, each way.
-	[Colours: ptr<MdAvifPlanes> p: 0; ptr<u32> px: 0;]
+	[Colours: ptr<MdAvifPlanes> p: 0; ptr<u32> px: 0; int y0_: 0; int y1_: 0;]
 		int top: (1 << p.bits) - 1;
 		f64 unit: (1 << (p.bits - 8)) as f64;
 		# what Y, U and V add, in 65536ths of a step of 255
@@ -862,12 +1144,11 @@ phi.MdAvif:Library
 		bln half_y: p.ch > 0 and p.ch is not p.h;
 		ptr<int> ur: new int[p.w * 2 + 2];
 		if ur is 0
-			free px;
 			throw 'out of memory';
 		;;
 		ptr<int> vr: ur + (p.w + 1) * 4;
 		unsafe
-			while int y: 0; y < p.h; y++;
+			while int y: y0_; y < y1_; y++;
 				ptr<u16> yr: p.y + y * p.w * 2;
 				ptr<u32> o: px + y * p.w * 4;
 				if p.cw > 0

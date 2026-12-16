@@ -189,6 +189,7 @@ phi.MdMp4:Library
 	u32 cfg_len: 0;
 	int width: 0;
 	int height: 0;
+	int turns: 0;
 	int channels: 0;
 	int rate: 0;
 	i64 edit_start: 0;          # in the track's time scale
@@ -216,6 +217,7 @@ phi.MdMp4:Library
 		video is false;
 		codec is 0;
 		cfg_at is 0;
+		turns is 0;
 		cfg_len is 0;
 		edit_start is 0;
 		edit_length is 0;
@@ -279,6 +281,7 @@ phi.MdMp4:Library
 			m.has_video is true;
 			m.vcodec is codec;
 			m.width is width;
+			m.turns is turns;
 			m.height is height;
 			m.v_priv is d + cfg_at;
 			m.v_priv_len is cfg_len;
@@ -298,6 +301,31 @@ phi.MdMp4:Library
 					walk_depth++;
 					call Walk: b e;
 					walk_depth--;
+				;;
+			;;
+			elif (Is: pos + 4 'tkhd')
+				# (its matrix: which way x and y go, in 65536ths)
+				u32 q: b + 40;
+				if d:b is 1
+					q is b + 52;
+				;;
+				if q + 36 <= e
+					int xx: (U32: q) as int;
+					int xy: (U32: q + 4) as int;
+					int yx: (U32: q + 12) as int;
+					int yy: (U32: q + 16) as int;
+					turns is 0;
+					if xx is 0 and yy is 0
+						if xy > 0 and yx < 0
+							turns is 1;
+						;;
+						elif xy < 0 and yx > 0
+							turns is 3;
+						;;
+					;;
+					elif xx < 0 and yy < 0 and xy is 0 and yx is 0
+						turns is 2;
+					;;
 				;;
 			;;
 			elif (Is: pos + 4 'mdhd')
@@ -413,6 +441,12 @@ phi.MdMp4:Library
 			width is (U16: b + 24) as int;
 			height is (U16: b + 26) as int;
 			call Inner: b + 78 e 'avcC';
+		;;
+		elif (Is: pos + 4 'hvc1') or (Is: pos + 4 'hev1')
+			codec is MdMedia.CODEC_HEVC;
+			width is (U16: b + 24) as int;
+			height is (U16: b + 26) as int;
+			call Inner: b + 78 e 'hvcC';
 		;;
 		elif (Is: pos + 4 'mp4v')
 			# (what it is, its esds says)

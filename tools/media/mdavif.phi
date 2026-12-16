@@ -2,9 +2,11 @@
 # (0xAARRGGBB, little-endian); or "refused: why". With --planes, its decoded planes instead
 # of pixels: "W H CW CH BITS", and their 16-bit samples.
 #
-#   mdavif [--planes] FILE OUT
+#   mdavif [--planes] [--threads] FILE OUT        (--threads: HEVC's work on threads)
 use medialib;
 use user.wholefile;
+use user.threads;
+use medialib.hevcvec;
 
 phi.MdAvifTool:Program
 {
@@ -25,6 +27,10 @@ phi.MdAvifTool:Program
 		;;
 		if w is '--planes'
 			planes is true;
+		;;
+		elif w is '--threads'
+			MdAvif.hevc_jobs is addr Run;
+			call MdHevcVec.Use;
 		;;
 		elif w.len > 0 and words < 4
 			word:words is w;
@@ -54,4 +60,24 @@ phi.MdAvifTool:Program
 		log MdAvif.w ' ' MdAvif.h ' alpha ' MdAvif.has_alpha ' took ' (OS.GetTicks) - t0 '\n';
 		int wrote: (OS.WriteFile: word:1 px as ptr<u8> MdAvif.w * MdAvif.h * 4);
 	;;
+	exit 0;
+
+	ptr<u8> job_of: 0;
+
+	# each job a thread of its own
+	[Run: ptr<u8> of: 0; int n: 0;]
+		job_of is of;
+		int t[32];
+		while int i: 1; i < n and i < 32; i++;
+			t:i is (Threads.Start: addr One i StackSize.HUGE);
+		;;
+		call MdHevcDec.Job: of 0;
+		while int i: 1; i < n and i < 32; i++;
+			call Threads.Wait: t:i;
+		;;
+	[end]
+
+	[One: int i: 0;]
+		call MdHevcDec.Job: job_of i;
+	[end]
 }
