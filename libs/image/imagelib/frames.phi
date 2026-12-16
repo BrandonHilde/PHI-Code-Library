@@ -1,0 +1,376 @@
+# Animated PNGs (APNG) and animated WebPs, a frame at a time on a canvas, for Img.OpenAnimation.
+#
+# Each frame is an image of its own inside the file, smaller than the canvas perhaps: it's put in a
+# file of its own (in memory) and read by the still decoders, then drawn on the canvas, in place of what's
+# there or over it. What a frame leaves behind for the next is the file's choice too: itself, nothing
+# (its part of the canvas cleared), or (APNG's) what was there before it.
+
+use memory.mem;
+use data.crc32;
+use corelib;
+use imagelib.image;
+
+struct.ImgFrames
+{
+	ptr<ImgImage> image;        # the canvas
+	ptr<u8> file;               # the frame's own file; Img frees it
+	ptr<u32> saved;             # the canvas before the frame; Img frees it
+	ptr<u8> data;
+	u32 length;
+	u32 limit;
+	bln webp;
+	u32 w;
+	u32 h;
+	u32 pos;                    # the next chunk
+	u32 stop;
+	u32 head_end;               # (APNG) where the chunks every frame needs end: IHDR to the first frame's
+	int loops;                  # as ImgAnimation's
+	u32 delay;                  # milliseconds
+	u32 count;                  # how many frames there've been
+	bln more;                   # Next drew one
+	bln ended;
+	# the last frame's part of the canvas, and what's to become of it: 0 stays, 1 cleared, 2 as it was
+	u32 fx;
+	u32 fy;
+	u32 fw;
+	u32 fh;
+	u32 dispose;
+
+	[Open: ptr<u8> bytes: 0; u32 n: 0; u32 most: 0; bln is_webp: false;]
+		data is bytes;
+		length is n;
+		limit is most;
+		webp is is_webp;
+		loops is -1;
+		if length < 33
+			throw 'the file is cut short';
+		;;
+		if webp
+			stop is length;
+			u32 riff: (Le: (data as u8[length]) 4);
+			if riff < 0xFFFFFFF0 and riff + 8 < stop
+				stop is riff + 8;
+			;;
+			# VP8X (the canvas), then ANIM (how often), both before the frames
+			w is (Le24: (data as u8[length]) 24) + 1;
+			h is (Le24: (data as u8[length]) 27) + 1;
+			pos is 12;
+		;;
+		else
+			w is (Be: (data as u8[length]) 16);
+			h is (Be: (data as u8[length]) 20);
+			pos is 8;
+			stop is length;
+		;;
+		if w is 0 or h is 0 or (w as u64) * (h as u64) > limit as u64
+			throw w ' by ' h ' is more than the limit of ' limit ' pixels';
+		;;
+		image is (Img.New: w h);
+		call Mem.Fill: image.pixels as ptr<u8> 0 w * h * 4;
+	[end]
+
+	# the next frame on the canvas, if there is one (more says)
+	[Next]
+		more is false;
+		if ended return;
+		if count > 0
+			call Dispose;
+		;;
+		if webp
+			call NextWebp: (data as u8[length]);
+		;;
+		else
+			call NextPng: (data as u8[length]);
+		;;
+		if more
+			count++;
+		;;
+		else
+			ended is true;
+		;;
+	[end]
+
+	# ---- WebP: ANMF chunks, each a frame's place, time and manners, then its image's chunks
+
+	[NextWebp: u8 d[];]
+		while pos + 8 <= stop
+			u32 at_: pos;
+			u32 size: (Le: d at_ + 4);
+			u32 body: at_ + 8;
+			if size > stop - body
+				throw 'a chunk is cut short';
+			;;
+			pos is body + size + (size & 1);
+			if (Is: d at_ 'ANIM') and size >= 6
+				u32 times: (Le16: d body + 4);
+				# (how many times in all, where ours counts those after the first)
+				loops is times as int - 1;
+				if times is 0
+					loops is 0;
+				;;
+				elif times is 1
+					loops is -1;
+				;;
+			;;
+			elif (Is: d at_ 'ANMF')
+				if size < 16
+					throw 'ANMF is too short';
+				;;
+				fx is (Le24: d body) * 2;
+				fy is (Le24: d body + 3) * 2;
+				fw is (Le24: d body + 6) + 1;
+				fh is (Le24: d body + 9) + 1;
+				delay is (Le24: d body + 12);
+				u32 flags: d:(body + 15);
+				dispose is flags & 1;
+				u32 inside: size - 16;
+				call Room: inside + 12;
+				call Text: (file as u8[12]) 0 'RIFF';
+				call PutLe: (file as u8[12]) 4 inside + 4;
+				call Text: (file as u8[12]) 8 'WEBP';
+				call Mem.Copy: file + 12 data + body + 16 inside;
+				call Draw: (Img.DecodeWebp: file inside + 12) (flags & 2) is 0;
+				return;
+			;;
+		;;
+	[end]
+
+	# ---- PNG: acTL says it's animated; each frame is an fcTL (its place, time and manners) and then its
+	# image data, in the IDATs (the first frame's, if its fcTL is before them) or in fdATs
+
+	[NextPng: u8 d[];]
+		bln begun: false;           # an fcTL was read: what follows is this frame's
+		u32 from: 0;                # its data: the first chunk with any, to the last's end
+		u32 to_: 0;
+		u32 total: 0;
+		bln over: false;
+		u32 blend: 0;
+		while pos + 12 <= length
+			u32 size: (Be: d pos);
+			if size > length - pos - 12
+				if not begun or total is 0
+					break;              # (cut short: what came whole has been shown)
+				;;
+				break;
+			;;
+			u32 body: pos + 8;
+			u32 next: pos + 12 + size;
+			if (Is: d pos + 4 'fcTL')
+				if begun and total > 0
+					break;              # the next frame's
+				;;
+				if head_end is 0
+					head_end is pos;
+				;;
+				if size < 26
+					throw 'an fcTL chunk of ' size ' bytes';
+				;;
+				begun is true;
+				fw is (Be: d body + 4);
+				fh is (Be: d body + 8);
+				fx is (Be: d body + 12);
+				fy is (Be: d body + 16);
+				u32 num: ((d:(body + 20) as u32) << 8) | d:(body + 21);
+				u32 den: ((d:(body + 22) as u32) << 8) | d:(body + 23);
+				if den is 0
+					den is 100;
+				;;
+				delay is num * 1000 / den;
+				dispose is d:(body + 24);
+				blend is d:(body + 25);
+				if fw is 0 or fh is 0 or fx > w or fy > h or fw > w - fx or fh > h - fy
+					throw 'a frame that isn't inside the image';
+				;;
+				if dispose > 2 or blend > 1
+					throw 'a frame with ways APNG doesn't have';
+				;;
+			;;
+			elif (Is: d pos + 4 'acTL') and size >= 8
+				u32 times: (Be: d body + 4);
+				loops is -1;
+				if times is 0
+					loops is 0;
+				;;
+				elif times > 1 and times < 0x7FFFFFFF
+					loops is times as int - 1;
+				;;
+			;;
+			elif (Is: d pos + 4 'IDAT') or ((Is: d pos + 4 'fdAT') and size >= 4)
+				if head_end is 0
+					head_end is pos;
+				;;
+				# (IDATs with no fcTL before them are a picture for programs that don't animate)
+				if begun
+					if total is 0
+						from is pos;
+					;;
+					to_ is next;
+					u32 skip: 0;
+					if d:(pos + 4) is 'f'
+						skip is 4;
+					;;
+					total++ size - skip + 1;
+				;;
+			;;
+			elif (Is: d pos + 4 'IEND')
+				break;
+			;;
+			pos is next;
+		;;
+		if not begun or total is 0 return;
+		# its file: the signature, IHDR with the frame's size, what came before the image data but for the
+		# animation's own chunks, and the data as one IDAT
+		u32 most: head_end + length - from + 64;
+		call Room: most;
+		call Mem.Copy: file data 33;
+		call PutBe: (file as u8[most]) 16 fw;
+		call PutBe: (file as u8[most]) 20 fh;
+		call PutBe: (file as u8[most]) 29 (Crc32.Of: file + 12 17);
+		u32 o: 33;
+		u32 p: 33;
+		while p < head_end
+			u32 size: (Be: d p) + 12;
+			if not (Is: d p + 4 'acTL') and not (Is: d p + 4 'eXIf')
+				call Mem.Copy: file + o data + p size;
+				o++ size;
+			;;
+			p++ size;
+		;;
+		u32 start: o;
+		o++ 8;
+		p is from;
+		while p < to_
+			u32 size: (Be: d p);
+			if (Is: d p + 4 'IDAT')
+				call Mem.Copy: file + o data + p + 8 size;
+				o++ size;
+			;;
+			elif (Is: d p + 4 'fdAT')
+				call Mem.Copy: file + o data + p + 12 size - 4;
+				o++ size - 4;
+			;;
+			p++ size + 12;
+		;;
+		call PutBe: (file as u8[most]) start o - start - 8;
+		call Text: (file as u8[most]) start + 4 'IDAT';
+		call PutBe: (file as u8[most]) o (Crc32.Of: file + start + 4 o - start - 4);
+		o++ 4;
+		call PutBe: (file as u8[most]) o 0;
+		call Text: (file as u8[most]) o + 4 'IEND';
+		call PutBe: (file as u8[most]) o + 8 0xAE426082;
+		call Draw: (Img.DecodePng: file o + 12) blend is 1;
+	[end]
+
+	# ---- the canvas
+
+	# what the last frame leaves
+	[Dispose]
+		if dispose is 0 return;
+		ptr<u32> px: image.pixels;
+		while u32 y: 0; y < fh and fy + y < h; y++;
+			while u32 x: 0; x < fw and fx + x < w; x++;
+				u32 at_: (fy + y) * w + fx + x;
+				px:at_ is 0;
+				if dispose is 2
+					px:at_ is saved:at_;
+				;;
+			;;
+		;;
+	[end]
+
+	# a frame's picture (freed here) put where it goes, over what's there or in place of it
+	[Draw: ptr<ImgImage> part: 0; bln over: false;]
+		if part is 0
+			throw 'a frame: ' Img.error;
+		;;
+		fw is part.w as u32;
+		fh is part.h as u32;
+		if dispose is 2
+			# (the first frame has nothing before it but a clear canvas)
+			if saved is 0
+				saved is new u32[w * h];
+				if saved is 0
+					call Img.Free: part;
+					throw 'out of memory';
+				;;
+			;;
+			call Mem.Copy: saved as ptr<u8> image.pixels as ptr<u8> w * h * 4;
+		;;
+		ptr<u32> px: image.pixels;
+		ptr<u32> src: part.pixels;
+		while u32 y: 0; y < fh and fy + y < h; y++;
+			while u32 x: 0; x < fw and fx + x < w; x++;
+				u32 s: src:(y * fw + x);
+				u32 at_: (fy + y) * w + fx + x;
+				if over
+					s is (Over: s px:at_);
+				;;
+				px:at_ is s;
+			;;
+		;;
+		call Img.Free: part;
+		more is true;
+	[end]
+
+	# s over d, both with alpha of their own, not multiplied in
+	[Over: u32 s: 0; u32 d: 0; : u32]
+		u32 sa: s >> 24;
+		u32 da: d >> 24;
+		if sa is 255 or da is 0 return s;
+		if sa is 0 return d;
+		# (in 255ths of 255ths: the color is what of each shows, over what of both does)
+		u32 rest: da * (255 - sa);
+		u32 all: sa * 255 + rest;
+		u32 r: (((s >> 16) & 255) * sa * 255 + ((d >> 16) & 255) * rest + all / 2) / all;
+		u32 g: (((s >> 8) & 255) * sa * 255 + ((d >> 8) & 255) * rest + all / 2) / all;
+		u32 b: ((s & 255) * sa * 255 + (d & 255) * rest + all / 2) / all;
+	[end: (((all + 127) / 255) << 24) | (r << 16) | (g << 8) | b]
+
+	[Room: u32 n: 0;]
+		if file is not 0
+			free file;
+		;;
+		file is new u8[n];
+		if file is 0
+			throw 'out of memory';
+		;;
+	[end]
+
+	[Is: u8 d[]; u32 at_: 0; str name; : bln]
+		while u32 k: 0; k < 4; k++;
+			if d:(at_ + k) is not name:k return false;
+		;;
+	[end: true]
+
+	[Text: u8 d[]; u32 at_: 0; str name;]
+		while u32 k: 0; k < 4; k++;
+			d:(at_ + k) is name:k as u8;
+		;;
+	[end]
+
+	[Le16: u8 d[]; u32 at_: 0; : u32]
+	[end: d:at_ | ((d:(at_ + 1) as u32) << 8)]
+
+	[Le24: u8 d[]; u32 at_: 0; : u32]
+	[end: (Le16: d at_) | ((d:(at_ + 2) as u32) << 16)]
+
+	[Le: u8 d[]; u32 at_: 0; : u32]
+	[end: (Le24: d at_) | ((d:(at_ + 3) as u32) << 24)]
+
+	[Be: u8 d[]; u32 at_: 0; : u32]
+	[end: ((d:at_ as u32) << 24) | ((d:(at_ + 1) as u32) << 16) | ((d:(at_ + 2) as u32) << 8) | d:(at_ + 3)]
+
+	[PutBe: u8 d[]; u32 at_: 0; u32 v: 0;]
+		d:at_ is (v >> 24) as u8;
+		d:(at_ + 1) is ((v >> 16) & 255) as u8;
+		d:(at_ + 2) is ((v >> 8) & 255) as u8;
+		d:(at_ + 3) is (v & 255) as u8;
+	[end]
+
+	[PutLe: u8 d[]; u32 at_: 0; u32 v: 0;]
+		d:at_ is (v & 255) as u8;
+		d:(at_ + 1) is ((v >> 8) & 255) as u8;
+		d:(at_ + 2) is ((v >> 16) & 255) as u8;
+		d:(at_ + 3) is (v >> 24) as u8;
+	[end]
+}

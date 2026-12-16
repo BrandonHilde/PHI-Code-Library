@@ -1,0 +1,103 @@
+# imagelib's smaller formats and animations, every day: PNM, QOI, TGA, ICO, animated PNG and animated
+# WebP, small files of every kind (formatcases.phi, made by tools/image/check_formats.py, which also
+# checks bigger ones), each frame's pixels and time by CRC-32 against what other decoders make of them;
+# then each changed at random (a fixed seed), which must end in a picture or a reason.
+use imagelib;
+use formatcases;
+use memory.mem;
+use data.crc32;
+
+phi.TestFormats:Library
+{
+	u32 seed: 0x13579BD;
+
+	[SuiteMain]
+		call ImageLib.Start;
+		int right: 0;
+		int n: ImgFormatCases.names.len;
+		while int i: 0; i < n; i++;
+			ptr<u8> data: (addr ImgFormatCases.data) + ImgFormatCases.starts:i;
+			u32 size: ImgFormatCases.starts:(i + 1) - ImgFormatCases.starts:i;
+			int frames: 0;
+			u32 crc: 0;
+			ptr<ImgAnimation> a: (Img.OpenAnimation: data size);
+			if a is 0
+				log ImgFormatCases.names:i ': ' Img.error '\n';
+				continue;
+			;;
+			while true
+				frames++;
+				call crc is Frame: a crc;
+				if not (Img.NextFrame: a)
+					break;
+				;;
+			;;
+			call Img.CloseAnimation: a;
+			if frames is ImgFormatCases.frames:i and crc is ImgFormatCases.crcs:i
+				right++;
+			;;
+			else
+				log ImgFormatCases.names:i ': ' frames ' frames, not ' ImgFormatCases.frames:i ', or their pixels are wrong\n';
+			;;
+		;;
+		log right ' of ' n ' files read as other decoders read them\n';
+		# a still image's decoder gives an animation's first frame too
+		int shown: 0;
+		int refused: 0;
+		while int i: 0; i < n; i++;
+			ptr<u8> data: (addr ImgFormatCases.data) + ImgFormatCases.starts:i;
+			u32 size: ImgFormatCases.starts:(i + 1) - ImgFormatCases.starts:i;
+			ptr<u8> work: new u8[size];
+			while int k: 0; k < 20; k++;
+				call Mem.Copy: work data size;
+				u32 length: size;
+				if k % 5 is 4
+					length is 1 + (Next) % size;
+				;;
+				else
+					while int j: 0; j <= k % 4; j++;
+						u32 span: size;
+						if (k & 1) is 0 and span > 64
+							span is 64;
+						;;
+						work:((Next) % span) is ((Next) & 255) as u8;
+					;;
+				;;
+				ptr<ImgAnimation> a: (Img.OpenAnimation: work length);
+				if a is 0
+					refused++;
+					if Img.error.len is 0
+						log 'refused with no reason\n';
+					;;
+					continue;
+				;;
+				shown++;
+				int frames: 0;
+				while frames < 50 and (Img.NextFrame: a)
+					frames++;
+				;;
+				call Img.CloseAnimation: a;
+			;;
+			free work;
+		;;
+		log 'changed at random: ' shown ' shown, ' refused ' refused\n';
+	[end]
+
+	# a frame's pixels (what's under full transparency as 0) and its time, added to a CRC
+	[Frame: ptr<ImgAnimation> a: 0; u32 crc: 0; : u32]
+		int count: a.frame.w * a.frame.h;
+		while int i: 0; i < count; i++;
+			u32 v: a.frame.pixels:i;
+			if (v >> 24) is 0
+				v is 0;
+			;;
+			call crc is Crc32.Add: crc (addr v) as ptr<u8> 4;
+		;;
+		u32 t: a.delay;
+		call crc is Crc32.Add: crc (addr t) as ptr<u8> 4;
+	[end: crc]
+
+	[Next: : u32]
+		seed is seed * 1664525 + 1013904223;
+	[end: seed >> 8]
+}

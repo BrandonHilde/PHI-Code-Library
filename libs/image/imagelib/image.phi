@@ -42,7 +42,8 @@ struct.ImgAnimation
 	ptr<ImgImage> frame;    # the frame now
 	u32 delay;              # how long the file says to show it, in milliseconds (browsers show 10 or less as 100)
 	u32 index;              # which frame it is, from 0
-	ptr<ImgGif> gif;        # what's reading it; 0 for a still image
+	ptr<ImgGif> gif;        # what's reading it: a GIF's, or
+	ptr<ImgFrames> frames;  # an animated PNG's or WebP's; both 0 for a still image
 }
 
 phi.Img:Library
@@ -53,6 +54,10 @@ phi.Img:Library
 	const int JPEG: 3;
 	const int GIF: 4;
 	const int WEBP: 5;
+	const int PNM: 6;           # PBM, PGM, PPM and PAM
+	const int QOI: 7;
+	const int TGA: 8;
+	const int ICO: 9;           # and CUR
 
 	# the ways of scaling, for Scale
 	const int NEAREST: 0;
@@ -69,8 +74,7 @@ phi.Img:Library
 	u32 orientation;    # the last image's EXIF orientation, 1 to 8 (1: as stored, or none)
 	bln ignore_orientation;     # true: leave the pixels as stored, whatever the orientation says
 
-	# which format the bytes are in, from their first few: Img.BMP, Img.PNG, Img.JPEG, Img.GIF, or
-	# Img.UNKNOWN
+	# which format the bytes are in, from their first few: Img.BMP, Img.PNG and the rest, or Img.UNKNOWN
 	[Format: ptr<u8> data: 0; u32 length: 0; : int]
 		if data is not 0 and length >= 2 and data:0 is 'B' and data:1 is 'M'
 			return BMP;
@@ -87,6 +91,18 @@ phi.Img:Library
 		if data is not 0 and length >= 12 and data:0 is 'R' and data:1 is 'I' and data:2 is 'F' and data:3 is 'F' and data:8 is 'W' and data:9 is 'E' and data:10 is 'B' and data:11 is 'P'
 			return WEBP;
 		;;
+		if data is 0 or length < 8 return UNKNOWN;
+		if data:0 is 'P' and data:1 >= '1' and data:1 <= '7' and (data:2 is 32 or (data:2 >= 9 and data:2 <= 13) or data:2 is '#')
+			return PNM;
+		;;
+		if length >= 14 and data:0 is 'q' and data:1 is 'o' and data:2 is 'i' and data:3 is 'f'
+			return QOI;
+		;;
+		# (the last two have no mark of their own, only numbers that must make sense)
+		if length > 0x7FFFFFFF return UNKNOWN;
+		ImgSimple s;
+		if (s.IsIco: (data as u8[length])) return ICO;
+		if (s.IsTga: (data as u8[length])) return TGA;
 	[end: UNKNOWN]
 
 	# an image in any format imagelib reads; 0 if it can't be read, with the reason in error
@@ -107,9 +123,61 @@ phi.Img:Library
 			is WEBP
 				return (DecodeWebp: data length);
 			;;
+			is PNM QOI TGA ICO
+				return (DecodeSimple: data length (Format: data length));
+			;;
 		;;
 		error is 'not an image format imagelib reads';
 	[end: 0]
+
+	# a PNM, QOI, TGA or ICO file (format says which: Format's answer); 0 if it can't be read, with the
+	# reason in error
+	[DecodeSimple: ptr<u8> data: 0; u32 length: 0; int format: 0; : ptr<ImgImage>]
+		error is '';
+		orientation is 1;
+		if data is 0 or length is 0 or length > 0x7FFFFFFF
+			error is 'no data was given, or more than 2 GB';
+			return 0;
+		;;
+		ptr<ImgSimple> d: new ImgSimple;
+		if d is 0
+			error is 'out of memory';
+			return 0;
+		;;
+		d.image is 0;
+		d.made is 0;
+		d.limit is (Limit);
+		if call ReadSimple: d data length format throws err
+			call Failed: err.kind err.text err.message;
+			call Free: d.image;
+			d.image is 0;
+		;;
+		ptr<ImgImage> image: d.image;
+		if d.made is not 0
+			free d.made;
+		;;
+		free d;
+	[end: image]
+
+	[ReadSimple: ptr<ImgSimple> d: 0; ptr<u8> data: 0; u32 length: 0; int format: 0;]
+		when format
+			is PNM
+				call d.Pnm: (data as u8[length]);
+			;;
+			is QOI
+				call d.Qoi: (data as u8[length]);
+			;;
+			is TGA
+				call d.Tga: (data as u8[length]);
+			;;
+			is ICO
+				call d.Ico: data (data as u8[length]);
+			;;
+			else
+				throw 'not an image format imagelib reads';
+			;;
+		;;
+	[end]
 
 	# a BMP file; 0 if it can't be read, with the reason in error
 	[DecodeBmp: ptr<u8> data: 0; u32 length: 0; : ptr<ImgImage>]
@@ -314,6 +382,14 @@ phi.Img:Library
 		if (Format: data length) is GIF
 			return (OpenGifAnimation: data length);
 		;;
+		int kind: (Animated: data length);
+		if kind is not UNKNOWN
+			ptr<ImgAnimation> moving: (OpenFrames: data length kind is WEBP);
+			if moving is not 0
+				return moving;
+			;;
+			# (an animation that can't be read may have a picture that can)
+		;;
 		ptr<ImgAnimation> a: new ImgAnimation;
 		if a is 0
 			error is 'out of memory';
@@ -328,6 +404,79 @@ phi.Img:Library
 		a.w is a.frame.w;
 		a.h is a.frame.h;
 	[end: a]
+
+	# Img.PNG or Img.WEBP, if the bytes are an animated one's; or Img.UNKNOWN
+	[Animated: ptr<u8> data: 0; u32 length: 0; : int]
+		int kind: (Format: data length);
+		if kind is WEBP and length >= 30 and data:12 is 'V' and data:13 is 'P' and data:14 is '8' and data:15 is 'X' and (data:20 & 2) is not 0
+			return WEBP;
+		;;
+		if kind is not PNG or length < 45 return UNKNOWN;
+		# (an acTL, before the image data)
+		u32 p: 8;
+		while p < length and length - p >= 12
+			u32 size: ((data:p as u32) << 24) | ((data:(p + 1) as u32) << 16) | ((data:(p + 2) as u32) << 8) | data:(p + 3);
+			if size > length - p - 12 return UNKNOWN;
+			if data:(p + 4) is 'a' and data:(p + 5) is 'c' and data:(p + 6) is 'T' and data:(p + 7) is 'L' and p >= 33
+				return PNG;
+			;;
+			if data:(p + 4) is 'I' and data:(p + 5) is 'D' and data:(p + 6) is 'A' return UNKNOWN;
+			p++ 12 + size;
+		;;
+	[end: UNKNOWN]
+
+	# an animated PNG or WebP, with its first frame drawn; 0 if it can't be read, with the reason in error
+	[OpenFrames: ptr<u8> data: 0; u32 length: 0; bln webp: false; : ptr<ImgAnimation>]
+		error is '';
+		orientation is 1;
+		ptr<ImgAnimation> a: new ImgAnimation;
+		ptr<ImgFrames> d: new ImgFrames;
+		if a is 0 or d is 0
+			if a is not 0
+				free a;
+			;;
+			if d is not 0
+				free d;
+			;;
+			error is 'out of memory';
+			return 0;
+		;;
+		call Mem.Fill: a as ptr<u8> 0 sizeof ImgAnimation;
+		call Mem.Fill: d as ptr<u8> 0 sizeof ImgFrames;
+		if call d.Open: data length (Limit) webp throws err
+			call Failed: err.kind err.text err.message;
+			d.ended is true;
+		;;
+		elif call d.Next throws err
+			call Failed: err.kind err.text err.message;
+			d.more is false;
+		;;
+		if not d.more
+			if error.len is 0
+				error is 'an animation with no frames';
+			;;
+			call DoneFrames: d;
+			free a;
+			return 0;
+		;;
+		a.frames is d;
+		a.frame is d.image;
+		a.loops is d.loops;
+		a.delay is d.delay;
+		a.w is a.frame.w;
+		a.h is a.frame.h;
+	[end: a]
+
+	[DoneFrames: ptr<ImgFrames> d: 0;]
+		call Free: d.image;
+		if d.file is not 0
+			free d.file;
+		;;
+		if d.saved is not 0
+			free d.saved;
+		;;
+		free d;
+	[end]
 
 	# a GIF file as an animation, whatever its first bytes say; 0 if it can't be read, with the
 	# reason in error
@@ -354,6 +503,22 @@ phi.Img:Library
 	# reason in error, if it's damage that ends it, or '' at its end)
 	[NextFrame: ptr<ImgAnimation> a: 0; : bln]
 		error is '';
+		if a is not 0 and a.frames is not 0
+			ptr<ImgFrames> f: a.frames;
+			if call f.Next throws err
+				call Failed: err.kind err.text err.message;
+				f.ended is true;
+				return false;
+			;;
+			error is '';
+			a.loops is f.loops;
+			if not f.more
+				return false;
+			;;
+			a.delay is f.delay;
+			a.index++;
+			return true;
+		;;
 		if a is 0 or a.gif is 0
 			return false;
 		;;
@@ -376,6 +541,9 @@ phi.Img:Library
 		if a is 0 return;
 		if a.gif is not 0
 			call DoneGif: a.gif;
+		;;
+		elif a.frames is not 0
+			call DoneFrames: a.frames;
 		;;
 		else
 			call Free: a.frame;

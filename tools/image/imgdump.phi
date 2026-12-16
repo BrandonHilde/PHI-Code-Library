@@ -1,0 +1,60 @@
+# Image files as imagelib reads them, for tools/image/check_formats.py: for each file named on the
+# command line, a line "FILE format F loops N", then for each frame "frame W H DELAY" and its pixels written to
+# FILE.N.raw (0xAARRGGBB, little-endian); or "FILE refused: why".
+use imagelib;
+use user.wholefile;
+
+phi.ImgDump:Program
+{
+	str args: '';
+	args is (OS.Arguments);
+	call ImageLib.Start;
+	Img.max_pixels is 256 * 1024 * 1024;
+	int i: 0;
+	while args:i is not 0
+		str name: '';
+		while args:i is ' '
+			i++;
+		;;
+		while args:i is not 0 and args:i is not ' '
+			name++ args:i as chr;
+			i++;
+		;;
+		if name.len > 0
+			call One: name;
+		;;
+	;;
+
+	[One: str name;]
+		int size: (WholeFile.Size: name);
+		if size < 0
+			log name ' refused: no file\n';
+			return;
+		;;
+		ptr<u8> data: new u8[size + 1];
+		int got: (OS.ReadFile: name data size);
+		int t0: (OS.GetTicks);
+		ptr<ImgAnimation> a: (Img.OpenAnimation: data got as u32);
+		if a is 0
+			log name ' refused: ' Img.error '\n';
+			free data;
+			return;
+		;;
+		log name ' format ' (Img.Format: data got as u32) ' loops ' a.loops '\n';
+		int n: 0;
+		while n < 400
+			log 'frame ' a.frame.w ' ' a.frame.h ' ' a.delay '\n';
+			int wrote: (OS.WriteFile: (name '.' n '.raw') a.frame.pixels as ptr<u8> a.frame.w * a.frame.h * 4);
+			n++;
+			if not (Img.NextFrame: a)
+				break;
+			;;
+		;;
+		if Img.error.len > 0
+			log 'ended: ' Img.error '\n';
+		;;
+		log 'took ' (OS.GetTicks) - t0 '\n';
+		call Img.CloseAnimation: a;
+		free data;
+	[end]
+}

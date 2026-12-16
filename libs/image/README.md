@@ -2,7 +2,8 @@
 
 Image files in, pixels out. Whatever the file, the pixels are 32-bit `0xAARRGGBB` with straight (not
 premultiplied) alpha, a row at a time from the top. It reads BMP, PNG, JPEG (baseline and progressive), GIF
-(animations too) and WebP (lossless and lossy, with alpha), scales images as Pillow does
+(animations too), WebP (lossless and lossy, with alpha, animations too), animated PNG, PNM (PBM, PGM,
+PPM and PAM), QOI, TGA and ICO (and CUR), scales images as Pillow does
 ([plan.md](../../plan.md#phase-3-image-library)), and writes PNG files. It uses [corelib](../core), so a program using it
 has `corelib.philib` beside `imagelib.philib`.
 
@@ -24,7 +25,8 @@ call Img.Free: image;
 These names are the API. Everything else the library declares (`ImgBmp`, `ImgBmpTables`, `ImgPng`,
 `ImgPngTables`, `ImgJpeg`, `ImgJpegTables`, `ImgGif`, `ImgScaler`, `ImgAnimation`'s `gif`, and `Img`'s
 `New`, `Limit`, `Done`, `DonePng`, `DoneJpeg`, `OpenGif`, `DoneGif`, `Failed`, `Turned`, `Orient`, `Flip`,
-`Turn`, `ExifOrientation`, `Tiff16`, `Tiff32`, `ScaleWith` and `Copy`) is how it works, and may change.
+`Turn`, `ExifOrientation`, `Tiff16`, `Tiff32`, `ScaleWith`, `Copy`,
+`DecodeSimple`, `ReadSimple`, `Animated`, `OpenFrames` and `DoneFrames`, and the structs `ImgSimple` and `ImgFrames`) is how it works, and may change.
 
 | Name | What it is |
 |---|---|
@@ -40,7 +42,7 @@ These names are the API. Everything else the library declares (`ImgBmp`, `ImgBmp
 | `Img.OpenGifAnimation: data length` → | The same, as a GIF whatever its first bytes say |
 | `Img.NextFrame: animation` → | Draws the next frame into `animation.frame`: true, or false when there are no more (`Img.error` says why if damage ends it, and is `''` at its end) |
 | `Img.CloseAnimation: animation` | Gives back an animation's memory, its frame too (0 does nothing) |
-| `Img.Format: data length` → | Which format the bytes are in, from their first few: `Img.BMP`, `Img.PNG`, `Img.JPEG`, `Img.GIF`, or `Img.UNKNOWN` |
+| `Img.Format: data length` → | Which format the bytes are in, from their first few: `Img.BMP`, `Img.PNG`, `Img.JPEG`, `Img.GIF`, `Img.WEBP`, `Img.PNM`, `Img.QOI`, `Img.TGA`, `Img.ICO`, or `Img.UNKNOWN` |
 | `Img.Scale: image new_w new_h how` → | A new image, `image` scaled to `new_w` by `new_h`, as Pillow's `Image.resize` scales it; `how` is `Img.BILINEAR` (the default) or `Img.NEAREST`. The old image is left as it was. 0 with the reason in `Img.error` if it can't be (the new size counts against `max_pixels`) |
 | `Img.EncodePng: image level size_out` → | The image as a PNG file: its bytes on the heap (the caller frees them), their count in `size_out`; 0 with the reason in `Img.error` if it can't be. `level` is corelib's deflate's, 0 to 9 (6 if it's neither). [Writing PNG](#writing-png) says which kind of PNG it makes |
 | `Img.Free: image` | Gives back an image's memory (0 does nothing) |
@@ -123,7 +125,7 @@ when the data ends.
 **Refused** is what libpng refuses: what PNG doesn't have (color types, bit depths, methods, filter types),
 chunks whose names aren't letters, a missing or doubled PLTE in a palette image, an IDAT whose CRC is wrong,
 unknown critical chunks before the image data (such as Apple's `CgBI`), image data that's damaged, and a file
-with no IDAT. **Not done:** APNG's other frames.
+with no IDAT. `Img.DecodePng` gives an animated PNG's own still picture; `Img.OpenAnimation` its frames.
 
 ## JPEG
 
@@ -245,14 +247,40 @@ and gives **libwebp's pixels exactly**, for each:
   filters; then RGB as libwebp makes it, with its "fancy" chroma upsampling and its YUV to RGB, which the
   RFC leaves to the decoder. Its alpha (ALPH) raw or packed losslessly, with each filter.
 - **The container:** a simple file, or an extended one (VP8X), whose ICC profile, EXIF and XMP are
-  passed over. Of an animation, the first frame is read, placed on its canvas.
+  passed over. Of an animation, the first frame is read, placed on its canvas (`Img.OpenAnimation`
+  gives them all).
 
 The lossy decoder's fixed tables (about 3,000 probabilities and quantizer steps) are in
 `imagelib/vp8tables.phi`, made by `tools/image/vp8_tables.py` from libwebp's own library and checked
 there against values RFC 6386 gives, rather than typed in.
 
-Not done: animation beyond its first frame (for `Img.OpenAnimation`), and the alpha-plane dithering
-libwebp only does when asked.
+Not done: the alpha-plane dithering libwebp only does when asked.
+
+## Animated PNG and WebP
+
+`Img.OpenAnimation` draws each frame on a canvas the size of the image, over what's there or in place of
+it, and leaves behind what the file says: the frame, nothing, or (APNG's) what was there before
+(`imagelib/frames.phi`). Each frame is put in a small file of its own and read by the still decoder, so
+everything they read works in an animation. An APNG whose first picture is only for programs that don't
+animate leaves it out. One that can't be read as an animation is read as a still image.
+
+## PNM, QOI, TGA and ICO
+
+`imagelib/simple.phi` has the small ones:
+
+- **PNM:** P1 to P6, as text or bytes, with any largest sample to 65535 (scaled to 255, rounded), and
+  PAM's gray, RGB and either with alpha.
+- **QOI:** all of it.
+- **TGA:** RGB (15, 16, 24 and 32 bits), gray (with alpha too) and palettes, packed or not, from any corner.
+  A 32-bit image whose alpha is 0 everywhere is shown opaque: its maker left it out. TGA has no mark of
+  its own, so a file is one only if every number in its header is one TGA has.
+- **ICO and CUR:** the biggest picture, and of those the one with the most colors: PNG, or a bitmap of 1
+  to 32 bits with its mask (or its own alpha, if any of it isn't 0).
+
+`tools/image/check_formats.py` checks 53 files made with every variation, every pixel of every frame,
+against Pillow 11.1, ffmpeg (QOI, and APNG's half see-through frames, which Pillow mixes wrongly) or the
+pixels they were made from: all exact, but for those frames, within 2. 1,325 files damaged at random come
+back without a crash.
 
 ## Writing PNG## Writing PNG
 
@@ -341,6 +369,7 @@ copy of libjpeg-turbo is asked instead. Pillow is counted too.
 | `release_jpeg` | The same on the release cases: more sizes, good files cut short, and files with bytes changed |
 | `test_jpeg_fuzz`, `release_jpeg_fuzz` | The crash fuzzer, in `fuzz_jpeg.phi`: a short run every day (2,000 random changes, one file's header bytes, a little noise), and the full run for release. The full run: 100,000 random changes to good files, every value of each of the first 200 bytes of six, troublesome numbers in every 16-bit field of the first 400 bytes, and 30,000 good headers followed by noise, so that random coefficients reach the IDCT (the 64-bit path too). All must come back, with an image within the limit or a reason. Its limit is 2048 by 2048, so that no image is refused for memory in 32 bits and read in 64 |
 | `test_encode` | The PNG writer: eight made images, one of each kind it chooses (palettes of 1, 2, 4 and 8 bits, with and without `tRNS`, RGB, RGBA, stored), each written and read back by the decoder with every pixel the same. Given a folder it writes them out, for `tools/image/check_png_writer.py` |
+| `test_formats` | PNM, QOI, TGA, ICO, animated PNG and animated WebP: 53 small files (`formatcases.phi`), each frame's pixels and time by CRC-32, then 1,060 damaged ones |
 | `test_webp` | WebP against libwebp, on the cases in [tests/webp](tests/webp) (`cases.txt` lists them, made by `tools/image/make_webp_tests.py` with libwebp through ImageMagick): lossless with every transform libwebp chooses and palettes of 2 to 200 colors; lossy at qualities 5 to 100, odd sizes, the simple and normal filter at several strengths and sharpnesses, 1 and 4 segments, 2 to 8 partitions, every encoder method, and alpha packed each way; each must be libwebp's pixels exactly (by CRC-32). And files cut short and changed, which must come back without a crash |
 | `test_image` | The API: finding the format, the limit, the reasons, freeing, and `BlendRow` against values worked out in Python |
 | `tests/use/test_imagelib` | The compiled `imagelib.philib` on its own, with corelib reached through it (its reader for BMP, its inflate for PNG, and its bit reader for JPEG) |

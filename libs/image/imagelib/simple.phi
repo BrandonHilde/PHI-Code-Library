@@ -1,0 +1,544 @@
+# The small formats, each simple enough for a page of its own here: PNM (PBM, PGM, PPM and PAM: what
+# scripts and old tools write), QOI, TGA, and Windows's ICO and CUR.
+#
+# Every byte is read through an array, whose indexes are checked, so a file that's damaged or cut short
+# is refused, not read past; and the size is checked against the limit before memory's taken for it.
+
+use memory.mem;
+use corelib;
+use imagelib.image;
+
+struct.ImgSimple
+{
+	ptr<ImgImage> image;        # what's been made so far, for Img to free if this fails
+	ptr<u8> made;               # an icon's picture put in a file of its own; Img frees it
+	u32 limit;
+	u32 pos;
+
+	# a new image, its size checked
+	[Make: u32 w: 0; u32 h: 0;]
+		if w is 0 or h is 0
+			throw 'a width or height of 0';
+		;;
+		if (w as u64) * (h as u64) > limit as u64
+			throw w ' by ' h ' is more than the limit of ' limit ' pixels';
+		;;
+		image is (Img.New: w h);
+	[end]
+
+	# ---- PNM: 'P' and a digit, then numbers as text, then the samples, as text (P1 to P3) or bytes
+	# (P4 to P6); P7 (PAM) names its numbers. Samples other than 0 to 255 are scaled to it, rounded.
+
+	[Pnm: u8 d[];]
+		u32 n: d.len as u32;
+		u32 kind: d:1 - '0';
+		pos is 2;
+		u32 w: 0;
+		u32 h: 0;
+		u32 top: 1;
+		u32 depth: 1;
+		bln alpha: false;
+		if kind is 7
+			bln over: false;
+			while not over
+				str word: (Word: d);
+				if word is 'ENDHDR'
+					over is true;
+				;;
+				elif word is 'WIDTH'
+					w is (Number: d);
+				;;
+				elif word is 'HEIGHT'
+					h is (Number: d);
+				;;
+				elif word is 'DEPTH'
+					depth is (Number: d);
+				;;
+				elif word is 'MAXVAL'
+					top is (Number: d);
+				;;
+				elif word is 'TUPLTYPE'
+					str type: (Word: d);
+				;;
+				else
+					throw 'a PAM header line imagelib doesn't know';
+				;;
+			;;
+			# (the header ends with its line)
+			while d:pos is not 10
+				pos++;
+			;;
+			pos++;
+			if depth < 1 or depth > 4
+				throw 'a PAM image of ' depth ' samples a pixel';
+			;;
+			alpha is (depth is 2 or depth is 4);
+		;;
+		else
+			w is (Number: d);
+			h is (Number: d);
+			if kind is not 1 and kind is not 4
+				top is (Number: d);
+			;;
+			if kind is 3 or kind is 6
+				depth is 3;
+			;;
+			if kind >= 4
+				pos++;                  # (one space or newline, then the bytes)
+			;;
+		;;
+		if top is 0 or top > 65535
+			throw 'a largest sample of ' top;
+		;;
+		call Make: w h;
+		u32 count: w * h;
+		ptr<u32> px: image.pixels;
+		if kind is 4
+			u32 stride: (w + 7) / 8;
+			while u32 y: 0; y < h; y++;
+				while u32 x: 0; x < w; x++;
+					u32 bit: (d:(pos + x / 8) >> (7 - (x & 7))) & 1;
+					px:(y * w + x) is 0xFF000000 | ((1 - bit) * 0xFFFFFF);
+				;;
+				pos++ stride;
+			;;
+			return;
+		;;
+		if kind is 1
+			# (the digits needn't have spaces between them)
+			while u32 i: 0; i < count; i++;
+				call Space: d;
+				u32 c: d:pos;
+				pos++;
+				if c is not '0' and c is not '1'
+					throw 'a bit that isn't 0 or 1';
+				;;
+				px:i is 0xFF000000;
+				if c is '0'
+					px:i is 0xFFFFFFFF;
+				;;
+			;;
+			return;
+		;;
+		u32 wide: 1;
+		if top > 255
+			wide is 2;
+		;;
+		u32 s[4];
+		while u32 i: 0; i < count; i++;
+			while u32 k: 0; k < depth; k++;
+				u32 v: 0;
+				if kind < 4
+					v is (Number: d);
+				;;
+				elif wide is 1
+					v is d:pos;
+					pos++;
+				;;
+				else
+					v is ((d:pos as u32) << 8) | d:(pos + 1);
+					pos++ 2;
+				;;
+				if v > top
+					v is top;
+				;;
+				s:k is (v * 255 + top / 2) / top;
+			;;
+			u32 a: 255;
+			if alpha
+				a is s:(depth - 1);
+			;;
+			if depth >= 3
+				px:i is (a << 24) | (s:0 << 16) | (s:1 << 8) | s:2;
+			;;
+			else
+				px:i is (a << 24) | (s:0 * 0x010101);
+			;;
+		;;
+	[end]
+
+	# past spaces, and comments: # to the line's end
+	[Space: u8 d[];]
+		while pos < d.len as u32
+			u32 c: d:pos;
+			if c is '#'
+				while pos < d.len as u32 and d:pos is not 10
+					pos++;
+				;;
+			;;
+			elif c is not 32 and (c < 9 or c > 13)
+				return;
+			;;
+			pos++;
+		;;
+	[end]
+
+	[Number: u8 d[]; : u32]
+		call Space: d;
+		u32 v: 0;
+		u32 digits: 0;
+		while pos < d.len as u32 and d:pos >= '0' and d:pos <= '9'
+			v is v * 10 + d:pos - '0';
+			pos++;
+			digits++;
+			if digits > 9
+				throw 'a number too big';
+			;;
+		;;
+		if digits is 0
+			throw 'a number is missing';
+		;;
+	[end: v]
+
+	[Word: u8 d[]; : str]
+		call Space: d;
+		str word: '';
+		while d:pos > 32 and word.len < 24
+			word++ d:pos as chr;
+			pos++;
+		;;
+	[end: word]
+
+	# ---- QOI (qoiformat.org): each pixel is the one before again, one seen lately, a small step from
+	# the one before, or itself
+
+	[Qoi: u8 d[];]
+		u32 w: (Be: d 4);
+		u32 h: (Be: d 8);
+		if d:12 is not 3 and d:12 is not 4
+			throw 'a QOI image of ' d:12 ' channels';
+		;;
+		call Make: w h;
+		u32 count: w * h;
+		ptr<u32> px: image.pixels;
+		u32 seen[64];
+		while int i: 0; i < 64; i++;
+			seen:i is 0;
+		;;
+		u32 r: 0;
+		u32 g: 0;
+		u32 b: 0;
+		u32 a: 255;
+		u32 run: 0;
+		pos is 14;
+		while u32 i: 0; i < count; i++;
+			if run > 0
+				run--;
+			;;
+			else
+				u32 c: d:pos;
+				pos++;
+				if c is 0xFE
+					r is d:pos;
+					g is d:(pos + 1);
+					b is d:(pos + 2);
+					pos++ 3;
+				;;
+				elif c is 0xFF
+					r is d:pos;
+					g is d:(pos + 1);
+					b is d:(pos + 2);
+					a is d:(pos + 3);
+					pos++ 4;
+				;;
+				elif c < 0x40
+					u32 v: seen:c;
+					a is v >> 24;
+					r is (v >> 16) & 255;
+					g is (v >> 8) & 255;
+					b is v & 255;
+				;;
+				elif c < 0x80
+					r is (r + ((c >> 4) & 3) - 2) & 255;
+					g is (g + ((c >> 2) & 3) - 2) & 255;
+					b is (b + (c & 3) - 2) & 255;
+				;;
+				elif c < 0xC0
+					u32 e: d:pos;
+					pos++;
+					u32 dg: (c & 63) - 32;
+					g is (g + dg) & 255;
+					r is (r + dg + (e >> 4) - 8) & 255;
+					b is (b + dg + (e & 15) - 8) & 255;
+				;;
+				else
+					run is c & 63;
+				;;
+				seen:((r * 3 + g * 5 + b * 7 + a * 11) & 63) is (a << 24) | (r << 16) | (g << 8) | b;
+			;;
+			px:i is (a << 24) | (r << 16) | (g << 8) | b;
+		;;
+	[end]
+
+	[Be: u8 d[]; u32 at_: 0; : u32]
+	[end: ((d:at_ as u32) << 24) | ((d:(at_ + 1) as u32) << 16) | ((d:(at_ + 2) as u32) << 8) | d:(at_ + 3)]
+
+	[Le16: u8 d[]; u32 at_: 0; : u32]
+	[end: d:at_ | ((d:(at_ + 1) as u32) << 8)]
+
+	[Le: u8 d[]; u32 at_: 0; : u32]
+	[end: (Le16: d at_) | ((Le16: d at_ + 2) << 16)]
+
+	# ---- TGA: a header of 18 bytes, a palette if it has one, and the pixels, perhaps in runs. Rows go up
+	# from the bottom unless it says otherwise. A 32-bit image whose alpha is 0 all over is one whose
+	# maker left it out, and is opaque.
+
+	[Tga: u8 d[];]
+		u32 type: d:2;
+		u32 map_first: (Le16: d 3);
+		u32 map_count: (Le16: d 5);
+		u32 map_bits: d:7;
+		u32 w: (Le16: d 12);
+		u32 h: (Le16: d 14);
+		u32 bits: d:16;
+		u32 flags: d:17;
+		bln runs: type >= 8;
+		type is type & 7;
+		pos is 18 + d:0;
+		call Make: w h;
+		u32 count: w * h;
+		ptr<u32> px: image.pixels;
+		u32 map_at: pos;
+		u32 map_size: (map_bits + 7) / 8;
+		if d:1 is 1
+			pos++ map_count * map_size;
+		;;
+		u32 size: (bits + 7) / 8;
+		bln any_alpha: false;
+		u32 left: 0;                    # what's left of a run, or of pixels not in one
+		bln same: false;
+		u32 v: 0;
+		while u32 i: 0; i < count; i++;
+			bln fresh: true;
+			if runs
+				if left is 0
+					u32 c: d:pos;
+					pos++;
+					left is (c & 127) + 1;
+					same is c >= 128;
+				;;
+				elif same
+					fresh is false;
+				;;
+				left--;
+			;;
+			if fresh
+				u32 at_: pos;
+				pos++ size;
+				u32 kind: bits;
+				if type is 1
+					u32 k: d:at_;
+					if size is 2
+						k is (Le16: d at_);
+					;;
+					if k < map_first or k - map_first >= map_count
+						throw 'a color its palette doesn't have';
+					;;
+					at_ is map_at + (k - map_first) * map_size;
+					kind is map_bits;
+				;;
+				if type is 3
+					v is (d:at_ * 0x010101) | 0xFF000000;
+					if size is 2
+						v is (v & 0xFFFFFF) | ((d:(at_ + 1) as u32) << 24);
+						if d:(at_ + 1) is not 0
+							any_alpha is true;
+						;;
+					;;
+				;;
+				elif kind is 15 or kind is 16
+					u32 e: (Le16: d at_);
+					u32 r: (e >> 10) & 31;
+					u32 g: (e >> 5) & 31;
+					u32 b: e & 31;
+					v is 0xFF000000 | (((r * 255 + 15) / 31) << 16) | (((g * 255 + 15) / 31) << 8) | ((b * 255 + 15) / 31);
+				;;
+				elif kind is 24
+					v is 0xFF000000 | ((d:(at_ + 2) as u32) << 16) | ((d:(at_ + 1) as u32) << 8) | d:at_;
+				;;
+				else
+					v is (Le: d at_);
+					if (v >> 24) is not 0
+						any_alpha is true;
+					;;
+				;;
+			;;
+			u32 x: i % w;
+			u32 y: i / w;
+			if (flags & 0x20) is 0
+				y is h - 1 - y;
+			;;
+			if (flags & 0x10) is not 0
+				x is w - 1 - x;
+			;;
+			px:(y * w + x) is v;
+		;;
+		bln has_alpha: (type is 3 and size is 2) or (type is 2 and bits is 32) or (type is 1 and map_bits is 32);
+		if has_alpha and not any_alpha
+			while u32 i: 0; i < count; i++;
+				px:i is px:i | 0xFF000000;
+			;;
+		;;
+	[end]
+
+	# whether the bytes are a TGA: it has no mark of its own at the front, so each number in its header
+	# must be one that TGA has
+	[IsTga: u8 d[]; : bln]
+		if d.len < 19 return false;
+		u32 type: d:2;
+		if type is not 1 and type is not 2 and type is not 3 and type is not 9 and type is not 10 and type is not 11 return false;
+		if (Le16: d 12) is 0 or (Le16: d 14) is 0 or (d:17 & 0xC0) is not 0 return false;
+		u32 bits: d:16;
+		u32 alpha: d:17 & 15;
+		if alpha is not 0 and alpha is not 1 and alpha is not 8 return false;
+		type is type & 7;
+		if type is 1
+			if d:1 is not 1 or (Le16: d 5) is 0 return false;
+			if d:7 is not 15 and d:7 is not 16 and d:7 is not 24 and d:7 is not 32 return false;
+			return bits is 8 or bits is 16;
+		;;
+		if d:1 > 1 return false;
+		if d:1 is 0 and ((Le16: d 5) is not 0 or d:7 is not 0) return false;
+		if type is 3 return bits is 8 or bits is 16;
+	[end: bits is 15 or bits is 16 or bits is 24 or bits is 32]
+
+	# ---- ICO and CUR: a list of pictures of different sizes, each a PNG file or a BMP's insides (with
+	# room for a mask, one bit a pixel: 1 is see-through). The biggest is taken, and of those the one
+	# with the most colors.
+
+	[IsIco: u8 d[]; : bln]
+		if d.len < 22 or d:0 is not 0 or d:1 is not 0 or (d:2 is not 1 and d:2 is not 2) or d:3 is not 0 return false;
+		u32 count: (Le16: d 4);
+		if count is 0 or 6 + count * 16 > d.len as u32 return false;
+		# (a cursor's first bytes can be a TGA's too: the first picture must be in the file)
+		u32 size: (Le: d 14);
+		u32 from: (Le: d 18);
+	[end: from >= 6 + count * 16 and from < d.len as u32 and size > 0]
+
+	[Ico: ptr<u8> data: 0; u8 d[];]
+		u32 n: d.len as u32;
+		u32 count: (Le16: d 4);
+		u32 best: 0;
+		u32 best_size: 0;
+		u32 best_bits: 0;
+		while u32 i: 0; i < count; i++;
+			u32 e: 6 + i * 16;
+			u32 from: (Le: d e + 12);
+			u32 size: (Le: d e + 8);
+			if from >= n or size > n - from or size < 40
+				continue;
+			;;
+			# (a width or height of 0 is 256; and what's in the picture itself is surer than the list)
+			u32 w: d:e;
+			u32 h: d:(e + 1);
+			u32 depth: 32;
+			if w is 0
+				w is 256;
+			;;
+			if h is 0
+				h is 256;
+			;;
+			if d:from is not 0x89
+				depth is (Le16: d from + 14);
+			;;
+			if best is 0 or w * h > best_size or (w * h is best_size and depth > best_bits)
+				best is e;
+				best_size is w * h;
+				best_bits is depth;
+			;;
+		;;
+		if best is 0
+			throw 'an icon file with no picture in it';
+		;;
+		u32 from: (Le: d best + 12);
+		u32 size: (Le: d best + 8);
+		if d:from is 0x89
+			image is (Img.DecodePng: data + from size);
+			if image is 0
+				throw 'its PNG: ' Img.error;
+			;;
+			return;
+		;;
+		# the BMP's insides, made a BMP file: a header before them, and the height its own, not twice it
+		u32 head: (Le: d from);
+		if head < 40 or head > 124 or head > size
+			throw 'an icon's picture imagelib doesn't know';
+		;;
+		u32 w: (Le: d from + 4);
+		u32 h: (Le: d from + 8) / 2;
+		u32 bits: (Le16: d from + 14);
+		u32 how: (Le: d from + 16);
+		u32 colors: (Le: d from + 32);
+		if w > 4096 or h > 4096 or w is 0 or h is 0
+			throw 'an icon of ' w ' by ' h;
+		;;
+		if bits <= 8 and (colors is 0 or colors > (1 as u32) << bits)
+			colors is (1 as u32) << bits;
+		;;
+		if bits > 8
+			colors is 0;
+		;;
+		u32 rows_at: head + colors * 4;
+		if how is 3 and head is 40
+			rows_at++ 12;
+		;;
+		u32 stride: ((w * bits + 31) / 32) * 4;
+		if how is not 0 and how is not 3
+			throw 'an icon's picture packed in a way icons don't have';
+		;;
+		if rows_at + stride * h > size
+			throw 'an icon's picture is cut short';
+		;;
+		made is new u8[size + 14];
+		if made is 0
+			throw 'out of memory';
+		;;
+		made:0 is 'B';
+		made:1 is 'M';
+		call Put: (made as u8[size + 14]) 2 size + 14;
+		call Put: (made as u8[size + 14]) 6 0;
+		call Put: (made as u8[size + 14]) 10 rows_at + 14;
+		call Mem.Copy: made + 14 data + from size;
+		call Put: (made as u8[size + 14]) 22 h;
+		image is (Img.DecodeBmp: made size + 14);
+		if image is 0
+			throw 'its picture: ' Img.error;
+		;;
+		ptr<u32> px: image.pixels;
+		if bits is 32
+			# its fourth byte is alpha, if any of them is
+			bln any: false;
+			while u32 i: 0; i < w * h and not any; i++;
+				any is (d:(from + rows_at + i * 4 + 3) is not 0);
+			;;
+			if any
+				while u32 y: 0; y < h; y++;
+					while u32 x: 0; x < w; x++;
+						u32 to_: (h - 1 - y) * w + x;
+						px:to_ is (px:to_ & 0xFFFFFF) | ((d:(from + rows_at + (y * w + x) * 4 + 3) as u32) << 24);
+					;;
+				;;
+				return;
+			;;
+		;;
+		u32 mask_at: rows_at + stride * h;
+		u32 mask_stride: ((w + 31) / 32) * 4;
+		if mask_at + mask_stride * h > size return;
+		while u32 y: 0; y < h; y++;
+			while u32 x: 0; x < w; x++;
+				u32 to_: (h - 1 - y) * w + x;
+				px:to_ is px:to_ | 0xFF000000;
+				if ((d:(from + mask_at + y * mask_stride + x / 8) >> (7 - (x & 7))) & 1) is 1
+					px:to_ is px:to_ & 0xFFFFFF;
+				;;
+			;;
+		;;
+	[end]
+
+	[Put: u8 d[]; u32 at_: 0; u32 v: 0;]
+		d:at_ is (v & 255) as u8;
+		d:(at_ + 1) is ((v >> 8) & 255) as u8;
+		d:(at_ + 2) is ((v >> 16) & 255) as u8;
+		d:(at_ + 3) is (v >> 24) as u8;
+	[end]
+}
