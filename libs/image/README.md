@@ -3,7 +3,7 @@
 Image files in, pixels out. Whatever the file, the pixels are 32-bit `0xAARRGGBB` with straight (not
 premultiplied) alpha, a row at a time from the top. It reads BMP, PNG, JPEG (baseline and progressive), GIF
 (animations too), WebP (lossless and lossy, with alpha, animations too), animated PNG, PNM (PBM, PGM,
-PPM and PAM), QOI, TGA and ICO (and CUR), scales images as Pillow does
+PPM and PAM), QOI, TGA, ICO (and CUR) and TIFF, scales images as Pillow does
 ([plan.md](../../plan.md#phase-3-image-library)), and writes PNG files. It uses [corelib](../core), so a program using it
 has `corelib.philib` beside `imagelib.philib`.
 
@@ -42,7 +42,7 @@ These names are the API. Everything else the library declares (`ImgBmp`, `ImgBmp
 | `Img.OpenGifAnimation: data length` → | The same, as a GIF whatever its first bytes say |
 | `Img.NextFrame: animation` → | Draws the next frame into `animation.frame`: true, or false when there are no more (`Img.error` says why if damage ends it, and is `''` at its end) |
 | `Img.CloseAnimation: animation` | Gives back an animation's memory, its frame too (0 does nothing) |
-| `Img.Format: data length` → | Which format the bytes are in, from their first few: `Img.BMP`, `Img.PNG`, `Img.JPEG`, `Img.GIF`, `Img.WEBP`, `Img.PNM`, `Img.QOI`, `Img.TGA`, `Img.ICO`, `Img.AVIF`, or `Img.UNKNOWN` |
+| `Img.Format: data length` → | Which format the bytes are in, from their first few: `Img.BMP`, `Img.PNG`, `Img.JPEG`, `Img.GIF`, `Img.WEBP`, `Img.PNM`, `Img.QOI`, `Img.TGA`, `Img.ICO`, `Img.TIFF`, `Img.AVIF`, or `Img.UNKNOWN` |
 | `Img.Scale: image new_w new_h how` → | A new image, `image` scaled to `new_w` by `new_h`, as Pillow's `Image.resize` scales it; `how` is `Img.BILINEAR` (the default) or `Img.NEAREST`. The old image is left as it was. 0 with the reason in `Img.error` if it can't be (the new size counts against `max_pixels`) |
 | `Img.EncodePng: image level size_out` → | The image as a PNG file: its bytes on the heap (the caller frees them), their count in `size_out`; 0 with the reason in `Img.error` if it can't be. `level` is corelib's deflate's, 0 to 9 (6 if it's neither). [Writing PNG](#writing-png) says which kind of PNG it makes |
 | `Img.Free: image` | Gives back an image's memory (0 does nothing) |
@@ -279,6 +279,17 @@ use medialib;
 Img.avif is addr MdAvif.ForImg;
 ```
 
+## TIFF
+
+`imagelib/tiff.phi` reads a TIFF's first picture: gray either way up, RGB, palette, CMYK and YCbCr; 1 to 16 bits a
+sample, and 32, or floating point of 16 or 32 (taken as 0 to 1); alpha, multiplied in or not; strips or tiles;
+samples together or in planes; either byte order; any orientation. Packed by PackBits, LZW, Deflate, JPEG, or the
+fax codes (Group 3 in one or two dimensions, Group 4, and TIFF's plain one), with either predictor. A page of
+4,960 by 7,016 in Group 4 takes about 0.35 s. Data that ends too soon shows what came before it, on white.
+
+**Not done** (refused, saying so): BigTIFF, the JPEG of TIFF's first try (packing 6), LZMA, Zstandard and WebP
+inside, L\*a\*b\*, CMYK as JPEG, samples of different sizes. A file's other pages aren't shown.
+
 ## PNM, QOI, TGA and ICO
 
 `imagelib/simple.phi` has the small ones:
@@ -292,9 +303,9 @@ Img.avif is addr MdAvif.ForImg;
 - **ICO and CUR:** the biggest picture, and of those the one with the most colors: PNG, or a bitmap of 1
   to 32 bits with its mask (or its own alpha, if any of it isn't 0).
 
-`tools/image/check_formats.py` checks 53 files made with every variation, every pixel of every frame,
-against Pillow 11.1, ffmpeg (QOI, and APNG's half see-through frames, which Pillow mixes wrongly) or the
-pixels they were made from: all exact, but for those frames, within 2. 1,325 files damaged at random come
+`tools/image/check_formats.py` checks these, TIFF and CMYK JPEGs: 134 files made with every variation, every
+pixel of every frame, against Pillow 11.1, ffmpeg (QOI, and APNG's half see-through frames, which Pillow mixes wrongly) or the
+pixels they were made from: all exact, but for those frames, within 2. 3,350 files damaged at random come
 back without a crash.
 
 ## Writing PNG## Writing PNG
@@ -384,7 +395,7 @@ copy of libjpeg-turbo is asked instead. Pillow is counted too.
 | `release_jpeg` | The same on the release cases: more sizes, good files cut short, and files with bytes changed |
 | `test_jpeg_fuzz`, `release_jpeg_fuzz` | The crash fuzzer, in `fuzz_jpeg.phi`: a short run every day (2,000 random changes, one file's header bytes, a little noise), and the full run for release. The full run: 100,000 random changes to good files, every value of each of the first 200 bytes of six, troublesome numbers in every 16-bit field of the first 400 bytes, and 30,000 good headers followed by noise, so that random coefficients reach the IDCT (the 64-bit path too). All must come back, with an image within the limit or a reason. Its limit is 2048 by 2048, so that no image is refused for memory in 32 bits and read in 64 |
 | `test_encode` | The PNG writer: eight made images, one of each kind it chooses (palettes of 1, 2, 4 and 8 bits, with and without `tRNS`, RGB, RGBA, stored), each written and read back by the decoder with every pixel the same. Given a folder it writes them out, for `tools/image/check_png_writer.py` |
-| `test_formats` | PNM, QOI, TGA, ICO, animated PNG and animated WebP: 53 small files (`formatcases.phi`), each frame's pixels and time by CRC-32, then 1,060 damaged ones |
+| `test_formats` | TIFF, CMYK JPEG, PNM, QOI, TGA, ICO, animated PNG and animated WebP: small files of each kind (`formatcases.phi`), each frame's pixels and time by CRC-32, then each damaged 20 ways |
 | `test_webp` | WebP against libwebp, on the cases in [tests/webp](tests/webp) (`cases.txt` lists them, made by `tools/image/make_webp_tests.py` with libwebp through ImageMagick): lossless with every transform libwebp chooses and palettes of 2 to 200 colors; lossy at qualities 5 to 100, odd sizes, the simple and normal filter at several strengths and sharpnesses, 1 and 4 segments, 2 to 8 partitions, every encoder method, and alpha packed each way; each must be libwebp's pixels exactly (by CRC-32). And files cut short and changed, which must come back without a crash |
 | `test_image` | The API: finding the format, the limit, the reasons, freeing, and `BlendRow` against values worked out in Python |
 | `tests/use/test_imagelib` | The compiled `imagelib.philib` on its own, with corelib reached through it (its reader for BMP, its inflate for PNG, and its bit reader for JPEG) |

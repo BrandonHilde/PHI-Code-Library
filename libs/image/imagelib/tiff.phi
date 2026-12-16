@@ -1,0 +1,1173 @@
+# TIFF files (TIFF 6.0, and what's been added since that files really use): the first picture in the file.
+#
+#   - Gray (either way up), RGB, palette, CMYK and YCbCr, of 1 to 16 bits a sample (and 32, whole or
+#     floating point, which is taken as 0 to 1), with alpha, multiplied in or not.
+#   - In strips or tiles, a pixel's samples together or each in a plane of its own.
+#   - Not packed, or by PackBits, LZW, Deflate, JPEG, or the fax codes (Group 3 in one or two
+#     dimensions, Group 4, and TIFF's own plain one), which scanned pages use; with the predictor that
+#     keeps differences.
+#
+# A picture whose data ends too soon, or goes wrong, shows what came before it. Every byte of the file is read
+# through an array, whose indexes are checked, and the size is checked against the limit before anything's
+# allocated.
+
+use memory.mem;
+use corelib;
+use imagelib.image;
+
+struct.ImgTiff
+{
+	ptr<ImgImage> image;        # what's been made so far, for Img to free if this fails
+	ptr<u8> work;               # a strip or tile, unpacked; Img frees it
+	ptr<u8> joined;             # a JPEG strip with its tables; Img frees it
+	ptr<u16> fax;               # the fax codes, by their next 13 bits: white's, then black's; Img frees it
+	ptr<int> runs;              # where the colors change, two lines of them; Img frees it
+	u32 limit;
+	bln big;                    # the most significant byte first
+	u32 w;
+	u32 h;
+	u32 packing;
+	u32 meaning;                # (PhotometricInterpretation)
+	u32 fill;                   # 2: each byte's bits the other way round
+	u32 samples;
+	u32 bits;                   # a sample's
+	u32 format;                 # 1 whole numbers, 2 signed, 3 floating point
+	u32 planar;                 # 2: each sample in a plane of its own
+	u32 predictor;
+	u32 alpha;                  # 0 none, 1 multiplied in, 2 not
+	u32 turn;                   # the orientation
+	u32 rows;                   # a strip's, or a tile's
+	u32 across;                 # a tile's width (a strip's is the image's)
+	bln tiled;
+	u32 offsets_at;             # each strip's or tile's place and size: where the list is, how many, and their type
+	u32 offsets_n;
+	u32 offsets_type;
+	u32 counts_at;
+	u32 counts_n;
+	u32 counts_type;
+	u32 map_at;                 # the palette
+	u32 map_n;
+	u32 tables_at;              # JPEG's, shared
+	u32 tables_n;
+	u32 fax_options;
+	u32 sub_x;                  # YCbCr's: so many pixels to a color, across and down
+	u32 sub_y;
+	u32 room;                   # work's size
+	# LZW's table: each entry is where in what's been put it's a copy of, and how long
+	u32 at0[4097];
+	u32 len[4097];
+	# the bits of a fax
+	u32 at_;                    # the next bit
+	u32 stop;                   # the last and one
+
+	[U16: u8 d[]; u32 p: 0; : u32]
+		if big return ((d:p as u32) << 8) | d:(p + 1);
+	[end: d:p | ((d:(p + 1) as u32) << 8)]
+
+	[U32: u8 d[]; u32 p: 0; : u32]
+		if big return ((U16: d p) << 16) | (U16: d p + 2);
+	[end: (U16: d p) | ((U16: d p + 2) << 16)]
+
+	# number i of a list of a type: BYTE, SHORT or LONG
+	[Value: u8 d[]; u32 at0: 0; u32 type: 0; u32 i: 0; : u32]
+		if type is 1 return d:(at0 + i);
+		if type is 3 return (U16: d at0 + i * 2);
+	[end: (U32: d at0 + i * 4)]
+
+	[Read: ptr<u8> data: 0; u8 d[]; u32 most: 0;]
+		limit is most;
+		u32 n: d.len as u32;
+		big is (d:0 is 'M');
+		if (U16: d 2) is 43
+			throw 'a BigTIFF, which imagelib doesn't read';
+		;;
+		u32 ifd: (U32: d 4);
+		packing is 1;
+		meaning is 99;
+		fill is 1;
+		samples is 1;
+		bits is 1;
+		format is 1;
+		planar is 1;
+		predictor is 1;
+		turn is 1;
+		rows is 0xFFFFFFFF;
+		sub_x is 2;
+		sub_y is 2;
+		if ifd > n - 2
+			throw 'the file is cut short';
+		;;
+		u32 count: (U16: d ifd);
+		while u32 k: 0; k < count; k++;
+			u32 e: ifd + 2 + k * 12;
+			if e + 12 > n
+				break;
+			;;
+			u32 tag: (U16: d e);
+			u32 type: (U16: d e + 2);
+			u32 many: (U32: d e + 4);
+			if type is 0 or type > 13
+				continue;
+			;;
+			# where its values are: in the entry, if they fit
+			u32 size: ImgTiffCodes.sizes:type;
+			u32 p: e + 8;
+			if many as u64 * size > 4
+				p is (U32: d e + 8);
+				if p as u64 + many as u64 * size > n as u64
+					if tag is 273 or tag is 279 or tag is 324 or tag is 325 or tag is 320
+						throw 'the file is cut short';
+					;;
+					continue;
+				;;
+			;;
+			if many is 0
+				continue;
+			;;
+			u32 v: 0;
+			if type is 1 or type is 3 or type is 4
+				v is (Value: d p type 0);
+			;;
+			when tag
+				is 256
+					w is v;
+				;;
+				is 257
+					h is v;
+				;;
+				is 258
+					bits is v;
+					# (every sample's must be the same)
+					while u32 j: 1; j < many and j < 8 and type is 3; j++;
+						if (Value: d p type j) is not v
+							throw 'samples of different sizes';
+						;;
+					;;
+				;;
+				is 259
+					packing is v;
+				;;
+				is 262
+					meaning is v;
+				;;
+				is 266
+					fill is v;
+				;;
+				is 273 324
+					offsets_at is p;
+					offsets_n is many;
+					offsets_type is type;
+				;;
+				is 274
+					turn is v;
+				;;
+				is 277
+					samples is v;
+				;;
+				is 278
+					rows is v;
+				;;
+				is 279 325
+					counts_at is p;
+					counts_n is many;
+					counts_type is type;
+				;;
+				is 284
+					planar is v;
+				;;
+				is 292
+					fax_options is v;
+				;;
+				is 317
+					predictor is v;
+				;;
+				is 320
+					map_at is p;
+					map_n is many;
+				;;
+				is 322
+					across is v;
+					tiled is true;
+				;;
+				is 323
+					rows is v;
+					tiled is true;
+				;;
+				is 338
+					if v is 1 or v is 2
+						alpha is v;
+					;;
+				;;
+				is 339
+					format is v;
+				;;
+				is 347
+					tables_at is p;
+					tables_n is many;
+				;;
+				is 530
+					if type is 3 and many >= 2
+						sub_x is v;
+						sub_y is (Value: d p type 1);
+					;;
+				;;
+				else
+				;;
+			;;
+		;;
+		call Check;
+		image is (Img.New: w h);
+		# (what isn't there stays white, as paper, or clear)
+		u32 count_px: w * h;
+		while u32 i: 0; i < count_px; i++;
+			image.pixels:i is 0xFFFFFFFF;
+		;;
+		call Pieces: data d;
+	[end]
+
+	# the numbers made sense of, or refused
+	[Check]
+		if w is 0 or h is 0 or w > 0x7FFFFFF or h > 0x7FFFFFF
+			throw 'a width or height of 0, or far too big';
+		;;
+		if (w as u64) * (h as u64) > limit as u64
+			throw w ' by ' h ' is more than the limit of ' limit ' pixels';
+		;;
+		if offsets_n is 0
+			throw 'no image data';
+		;;
+		if meaning is 99
+			# (it must say; one that doesn't is most likely)
+			meaning is 1;
+			if packing >= 2 and packing <= 4
+				meaning is 0;
+			;;
+			if samples >= 3
+				meaning is 2;
+			;;
+		;;
+		if samples < 1 or samples > 8
+			throw samples ' samples a pixel';
+		;;
+		bln known: bits is 1 or bits is 2 or bits is 4 or bits is 8 or bits is 16 or bits is 32;
+		if not known
+			if bits < 1 or bits > 16
+				throw bits ' bits a sample';
+			;;
+		;;
+		if format is 3 and bits is not 16 and bits is not 32
+			throw 'floating point of ' bits ' bits';
+		;;
+		if packing >= 2 and packing <= 4 and (bits is not 1 or samples is not 1)
+			throw 'a fax of more than black and white';
+		;;
+		if planar is not 2 or samples is 1
+			planar is 1;
+		;;
+		u32 colors: 1;
+		when meaning
+			is 0 1 4
+			;;
+			is 2 6
+				colors is 3;
+			;;
+			is 3
+				if map_n < 3 or bits > 8
+					throw 'a palette image without its palette';
+				;;
+			;;
+			is 5
+				colors is 4;
+			;;
+			else
+				throw 'colors of a kind (' meaning ') imagelib doesn't read';
+			;;
+		;;
+		if samples < colors
+			throw 'fewer samples than its colors need';
+		;;
+		if samples is colors
+			alpha is 0;
+		;;
+		if meaning is 6 and packing is not 7
+			if planar is 2 or bits is not 8 or (sub_x is not 1 and sub_x is not 2 and sub_x is not 4) or (sub_y is not 1 and sub_y is not 2 and sub_y is not 4)
+				throw 'YCbCr kept in a way imagelib doesn't read';
+			;;
+		;;
+		if not tiled
+			across is w;
+			if rows is 0 or rows > h
+				rows is h;
+			;;
+		;;
+		if across is 0 or rows is 0 or (across as u64) * (rows as u64) > (limit as u64) * 2 + 0x100000
+			throw 'strips or tiles of a size that can't be';
+		;;
+	[end]
+
+	# each strip or tile unpacked, and put in its place
+	[Pieces: ptr<u8> data: 0; u8 d[];]
+		u32 n: d.len as u32;
+		u32 each_: samples;             # samples together
+		u32 planes: 1;
+		if planar is 2
+			each_ is 1;
+			planes is samples;
+		;;
+		u64 line: ((across as u64) * each_ * bits + 7) / 8;
+		u64 size: line * rows;
+		if meaning is 6 and packing is not 7
+			# (blocks of sub_x by sub_y lumas and their two colors)
+			line is ((across + sub_x - 1) / sub_x) as u64 * (sub_x * sub_y + 2 + samples - 3);
+			size is line * ((rows + sub_y - 1) / sub_y);
+		;;
+		if size > 0x7FFFFFFF
+			throw 'strips or tiles of a size that can't be';
+		;;
+		room is size as u32;
+		work is new u8[room + 8];
+		if work is 0
+			throw 'out of memory';
+		;;
+		u32 wide: (w + across - 1) / across;
+		u32 tall: (h + rows - 1) / rows;
+		u32 in_plane: wide * tall;
+		# (planes one after another need all their samples at once: gathered in the image's own pixels, 8
+		# bits of each at a time, as the last plane makes them colors)
+		while u32 i: 0; i < offsets_n and i < in_plane * planes; i++;
+			u32 from: (Value: d offsets_at offsets_type i);
+			u32 many: 0;
+			if i < counts_n
+				many is (Value: d counts_at counts_type i);
+			;;
+			if from >= n
+				continue;
+			;;
+			if many is 0 or many > n - from
+				# (one piece with no size is the rest of the file; one cut short, what there is of it)
+				many is n - from;
+			;;
+			u32 plane: i / in_plane;
+			u32 k: i % in_plane;
+			u32 x: (k % wide) * across;
+			u32 y: (k / wide) * rows;
+			u32 down: rows;
+			if not tiled and y + down > h
+				down is h - y;
+			;;
+			if packing is 7
+				call Jpeg: data d from many x y;
+				continue;
+			;;
+			u32 got: (Unpack: data d from many down line as u32);
+			if predictor is 2 and packing is not 2 and packing is not 3 and packing is not 4
+				call Differences: (work as u8[room]) line as u32 down each_;
+			;;
+			elif predictor is 3 and format is 3
+				call FloatDifferences: (work as u8[room]) line as u32 down each_;
+			;;
+			# (lines that didn't come aren't drawn)
+			u32 came: down;
+			if meaning is 6
+				came is (got / line as u32) * sub_y;
+				if came > down
+					came is down;
+				;;
+				call YCbCr: (work as u8[room]) line as u32 x y came;
+				continue;
+			;;
+			if got < down * line as u32
+				came is (got + line as u32 - 1) / line as u32;
+			;;
+			call Colors: d (work as u8[room]) line as u32 x y came each_ plane;
+		;;
+		if planar is 2
+			call Planes;
+		;;
+	[end]
+
+	# ---- a piece unpacked into work: how many bytes of it there are
+
+	[Unpack: ptr<u8> data: 0; u8 d[]; u32 from: 0; u32 many: 0; u32 down: 0; u32 line: 0; : u32]
+		u32 want: down * line;
+		if meaning is 6
+			want is ((down + sub_y - 1) / sub_y) * line;
+		;;
+		if want > room
+			want is room;
+		;;
+		call Mem.Fill: work 0 want;
+		u32 got: 0;
+		when packing
+			is 1
+				got is many;
+				if got > want
+					got is want;
+				;;
+				call Mem.Copy: work data + from got;
+				if fill is 2
+					while u32 i: 0; i < got; i++;
+						work:i is (Reversed: work:i) as u8;
+					;;
+				;;
+			;;
+			is 32773
+				got is (PackBits: d from from + many (work as u8[room]) want);
+			;;
+			is 5
+				got is (Lzw: d from from + many (work as u8[room]) want);
+			;;
+			is 8 32946
+				ptr<u8> raw: (CoreInflate.ZlibUpTo: data + from many want addr got);
+				if raw is 0
+					return 0;
+				;;
+				call Mem.Copy: work raw got;
+				free raw;
+			;;
+			is 2 3 4
+				at_ is from * 8;
+				stop is (from + many) * 8;
+				got is (Fax: d (work as u8[room]) down line) * line;
+			;;
+			else
+				throw 'a packing (' packing ') imagelib doesn't read';
+			;;
+		;;
+	[end: got]
+
+	[Reversed: u32 b: 0; : u32]
+		b is ((b & 0xF0) >> 4) | ((b & 0x0F) << 4);
+		b is ((b & 0xCC) >> 2) | ((b & 0x33) << 2);
+	[end: ((b & 0xAA) >> 1) | ((b & 0x55) << 1)]
+
+	[PackBits: u8 d[]; u32 p: 0; u32 end_: 0; u8 o[]; u32 want: 0; : u32]
+		u32 put: 0;
+		while p < end_ and put < want
+			u32 c: d:p;
+			p++;
+			if c is 128
+				continue;
+			;;
+			if c < 128
+				c++;
+				while c > 0 and p < end_ and put < want
+					o:put is d:p;
+					put++;
+					p++;
+					c--;
+				;;
+				continue;
+			;;
+			if p >= end_
+				break;
+			;;
+			u8 v: d:p;
+			p++;
+			c is 257 - c;
+			while c > 0 and put < want
+				o:put is v;
+				put++;
+				c--;
+			;;
+		;;
+	[end: put]
+
+	# LZW as TIFF has it: the first bit of a code its highest, 256 clears the table, 257 ends, and codes
+	# grow a bit one code early
+	[Lzw: u8 d[]; u32 p: 0; u32 end_: 0; u8 o[]; u32 want: 0; : u32]
+		u32 next_: 258;
+		u32 size: 9;
+		u32 hold: 0;
+		u32 have: 0;
+		u32 put: 0;
+		u32 last_at: 0;
+		u32 last_len: 0;
+		while put < want
+			while have < size
+				if p >= end_ return put;
+				hold is (hold << 8) | d:p;
+				p++;
+				have++ 8;
+			;;
+			u32 c: (hold >> (have - size)) & (((1 as u32) << size) - 1);
+			have-- size;
+			if c is 257
+				break;
+			;;
+			if c is 256
+				next_ is 258;
+				size is 9;
+				last_len is 0;
+				continue;
+			;;
+			u32 from: put;
+			u32 many: 1;
+			if c < 256
+				o:put is c as u8;
+				put++;
+			;;
+			else
+				if last_len is 0 or c > next_ return put;
+				u32 s: last_at;
+				many is last_len + 1;
+				if c < next_
+					s is at0:c;
+					many is len:c;
+				;;
+				# (one that isn't made yet is the last and its own first byte, which is what comes after it)
+				while u32 k: 0; k < many and put < want; k++;
+					o:put is o:(s + k);
+					put++;
+				;;
+			;;
+			if last_len > 0 and next_ < 4096
+				at0:next_ is last_at;
+				len:next_ is last_len + 1;
+				next_++;
+				if next_ + 1 >= (1 as u32) << size and size < 12
+					size++;
+				;;
+			;;
+			last_at is from;
+			last_len is many;
+		;;
+	[end: put]
+
+	# ---- fax codes. Each line is where its color changes: white first, black, and so on. work gets a
+	# bit a pixel, 1 for black.
+
+	# the next n bits (13 at most), not taken: 0s past the end
+	[Bits: u8 d[]; u32 n: 0; : u32]
+		u32 p: at_ >> 3;
+		u32 last: (stop + 7) >> 3;
+		u32 v: 0;
+		while u32 k: 0; k < 3; k++;
+			v is v << 8;
+			if p + k < last
+				u32 b: d:(p + k);
+				if fill is 2
+					b is (Reversed: b);
+				;;
+				v is v | b;
+			;;
+		;;
+	[end: (v >> (24 - (at_ & 7) - n)) & (((1 as u32) << n) - 1)]
+
+	# a run of one color, or -1
+	[Run: u8 d[]; bln black: false; : int]
+		int total: 0;
+		while true
+			u32 v: (Bits: d 13);
+			if black
+				v++ 8192;
+			;;
+			u32 e: fax:v;
+			if e is 0 return -1;
+			at_++ e & 15;
+			int r: (e >> 4) as int;
+			total++ r;
+			if r < 64 return total;
+			if total > 0x1000000 return -1;
+		;;
+	[end: -1]
+
+	[Fax: u8 d[]; u8 o[]; u32 down: 0; u32 line: 0; : u32]
+		if fax is 0
+			fax is new u16[16384];
+			runs is new int[(across + 4) * 2];
+			if fax is 0 or runs is 0
+				throw 'out of memory';
+			;;
+			call Mem.Fill: fax as ptr<u8> 0 32768;
+			while int c: 0; c < 208; c++;
+				# (a code is kept as its bits after a 1)
+				u32 code: ImgTiffCodes.white:(c % 104);
+				if c >= 104
+					code is ImgTiffCodes.black:(c % 104);
+				;;
+				u32 n: 0;
+				while (code >> (n + 1)) > 0
+					n++;
+				;;
+				int run: c % 104;
+				if run >= 64
+					run is (run - 63) * 64;
+				;;
+				u32 first: (code - ((1 as u32) << n)) << (13 - n);
+				if c >= 104
+					first++ 8192;
+				;;
+				while u32 k: 0; k < (1 as u32) << (13 - n); k++;
+					fax:(first + k) is (((run as u32) << 4) | n) as u16;
+				;;
+			;;
+		;;
+		int wide: across as int;
+		# the line before, and this one: where the color changes, then the width, again and again
+		ptr<int> was: runs;
+		ptr<int> now: runs + (wide + 4) * 4;
+		was:0 is wide;
+		was:1 is wide;
+		u32 y: 0;
+		while y < down
+			bln two: packing is 4;
+			if packing is 2
+				at_ is (at_ + 7) & 0xFFFFFFF8;
+			;;
+			elif packing is 3
+				# an end of line first: eleven zeros or more, and a 1
+				u32 p: at_;
+				u32 zeros: 0;
+				while p < stop and (Bit: d p) is 0
+					zeros++;
+					p++;
+				;;
+				if zeros >= 11
+					at_ is p + 1;
+					two is false;
+					if (fax_options & 1) is 1
+						two is ((Bits: d 1) is 0);
+						at_++;
+					;;
+				;;
+				elif (fax_options & 1) is 1
+					two is false;
+				;;
+			;;
+			if at_ >= stop
+				break;
+			;;
+			int n: 0;
+			int a0: 0;
+			bln black: false;
+			bln good: true;
+			if not two
+				while a0 < wide
+					int r: (Run: d black);
+					if r < 0
+						good is false;
+						break;
+					;;
+					a0++ r;
+					if a0 > wide
+						a0 is wide;
+					;;
+					# (a run of no length changes nothing but the color)
+					now:n is a0;
+					n++;
+					black is not black;
+					if n > wide
+						break;
+					;;
+				;;
+			;;
+			else
+				int b: 0;                   # (where in was the next change is looked for)
+				a0 is -1;
+				while a0 < wide
+					# b1: the first change after a0 to the other color than this; b2 the next
+					int s: a0;
+					b is 0;
+					if black
+						b is 1;
+					;;
+					while was:b <= s and was:b < wide
+						b++ 2;
+					;;
+					if a0 < 0
+						a0 is 0;
+					;;
+					int b1: was:b;
+					int b2: wide;
+					if b1 < wide
+						b2 is was:(b + 1);
+					;;
+					u32 v: (Bits: d 7);
+					int to_: 0;
+					if v >= 64
+						at_++;
+						to_ is b1;
+					;;
+					elif v >= 48
+						at_++ 3;
+						to_ is b1 + 1;
+					;;
+					elif v >= 32
+						at_++ 3;
+						to_ is b1 - 1;
+					;;
+					elif v >= 16
+						# across: two runs
+						at_++ 3;
+						int r1: (Run: d black);
+						int r2: -1;
+						if r1 >= 0
+							r2 is (Run: d not black);
+						;;
+						if r2 < 0
+							good is false;
+							break;
+						;;
+						int m: a0 + r1;
+						if m > wide
+							m is wide;
+						;;
+						now:n is m;
+						m++ r2;
+						if m > wide
+							m is wide;
+						;;
+						now:(n + 1) is m;
+						n++ 2;
+						a0 is m;
+						if n > wide
+							break;
+						;;
+						continue;
+					;;
+					elif v >= 8
+						# pass: the colors under b2 go on
+						at_++ 4;
+						a0 is b2;
+						continue;
+					;;
+					elif v >= 6
+						at_++ 6;
+						to_ is b1 + 2;
+					;;
+					elif v >= 4
+						at_++ 6;
+						to_ is b1 - 2;
+					;;
+					elif v is 3
+						at_++ 7;
+						to_ is b1 + 3;
+					;;
+					elif v is 2
+						at_++ 7;
+						to_ is b1 - 3;
+					;;
+					else
+						# (the end, or damage)
+						good is false;
+						break;
+					;;
+					if to_ < a0
+						to_ is a0;
+					;;
+					if to_ > wide
+						to_ is wide;
+					;;
+					now:n is to_;
+					n++;
+					black is not black;
+					a0 is to_;
+					if n > wide
+						break;
+					;;
+				;;
+			;;
+			if not good
+				if packing is 3 and at_ < stop and n > 0
+					# (on to the next end of line: one line is spoiled, not the page)
+					while at_ < stop and (Bits: d 12) is not 1
+						at_++;
+					;;
+				;;
+				else
+					break;
+				;;
+			;;
+			now:n is wide;
+			now:(n + 1) is wide;
+			# the black runs drawn
+			int k: 0;
+			while k < n
+				int x0: now:k;
+				int x1: now:(k + 1);
+				while int x: x0; x < x1; x++;
+					u32 p: y * line + (x >> 3) as u32;
+					o:p is (o:p | (128 >> (x & 7))) as u8;
+				;;
+				k++ 2;
+			;;
+			ptr<int> t: was;
+			was is now;
+			now is t;
+			y++;
+		;;
+	[end: y]
+
+	[Bit: u8 d[]; u32 p: 0; : u32]
+		if fill is 2 return (d:(p >> 3) >> (p & 7)) & 1;
+	[end: (d:(p >> 3) >> (7 - (p & 7))) & 1]
+
+	# ---- what the predictor took away put back: each sample is its difference from the pixel before's
+
+	[Differences: u8 o[]; u32 line: 0; u32 down: 0; u32 each_: 1;]
+		while u32 y: 0; y < down; y++;
+			u32 p: y * line;
+			if bits is 8
+				while u32 i: each_; i < across * each_; i++;
+					o:(p + i) is ((o:(p + i) + o:(p + i - each_)) & 255) as u8;
+				;;
+			;;
+			elif bits is 16
+				while u32 i: each_; i < across * each_; i++;
+					u32 v: ((U16: o p + i * 2) + (U16: o p + (i - each_) * 2)) & 0xFFFF;
+					call Put16: o p + i * 2 v;
+				;;
+			;;
+			elif bits is 32
+				while u32 i: each_; i < across * each_; i++;
+					u32 v: (U32: o p + i * 4) + (U32: o p + (i - each_) * 4);
+					if big
+						call Put16: o p + i * 4 v >> 16;
+						call Put16: o p + i * 4 + 2 v & 0xFFFF;
+					;;
+					else
+						call Put16: o p + i * 4 v & 0xFFFF;
+						call Put16: o p + i * 4 + 2 v >> 16;
+					;;
+				;;
+			;;
+		;;
+	[end]
+
+	[Put16: u8 o[]; u32 p: 0; u32 v: 0;]
+		if big
+			o:p is (v >> 8) as u8;
+			o:(p + 1) is (v & 255) as u8;
+			return;
+		;;
+		o:p is (v & 255) as u8;
+		o:(p + 1) is (v >> 8) as u8;
+	[end]
+
+	# floating point's: a line's bytes kept by their place in the number, the highest first, then differences
+	[FloatDifferences: u8 o[]; u32 line: 0; u32 down: 0; u32 each_: 1;]
+		u32 size: bits / 8;
+		u32 n: across * each_;
+		ptr<u8> t: new u8[line + 1];
+		if t is 0
+			throw 'out of memory';
+		;;
+		while u32 y: 0; y < down; y++;
+			u32 p: y * line;
+			while u32 i: each_; i < line; i++;
+				o:(p + i) is ((o:(p + i) + o:(p + i - each_)) & 255) as u8;
+			;;
+			call Mem.Copy: t work + p line;
+			while u32 i: 0; i < n; i++;
+				while u32 b: 0; b < size; b++;
+					u32 to_: b;
+					if not big
+						to_ is size - 1 - b;
+					;;
+					o:(p + i * size + to_) is t:(b * n + i);
+				;;
+			;;
+		;;
+		free t;
+	[end]
+
+	# ---- samples made colors
+
+	# sample i of the line at p, as 0 to 255
+	[Sample: u8 o[]; u32 p: 0; u32 i: 0; : u32]
+		if bits is 8
+			if format is 2 return o:(p + i) ^ 128;
+			return o:(p + i);
+		;;
+		if bits is 16
+			u32 v: (U16: o p + i * 2);
+			if format is 3 return (Half: v);
+			if format is 2
+				v is v ^ 0x8000;
+			;;
+			return (v * 255 + 32767) / 65535;
+		;;
+		if bits is 32
+			u32 v: (U32: o p + i * 4);
+			if format is 3 return (Float32: v);
+			if format is 2
+				v is v ^ 0x80000000;
+			;;
+			return v >> 24;
+		;;
+		u32 v: (Raw: o p i);
+		u32 top: ((1 as u32) << bits) - 1;
+	[end: (v * 255 + top / 2) / top]
+
+	# a sample of fewer bits than 8, or an odd number of them, as it is
+	[Raw: u8 o[]; u32 p: 0; u32 i: 0; : u32]
+		if bits is 8 return o:(p + i);
+		u32 v: 0;
+		u32 b: i * bits;
+		while u32 k: 0; k < bits; k++;
+			v is (v << 1) | ((o:(p + (b + k) / 8) >> (7 - ((b + k) & 7))) & 1);
+		;;
+	[end: v]
+
+	# a 32-bit floating point number of 0 to 1 as 0 to 255
+	[Float32: u32 v: 0; : u32]
+		if (v >> 31) is 1 return 0;
+		int e: ((v >> 23) & 255) as int - 127;
+		if e >= 0 return 255;
+		if e < -10 return 0;
+		u64 m: ((v & 0x7FFFFF) | 0x800000) as u64 * 255;
+		u32 down: (23 - e) as u32;
+	[end: ((m + ((1 as u64) << (down - 1))) >> down) as u32]
+
+	# and one of 16 bits
+	[Half: u32 v: 0; : u32]
+		if (v >> 15) is 1 return 0;
+		int e: ((v >> 10) & 31) as int - 15;
+		if e >= 0 return 255;
+		if e < -10 return 0;
+		u32 m: ((v & 0x3FF) | 0x400) * 255;
+		u32 down: (10 - e) as u32;
+	[end: (m + ((1 as u32) << (down - 1))) >> down]
+
+	# a piece's lines, at (x0, y0), in the image
+	[Colors: u8 d[]; u8 o[]; u32 line: 0; u32 x0: 0; u32 y0: 0; u32 down: 0; u32 each_: 1; u32 plane: 0;]
+		ptr<u32> px: image.pixels;
+		u32 wide: across;
+		if x0 + wide > w
+			wide is w - x0;
+		;;
+		u32 alpha_at: 0;
+		if alpha > 0
+			alpha_at is 1;
+			if meaning is 2 or meaning is 6
+				alpha_at is 3;
+			;;
+			elif meaning is 5
+				alpha_at is 4;
+			;;
+		;;
+		while u32 y: 0; y < down and y0 + y < h; y++;
+			u32 p: y * line;
+			u32 row: (y0 + y) * w + x0;
+			if planar is 2
+				# (the plane's samples kept as one of the pixel's four bytes until they're all here)
+				if plane < 4
+					u32 sh: plane * 8;
+					while u32 x: 0; x < wide; x++;
+						u32 v: (Sample: o p x);
+						px:(row + x) is (px:(row + x) & ~((255 as u32) << sh)) | (v << sh);
+					;;
+				;;
+				continue;
+			;;
+			if bits is 8 and format is 1 and meaning is 2 and alpha is 0
+				while u32 x: 0; x < wide; x++;
+					u32 q: p + x * each_;
+					px:(row + x) is 0xFF000000 | ((o:q as u32) << 16) | ((o:(q + 1) as u32) << 8) | o:(q + 2);
+				;;
+				continue;
+			;;
+			while u32 x: 0; x < wide; x++;
+				u32 i: x * each_;
+				u32 a: 255;
+				if alpha_at > 0
+					a is (Sample: o p i + alpha_at);
+				;;
+				u32 c: 0;
+				if meaning is 3
+					u32 v: (Raw: o p i);
+					u32 third: map_n / 3;
+					if v < third
+						c is ((Shade: d v) << 16) | ((Shade: d third + v) << 8) | (Shade: d third * 2 + v);
+					;;
+				;;
+				elif meaning is 2
+					c is ((Sample: o p i) << 16) | ((Sample: o p i + 1) << 8) | (Sample: o p i + 2);
+				;;
+				elif meaning is 5
+					c is (Inks: (Sample: o p i) (Sample: o p i + 1) (Sample: o p i + 2) (Sample: o p i + 3));
+				;;
+				else
+					u32 v: (Sample: o p i);
+					if meaning is 0
+						v is 255 - v;
+					;;
+					c is v * 0x010101;
+				;;
+				px:(row + x) is (Clear: c a);
+			;;
+		;;
+	[end]
+
+	# a palette's number: 16 bits, its top 8 the color's
+	[Shade: u8 d[]; u32 i: 0; : u32]
+	[end: (U16: d map_at + i * 2) >> 8]
+
+	# a color and its alpha: one with the alpha multiplied in has it taken out
+	[Clear: u32 c: 0; u32 a: 255; : u32]
+		if a is 255 return 0xFF000000 | c;
+		if a is 0 return 0;
+		if alpha is 1
+			u32 r: (((c >> 16) & 255) * 255 + a / 2) / a;
+			u32 g: (((c >> 8) & 255) * 255 + a / 2) / a;
+			u32 b: ((c & 255) * 255 + a / 2) / a;
+			if r > 255
+				r is 255;
+			;;
+			if g > 255
+				g is 255;
+			;;
+			if b > 255
+				b is 255;
+			;;
+			c is (r << 16) | (g << 8) | b;
+		;;
+	[end: (a << 24) | c]
+
+	[Inks: u32 c: 0; u32 m: 0; u32 y: 0; u32 k: 0; : u32]
+		k is 255 - k;
+	[end: ((k - (c * k + 127) / 255) << 16) | ((k - (m * k + 127) / 255) << 8) | (k - (y * k + 127) / 255)]
+
+	# planes gathered, one sample a byte, made colors
+	[Planes]
+		ptr<u32> px: image.pixels;
+		u32 n: w * h;
+		while u32 i: 0; i < n; i++;
+			u32 v: px:i;
+			u32 s0: v & 255;
+			u32 s1: (v >> 8) & 255;
+			u32 s2: (v >> 16) & 255;
+			u32 s3: v >> 24;
+			u32 a: 255;
+			u32 c: 0;
+			if meaning is 2
+				c is (s0 << 16) | (s1 << 8) | s2;
+				if alpha > 0 and samples >= 4
+					a is s3;
+				;;
+			;;
+			elif meaning is 5
+				c is (Inks: s0 s1 s2 s3);
+			;;
+			else
+				if meaning is 0
+					s0 is 255 - s0;
+				;;
+				c is s0 * 0x010101;
+				if alpha > 0
+					a is s1;
+				;;
+			;;
+			px:i is (Clear: c a);
+		;;
+	[end]
+
+	# blocks of lumas and the two colors they share
+	[YCbCr: u8 o[]; u32 line: 0; u32 x0: 0; u32 y0: 0; u32 down: 0;]
+		u32 size: sub_x * sub_y + samples - 1;
+		while u32 y: 0; y < down and y0 + y < h; y++;
+			while u32 x: 0; x < across and x0 + x < w; x++;
+				u32 q: (y / sub_y) * line + (x / sub_x) * size;
+				int luma: o:(q + (y % sub_y) * sub_x + x % sub_x) as int;
+				int cb: o:(q + sub_x * sub_y) as int - 128;
+				int cr: o:(q + sub_x * sub_y + 1) as int - 128;
+				int r: luma + ((91881 * cr + 32768) >> 16);
+				int g: luma + ((32768 - 22554 * cb - 46802 * cr) >> 16);
+				int b: luma + ((116130 * cb + 32768) >> 16);
+				image.pixels:((y0 + y) * w + x0 + x) is 0xFF000000 | ((Kept: r) << 16) | ((Kept: g) << 8) | (Kept: b);
+			;;
+		;;
+	[end]
+
+	[Kept: int v: 0; : u32]
+		if v < 0 return 0;
+		if v > 255 return 255;
+	[end: v as u32]
+
+	# ---- a piece that's a JPEG, its tables perhaps shared by them all: put together, and read as one
+
+	[Jpeg: ptr<u8> data: 0; u8 d[]; u32 from: 0; u32 many: 0; u32 x0: 0; u32 y0: 0;]
+		if planar is 2 or meaning is 5 or bits is not 8
+			throw 'a JPEG in a TIFF of a kind imagelib doesn't read';
+		;;
+		if joined is not 0
+			free joined;
+			joined is 0;
+		;;
+		joined is new u8[many + tables_n + 32];
+		if joined is 0
+			throw 'out of memory';
+		;;
+		if many < 4 return;
+		joined:0 is 0xFF;
+		joined:1 is 0xD8;
+		u32 put: 2;
+		if meaning is 2
+			# (it's RGB, which only an Adobe marker says)
+			u8 note: 0xFF 0xEE 0 14 65 100 111 98 101 0 100 0 0 0 0 0;
+			while int k: 0; k < 16; k++;
+				joined:put is note:k;
+				put++;
+			;;
+		;;
+		if tables_n > 4
+			# (its tables are a JPEG with no picture: all but its start and end)
+			u32 len: tables_n - 4;
+			call Mem.Copy: joined + put data + tables_at + 2 len;
+			put++ len;
+		;;
+		u32 skip: 0;
+		if d:from is 0xFF and d:(from + 1) is 0xD8
+			skip is 2;
+		;;
+		call Mem.Copy: joined + put data + from + skip many - skip;
+		put++ many - skip;
+		ptr<ImgImage> part: (Img.DecodeJpeg: joined put);
+		if part is 0
+			if x0 is 0 and y0 is 0
+				throw 'its JPEG: ' Img.error;
+			;;
+			return;
+		;;
+		while int y: 0; y < part.h and y0 + y as u32 < h; y++;
+			u32 n: part.w as u32;
+			if x0 + n > w
+				n is w - x0;
+			;;
+			while u32 x: 0; x < n; x++;
+				u32 v: part.pixels:(y as u32 * part.w as u32 + x);
+				if meaning is 0
+					v is v ^ 0xFFFFFF;
+				;;
+				image.pixels:((y0 + y as u32) * w + x0 + x) is v;
+			;;
+		;;
+		call Img.Free: part;
+	[end]
+}
+
+phi.ImgTiffCodes:Library
+{
+	# a value's size, by its type
+	u32 sizes: 0 1 1 2 4 8 1 1 2 4 8 4 8 4;
+
+	# the fax codes (ITU-T T.4, tables 2 and 3): runs of 0 to 63, then of 64, 128 and on to 2560, each code as
+	# the number its bits make with a 1 before them
+	u16 white:
+		309 71 23 24 27 28 30 31 51 52 39 40 72 67 116 117
+		106 107 167 140 136 151 131 132 168 171 147 164 152 258 259 282
+		283 274 275 276 277 278 279 296 297 298 299 300 301 260 261 266
+		267 338 339 340 341 292 293 344 345 346 347 330 331 306 307 308
+		59 50 87 183 310 311 356 357 360 359 716 717 722 723 724 725
+		726 727 728 729 730 731 664 665 666 88 667 2056 2060 2061 4114 4115
+		4116 4117 4118 4119 4124 4125 4126 4127;
+	u16 black:
+		1079 10 7 6 11 19 18 35 69 68 132 133 135 260 263 536
+		1047 1048 1032 2151 2152 2156 2103 2088 2071 2072 4298 4299 4300 4301 4200 4201
+		4202 4203 4306 4307 4308 4309 4310 4311 4204 4205 4314 4315 4180 4181 4182 4183
+		4196 4197 4178 4179 4132 4151 4152 4135 4136 4184 4185 4139 4140 4186 4198 4199
+		1039 4296 4297 4187 4147 4148 4149 8300 8301 8266 8267 8268 8269 8306 8307 8308
+		8309 8310 8311 8274 8275 8276 8277 8282 8283 8292 8293 2056 2060 2061 4114 4115
+		4116 4117 4118 4119 4124 4125 4126 4127;
+}

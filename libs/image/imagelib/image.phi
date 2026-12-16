@@ -70,6 +70,8 @@ phi.Img:Library
 	# the most an image's pixels may take, whatever max_pixels says: 2 GB
 	const u32 MOST_PIXELS: 0x1FFFFFFF;
 
+	const int TIFF: 11;
+
 	# AVIF's pictures are AV1's, whose decoder is medialib's and big: a program that has medialib
 	# and wants them says so, with Img.avif is addr MdAvif.ForImg. It's given the bytes, their length, the most pixels
 	# a picture may have, and where its width and height go; it gives the pixels, on the heap, or 0.
@@ -103,6 +105,9 @@ phi.Img:Library
 		;;
 		if length >= 14 and data:0 is 'q' and data:1 is 'o' and data:2 is 'i' and data:3 is 'f'
 			return QOI;
+		;;
+		if (data:0 is 'I' and data:1 is 'I' and (data:2 is 42 or data:2 is 43) and data:3 is 0) or (data:0 is 'M' and data:1 is 'M' and data:2 is 0 and (data:3 is 42 or data:3 is 43))
+			return TIFF;
 		;;
 		if length >= 16 and data:4 is 'f' and data:5 is 't' and data:6 is 'y' and data:7 is 'p'
 			# (an ISO file: what kind, its brands say)
@@ -144,12 +149,56 @@ phi.Img:Library
 			is AVIF
 				return (DecodeAvif: data length);
 			;;
+			is TIFF
+				return (DecodeTiff: data length);
+			;;
 			is PNM QOI TGA ICO
 				return (DecodeSimple: data length (Format: data length));
 			;;
 		;;
 		error is 'not an image format imagelib reads';
 	[end: 0]
+
+	# a TIFF file's first picture; 0 if it can't be read, with the reason in error
+	[DecodeTiff: ptr<u8> data: 0; u32 length: 0; : ptr<ImgImage>]
+		error is '';
+		orientation is 1;
+		if data is 0 or length < 8 or length > 0x7FFFFFFF
+			error is 'too short for a TIFF, or more than 2 GB';
+			return 0;
+		;;
+		ptr<ImgTiff> d: new ImgTiff;
+		if d is 0
+			error is 'out of memory';
+			return 0;
+		;;
+		call Mem.Fill: d as ptr<u8> 0 sizeof ImgTiff;
+		if call d.Read: data (data as u8[length]) (Limit) throws err
+			call Failed: err.kind err.text err.message;
+			call Free: d.image;
+			d.image is 0;
+		;;
+		ptr<ImgImage> image: d.image;
+		u32 turn: d.turn;
+		if d.work is not 0
+			free d.work;
+		;;
+		if d.joined is not 0
+			free d.joined;
+		;;
+		if d.fax is not 0
+			free d.fax;
+		;;
+		if d.runs is not 0
+			free d.runs;
+		;;
+		free d;
+		if image is 0 return 0;
+		if turn < 1 or turn > 8
+			turn is 1;
+		;;
+		error is '';
+	[end: (Turned: image turn)]
 
 	# an AVIF file, by the program's decoder; 0 if it can't be read, with the reason in error
 	[DecodeAvif: ptr<u8> data: 0; u32 length: 0; : ptr<ImgImage>]
