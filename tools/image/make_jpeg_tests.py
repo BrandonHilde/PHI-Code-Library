@@ -21,7 +21,7 @@ imagelib doesn't read yet. The cut and fuzz cases are checked this way as well. 
 
     libjpeg   files written by libjpeg-turbo itself, through Pillow and ImageMagick: many sizes,
               qualities and subsamplings, optimized tables, restart markers, RGB, and kinds that
-              aren't read yet (progressive, CMYK)
+              aren't read yet
     made      files written here, by a small baseline encoder, for what those don't cover: every
               sampling layout that divides evenly, one component a scan, scans of two, restart
               intervals of every length, 16-bit and redefined tables, each way of naming the
@@ -513,7 +513,7 @@ def libjpeg_cases():
     pil('pil-progressive-restart', a, progressive=True, restart_marker_blocks=2)
     pil('pil-progressive-q100', a, progressive=True, quality=100, subsampling=0)
     im('im-progressive-411', picture(33, 31), '-interlace', 'JPEG', '-sampling-factor', '4x1')
-    pil('pil-cmyk', a, 'unsupported', cmyk=True)
+    pil('pil-cmyk', a, 'auto', cmyk=True)      # (ImageMagick has CMYK's colors its own way: Pillow's are the rule)
     im('im-arithmetic', picture(16, 16), '-define', 'jpeg:arithmetic-coding=true')
     cases[-1] = cases[-1][:3] + ('unsupported',)
     pic = picture(100, 75)
@@ -787,7 +787,7 @@ def made_cases():
 
 # the reasons the rules give for kinds of JPEG imagelib doesn't read yet, and libjpeg does
 NOT_YET = ('progressive JPEG, which isn\'t supported yet', 'arithmetic coding, which isn\'t supported',
-           '12-bit samples, which aren\'t supported', 'four components (CMYK), which isn\'t supported',
+           '12-bit samples, which aren\'t supported',
            'lossless JPEG, which isn\'t supported')
 
 

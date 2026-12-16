@@ -1,0 +1,76 @@
+# medialib's AVIF pictures, every day: small ones of each depth, chroma and kind (avifcases.phi, made by
+# tools/media/avif_check.py, which checks many more against libavif), their pixels by CRC-32; then each
+# changed at random (a fixed seed), which must end in a picture or a reason.
+use medialib;
+use avifcases;
+use memory.mem;
+use data.crc32;
+
+phi.TestAvif:Library
+{
+	u32 seed: 0x24681357;
+
+	[SuiteMain]
+		call MediaLib.Start;
+		int n: MdAvifCases.names.len;
+		int right: 0;
+		while int i: 0; i < n; i++;
+			ptr<u8> data: (addr MdAvifCases.data) + MdAvifCases.starts:i;
+			u32 size: MdAvifCases.starts:(i + 1) - MdAvifCases.starts:i;
+			ptr<u32> px: (MdAvif.Decode: data size);
+			if px is 0
+				log MdAvifCases.names:i ': ' MdAvif.error '\n';
+				continue;
+			;;
+			u32 crc: 0;
+			call crc is Crc32.Add: 0 px as ptr<u8> (MdAvif.w * MdAvif.h * 4) as u32;
+			if (MdAvif.Is: data size) and crc is MdAvifCases.crcs:i and MdAvif.w is MdAvifCases.sizes:(i * 2) and MdAvif.h is MdAvifCases.sizes:(i * 2 + 1)
+				right++;
+			;;
+			else
+				log MdAvifCases.names:i ': ' MdAvif.w ' by ' MdAvif.h ', its pixels are wrong\n';
+			;;
+			free px;
+		;;
+		log right ' of ' n ' pictures as libavif makes them\n';
+		int shown: 0;
+		int refused: 0;
+		while int i: 0; i < n; i++;
+			ptr<u8> data: (addr MdAvifCases.data) + MdAvifCases.starts:i;
+			u32 size: MdAvifCases.starts:(i + 1) - MdAvifCases.starts:i;
+			ptr<u8> work: new u8[size];
+			while int k: 0; k < 24; k++;
+				call Mem.Copy: work data size;
+				u32 length: size;
+				if k % 6 is 5
+					length is 1 + (Next) % size;
+				;;
+				else
+					while int j: 0; j <= k % 4; j++;
+						u32 span: size;
+						if (k & 1) is 0 and span > 320
+							span is 320;
+						;;
+						work:((Next) % span) is ((Next) & 255) as u8;
+					;;
+				;;
+				ptr<u32> px: (MdAvif.Decode: work length 1000000);
+				if px is 0
+					refused++;
+					if MdAvif.error.len is 0
+						log 'refused with no reason\n';
+					;;
+					continue;
+				;;
+				shown++;
+				free px;
+			;;
+			free work;
+		;;
+		log 'changed at random: ' shown ' shown, ' refused ' refused\n';
+	[end]
+
+	[Next: : u32]
+		seed is seed * 1664525 + 1013904223;
+	[end: seed >> 8]
+}

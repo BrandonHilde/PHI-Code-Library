@@ -58,6 +58,7 @@ phi.Img:Library
 	const int QOI: 7;
 	const int TGA: 8;
 	const int ICO: 9;           # and CUR
+	const int AVIF: 10;         # (if the program gives a decoder: see avif)
 
 	# the ways of scaling, for Scale
 	const int NEAREST: 0;
@@ -68,6 +69,11 @@ phi.Img:Library
 
 	# the most an image's pixels may take, whatever max_pixels says: 2 GB
 	const u32 MOST_PIXELS: 0x1FFFFFFF;
+
+	# AVIF's pictures are AV1's, whose decoder is medialib's and big: a program that has medialib
+	# and wants them says so, with Img.avif is addr MdAvif.ForImg. It's given the bytes, their length, the most pixels
+	# a picture may have, and where its width and height go; it gives the pixels, on the heap, or 0.
+	method<ptr<u8> u32 u32 ptr<int>: ptr<u32>> avif: 0;
 
 	str error: [383];   # why the last call failed
 	u32 max_pixels;     # the most pixels an image may have; 0 means DEFAULT_MAX_PIXELS
@@ -98,6 +104,18 @@ phi.Img:Library
 		if length >= 14 and data:0 is 'q' and data:1 is 'o' and data:2 is 'i' and data:3 is 'f'
 			return QOI;
 		;;
+		if length >= 16 and data:4 is 'f' and data:5 is 't' and data:6 is 'y' and data:7 is 'p'
+			# (an ISO file: what kind, its brands say)
+			u32 stop: ((data:2 as u32) << 8) | data:3;
+			if stop > length or data:0 is not 0 or data:1 is not 0
+				stop is 16;
+			;;
+			while u32 p: 8; p + 4 <= stop; p++ 4;
+				if data:p is 'a' and data:(p + 1) is 'v' and data:(p + 2) is 'i' and (data:(p + 3) is 'f' or data:(p + 3) is 's')
+					return AVIF;
+				;;
+			;;
+		;;
 		# (the last two have no mark of their own, only numbers that must make sense)
 		if length > 0x7FFFFFFF return UNKNOWN;
 		ImgSimple s;
@@ -123,12 +141,40 @@ phi.Img:Library
 			is WEBP
 				return (DecodeWebp: data length);
 			;;
+			is AVIF
+				return (DecodeAvif: data length);
+			;;
 			is PNM QOI TGA ICO
 				return (DecodeSimple: data length (Format: data length));
 			;;
 		;;
 		error is 'not an image format imagelib reads';
 	[end: 0]
+
+	# an AVIF file, by the program's decoder; 0 if it can't be read, with the reason in error
+	[DecodeAvif: ptr<u8> data: 0; u32 length: 0; : ptr<ImgImage>]
+		error is '';
+		orientation is 1;
+		if avif is 0
+			error is 'AVIF, which this program has no decoder for';
+			return 0;
+		;;
+		int size: 0 0;
+		ptr<u32> px: (avif: data length (Limit) addr size);
+		if px is 0
+			error is 'the AVIF can't be read';
+			return 0;
+		;;
+		ptr<ImgImage> image: new ImgImage;
+		if image is 0
+			free px;
+			error is 'out of memory';
+			return 0;
+		;;
+		image.w is size:0;
+		image.h is size:1;
+		image.pixels is px;
+	[end: image]
 
 	# a PNM, QOI, TGA or ICO file (format says which: Format's answer); 0 if it can't be read, with the
 	# reason in error
@@ -952,6 +998,9 @@ phi.Img:Library
 		if d.plane2 is not 0
 			free d.plane2;
 		;;
+		if d.plane3 is not 0
+			free d.plane3;
+		;;
 		if d.coef0 is not 0
 			free d.coef0;
 		;;
@@ -960,6 +1009,9 @@ phi.Img:Library
 		;;
 		if d.coef2 is not 0
 			free d.coef2;
+		;;
+		if d.coef3 is not 0
+			free d.coef3;
 		;;
 		if d.padded is not 0
 			free d.padded;

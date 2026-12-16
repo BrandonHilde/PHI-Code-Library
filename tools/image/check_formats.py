@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check imagelib's PNM, QOI, TGA, ICO, animated PNG and animated WebP against other decoders:
+"""Check imagelib's CMYK JPEG, PNM, QOI, TGA, ICO, animated PNG and animated WebP against other decoders:
 
     python3 tools/image/check_formats.py [--keep]
     python3 tools/image/check_formats.py --cases        (make libs/image/formatcases.phi, for test_formats)
@@ -135,6 +135,23 @@ def still():
     noalpha = np.dstack([rgb[..., ::-1], np.zeros((h, w), np.uint8)])
     out.append(('noalpha.tga', head(2, 32, 0x28) + noalpha.tobytes(), full(rgb), 0))
     out.append(('mirror.tga', head(2, 24, 0x30) + rgb[:, ::-1, ::-1].tobytes(), full(rgb), 0))
+
+    # ---- JPEG of four inks: CMYK and YCCK, each way of keeping it. Pillow says what they look like
+    inks = np.dstack([rgb, np.clip(gray.astype(int) // 2 + 20, 0, 255).astype(np.uint8)])
+    kinds = [('cmyk.jpg', {}), ('cmykprog.jpg', {'progressive': True}), ('cmyk420.jpg', {'subsampling': 2}), ('cmykbest.jpg', {'quality': 100})]
+    for name, kw in kinds:
+        f = io.BytesIO()
+        Image.fromarray(inks, 'CMYK').save(f, 'JPEG', **kw)
+        d = f.getvalue()
+        out.append((name, d, full(np.array(Image.open(io.BytesIO(d)).convert('RGB'))), 0))
+        # the same with no Adobe marker: the inks the right way up
+        i = d.index(b'\xff\xee')
+        e = d[:i] + d[i + 2 + struct.unpack('>H', d[i + 2:i + 4])[0]:]
+        out.append(('plain' + name, e, full(np.array(Image.open(io.BytesIO(e)).convert('RGB'))), 0))
+        # and said to be YCCK
+        e = bytearray(d)
+        e[i + 15] = 2
+        out.append(('ycck' + name, bytes(e), full(np.array(Image.open(io.BytesIO(bytes(e))).convert('RGB'))), 0))
 
     # ---- ICO: Pillow's (PNG inside, or BMP), several sizes, and depths made here
     big = 16 if SMALL else 64

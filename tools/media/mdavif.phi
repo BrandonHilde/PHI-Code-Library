@@ -1,0 +1,57 @@
+# A picture's pixels as MdAvif makes them, for tools/media/avif_check.py: "W H", and the pixels in OUT
+# (0xAARRGGBB, little-endian); or "refused: why". With --planes, its decoded planes instead
+# of pixels: "W H CW CH BITS", and their 16-bit samples.
+#
+#   mdavif [--planes] FILE OUT
+use medialib;
+use user.wholefile;
+
+phi.MdAvifTool:Program
+{
+	str args: '';
+	args is (OS.Arguments);
+	str word[4];
+	int words: 0;
+	int i: 0;
+	bln planes: false;
+	while args:i is not 0
+		str w: '';
+		while args:i is ' '
+			i++;
+		;;
+		while args:i is not 0 and args:i is not ' '
+			w++ args:i as chr;
+			i++;
+		;;
+		if w is '--planes'
+			planes is true;
+		;;
+		elif w.len > 0 and words < 4
+			word:words is w;
+			words++;
+		;;
+	;;
+	int size: (WholeFile.Size: word:0);
+	if words < 2 or size < 0
+		log 'no file\n';
+		exit 2;
+	;;
+	ptr<u8> data: new u8[size + 1];
+	int got: (OS.ReadFile: word:0 data size);
+	call MediaLib.Start;
+	MdAvif.keep_planes is planes;
+	int t0: (OS.GetTicks);
+	ptr<u32> px: (MdAvif.Decode: data got as u32);
+	if px is 0
+		log 'refused: ' MdAvif.error '\n';
+		exit 1;
+	;;
+	if planes
+		log MdAvif.kept.w ' ' MdAvif.kept.h ' ' MdAvif.kept.cw ' ' MdAvif.kept.ch ' ' MdAvif.kept.bits ' matrix ' MdAvif.kept.matrix ' full ' MdAvif.kept.full '\n';
+		int wrote: (OS.WriteFile: word:1 MdAvif.kept.y as ptr<u8> (MdAvif.kept.w * MdAvif.kept.h + MdAvif.kept.cw * MdAvif.kept.ch * 2) * 2);
+	;;
+	else
+		log MdAvif.w ' ' MdAvif.h ' alpha ' MdAvif.has_alpha ' took ' (OS.GetTicks) - t0 '\n';
+		int wrote: (OS.WriteFile: word:1 px as ptr<u8> MdAvif.w * MdAvif.h * 4);
+	;;
+}

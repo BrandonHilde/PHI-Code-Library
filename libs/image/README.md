@@ -42,7 +42,7 @@ These names are the API. Everything else the library declares (`ImgBmp`, `ImgBmp
 | `Img.OpenGifAnimation: data length` → | The same, as a GIF whatever its first bytes say |
 | `Img.NextFrame: animation` → | Draws the next frame into `animation.frame`: true, or false when there are no more (`Img.error` says why if damage ends it, and is `''` at its end) |
 | `Img.CloseAnimation: animation` | Gives back an animation's memory, its frame too (0 does nothing) |
-| `Img.Format: data length` → | Which format the bytes are in, from their first few: `Img.BMP`, `Img.PNG`, `Img.JPEG`, `Img.GIF`, `Img.WEBP`, `Img.PNM`, `Img.QOI`, `Img.TGA`, `Img.ICO`, or `Img.UNKNOWN` |
+| `Img.Format: data length` → | Which format the bytes are in, from their first few: `Img.BMP`, `Img.PNG`, `Img.JPEG`, `Img.GIF`, `Img.WEBP`, `Img.PNM`, `Img.QOI`, `Img.TGA`, `Img.ICO`, `Img.AVIF`, or `Img.UNKNOWN` |
 | `Img.Scale: image new_w new_h how` → | A new image, `image` scaled to `new_w` by `new_h`, as Pillow's `Image.resize` scales it; `how` is `Img.BILINEAR` (the default) or `Img.NEAREST`. The old image is left as it was. 0 with the reason in `Img.error` if it can't be (the new size counts against `max_pixels`) |
 | `Img.EncodePng: image level size_out` → | The image as a PNG file: its bytes on the heap (the caller frees them), their count in `size_out`; 0 with the reason in `Img.error` if it can't be. `level` is corelib's deflate's, 0 to 9 (6 if it's neither). [Writing PNG](#writing-png) says which kind of PNG it makes |
 | `Img.Free: image` | Gives back an image's memory (0 does nothing) |
@@ -177,8 +177,12 @@ smooths each block from its neighbors' DC values, and imagelib shows the blocks 
 pixels aren't compared with libjpeg's; every other is.
 
 **Refused** is only what libjpeg refuses: headers and tables that are wrong, and a file with no image in it.
-**Not done** (refused, saying so): lossless, hierarchical and arithmetic coding, 12-bit samples, and four
-components (CMYK).
+**Not done** (refused, saying so): lossless, hierarchical and arithmetic coding, and 12-bit samples.
+
+**Four components** are print's inks, CMYK, or YCCK (an Adobe marker says so). They're taken as kept upside
+down (255: no ink), as Adobe keeps them, whatever the file says, which is what browsers and Pillow do, and made
+RGB by what each ink and the black let through: the same pixels as Pillow 11.1. A color profile isn't applied,
+so a print's colors are near, not exact.
 
 ## GIF
 
@@ -263,6 +267,17 @@ it, and leaves behind what the file says: the frame, nothing, or (APNG's) what w
 (`imagelib/frames.phi`). Each frame is put in a small file of its own and read by the still decoder, so
 everything they read works in an animation. An APNG whose first picture is only for programs that don't
 animate leaves it out. One that can't be read as an animation is read as a still image.
+
+## AVIF
+
+AVIF's pictures are AV1's, and AV1's decoder is [medialib](../media)'s: far bigger than all of imagelib. So imagelib
+knows an AVIF when it sees one (`Img.AVIF`), and reads it if the program gives it the decoder:
+
+```phi
+use imagelib;
+use medialib;
+Img.avif is addr MdAvif.ForImg;
+```
 
 ## PNM, QOI, TGA and ICO
 

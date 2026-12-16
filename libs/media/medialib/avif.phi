@@ -1,0 +1,1072 @@
+# AVIF pictures (AV1 Image File Format, on ISO/IEC 23008-12's HEIF): an AV1 key frame in MP4's boxes,
+# made pixels.
+#
+#   ptr<u32> px: (MdAvif.Decode: bytes length most_pixels);    # 0xAARRGGBB, MdAvif.w by MdAvif.h,
+#   if px is 0 ... MdAvif.error says why ...                    # a row at a time from the top; free it
+#
+# imagelib reads AVIF with it, in a program that has both and says Img.avif is addr MdAvif.ForImg.
+#
+# The file's a list of items: the primary one is the picture, AV1 or a grid of AV1 tiles; another may be its
+# alpha; and properties say its size, what its colours mean, and how it's turned. A moving AVIF
+# shows its still picture. Any bit depth and chroma AV1 has; pictures of more than 8 bits are rounded to it.
+# Colours are as the file's numbers (nclx, or the stream's) have them; an ICC profile isn't applied, and
+# HDR's (PQ, HLG) is shown as it is.
+
+use memory.mem;
+use medialib.av1;
+
+# an item, as the file describes it
+struct.MdAvifItem
+{
+	int id;
+	int type;                   # 1 AV1, 2 a grid, 0 another
+	# where its bytes are: at most so many pieces, put together
+	int pieces;
+	u32 from[16];
+	u32 size[16];
+	int base;                   # 0 the file, 1 the idat box
+	int alpha_of;               # the item it's the alpha of, or 0
+	int tiles[64];              # a grid's
+	int tile_n;
+	# its properties
+	int w;
+	int h;
+	bln is_alpha;
+	int turn;                   # quarters counter-clockwise
+	int mirror;                 # 0 none, 1 top to bottom, 2 left to right
+	bln nclx;
+	int matrix;
+	bln full;
+	u32 crop[8];                # clean aperture, as four fractions
+	bln cropped;
+	bln hard;                   # it has one that must be understood and isn't
+}
+
+# what's being decoded into: a picture's planes' worth, as bytes or 16-bit samples
+struct.MdAvifPlanes
+{
+	ptr<u16> y;                 # always 16-bit samples here
+	ptr<u16> u;
+	ptr<u16> v;
+	int w;
+	int h;
+	int cw;                     # the colour planes' (0: gray)
+	int ch;
+	int bits;
+	int matrix;
+	bln full;
+}
+
+phi.MdAvif:Library
+{
+	str error: [120];
+	int w: 0;
+	int h: 0;
+	bln has_alpha: false;
+	method<ptr<u8> int> run_jobs;       # as MdAv1's: the program's threads, if it gives any
+
+	bln keep_planes: false;     # (for tools/media/avif_check.py: kept has the last one's planes)
+	MdAvifPlanes kept;
+
+	const int MOST_ITEMS: 80;
+
+	ptr<u8> d: 0;
+	u32 n: 0;
+	ptr<MdAvifItem> items: 0;
+	int item_n: 0;
+	int primary: 0;
+	u32 idat_at: 0;
+	u32 idat_n: 0;
+	# the properties, by number: what box, where its contents are and their size
+	int prop_kind[256];
+	u32 prop_at[256];
+	u32 prop_n[256];
+	int props: 0;
+
+	# whether the bytes are an AVIF: ftyp, with a brand of its
+	[Is: ptr<u8> data: 0; u32 length: 0; : bln]
+		if length < 16 or not (Tag: data + 4 'ftyp') return false;
+		u32 size: ((data:0 as u32) << 24) | ((data:1 as u32) << 16) | ((data:2 as u32) << 8) | data:3;
+		if size > length
+			size is length;
+		;;
+		if size > 256
+			size is 256;
+		;;
+		u32 p: 8;
+		while p + 4 <= size
+			if p is not 12
+				if (Tag: data + p 'avif') or (Tag: data + p 'avis') return true;
+			;;
+			p++ 4;
+		;;
+	[end: false]
+
+	[Tag: ptr<u8> p: 0; ptr<u8> name: 0; : bln]
+	[end: p:0 is name:0 and p:1 is name:1 and p:2 is name:2 and p:3 is name:3]
+
+	# for imagelib's Img.avif: the same, the size put where it's asked
+	[ForImg: ptr<u8> data: 0; u32 length: 0; u32 most: 0; ptr<int> size: 0; : ptr<u32>]
+		ptr<u32> px: (Decode: data length most);
+		size:0 is w;
+		size:1 is h;
+	[end: px]
+
+	[Decode: ptr<u8> data: 0; u32 length: 0; u32 most: 0x4000000; : ptr<u32>]
+		error is '';
+		w is 0;
+		h is 0;
+		has_alpha is false;
+		if data is 0 or length > 0x7FFFFFFF
+			error is 'no data was given, or more than 2 GB';
+			return 0;
+		;;
+		d is data;
+		n is length;
+		item_n is 0;
+		props is 0;
+		primary is 0;
+		idat_at is 0;
+		idat_n is 0;
+		items is new MdAvifItem[MOST_ITEMS];
+		if items is 0
+			error is 'out of memory';
+			return 0;
+		;;
+		call Mem.Fill: items as ptr<u8> 0 (MOST_ITEMS * sizeof MdAvifItem) as u32;
+		ptr<u32> px: 0;
+		if call px is Read: most throws err
+			error is err.text;
+			px is 0;
+		;;
+		free items;
+		items is 0;
+	[end: px]
+
+	# ---------------------------------------------------------------- boxes
+
+	[U16: u32 p: 0; : u32]
+		if p > n or n - p < 2
+			throw 'the file is cut short';
+		;;
+	[end: ((d:p as u32) << 8) | d:(p + 1)]
+
+	[U32: u32 p: 0; : u32]
+	[end: ((U16: p) << 16) | (U16: p + 2)]
+
+	[U8: u32 p: 0; : u32]
+		if p >= n
+			throw 'the file is cut short';
+		;;
+	[end: d:p]
+
+	# a number of size bytes (0, 4 or 8: what iloc has), which must fit 32 bits
+	[Sized: u32 p: 0; u32 size: 0; : u32]
+		if size is 0 return 0;
+		if size is 4 return (U32: p);
+		if (U32: p) is not 0
+			throw 'an AVIF of more than 4 GB';
+		;;
+	[end: (U32: p + 4)]
+
+	# the box at p, inside what ends at stop: its contents' start, and its end in box_end
+	u32 box_end: 0;
+	[Box: u32 p: 0; u32 stop: 0; : u32]
+		u32 size: (U32: p);
+		u32 body: p + 8;
+		if size is 1
+			size is (Sized: p + 8 8);
+			body is p + 16;
+		;;
+		elif size is 0
+			size is stop - p;
+		;;
+		if size < body - p or size > stop - p
+			throw 'a box that runs past the end of the one it's in';
+		;;
+		box_end is p + size;
+	[end: body]
+
+	[Read: u32 most: 0; : ptr<u32>]
+		u32 p: 0;
+		bln found: false;
+		while p + 8 <= n and not found
+			u32 body: (Box: p n);
+			u32 e: box_end;
+			if (Tag: d + p + 4 'meta')
+				call Meta: body + 4 e;
+				found is true;
+			;;
+			p is e;
+		;;
+		if not found
+			throw 'an AVIF with no still picture in it';
+		;;
+		ptr<MdAvifItem> it: (Item: primary);
+		if it is 0
+			throw 'the picture the file says is its main one isn't there';
+		;;
+		if it.hard
+			throw 'a picture with a property medialib doesn't know';
+		;;
+		MdAvifPlanes main;
+		call Mem.Fill: (addr main) as ptr<u8> 0 sizeof MdAvifPlanes;
+		MdAvifPlanes clear;
+		call Mem.Fill: (addr clear) as ptr<u8> 0 sizeof MdAvifPlanes;
+		ptr<u32> px: 0;
+		if call px is Made: it addr main addr clear most throws err
+			call Drop: addr main;
+			call Drop: addr clear;
+			throw err.text;
+		;;
+		if keep_planes
+			kept.y is main.y;
+			kept.w is main.w;
+			kept.h is main.h;
+			kept.cw is main.cw;
+			kept.ch is main.ch;
+			kept.bits is main.bits;
+			kept.matrix is main.matrix;
+			kept.full is main.full;
+			main.y is 0;
+		;;
+		call Drop: addr main;
+		call Drop: addr clear;
+	[end: px]
+
+	[Drop: ptr<MdAvifPlanes> p: 0;]
+		if p.y is not 0
+			free p.y;
+		;;
+		p.y is 0;
+	[end]
+
+	[Item: int id: 0; : ptr<MdAvifItem>]
+		while int i: 0; i < item_n; i++;
+			ptr<MdAvifItem> it: items + i * sizeof MdAvifItem;
+			if it.id is id return it;
+		;;
+	[end: 0 as ptr<MdAvifItem>]
+
+	# an item not seen before is added
+	[Need: int id: 0; : ptr<MdAvifItem>]
+		ptr<MdAvifItem> it: (Item: id);
+		if it is not 0 return it;
+		if item_n >= MOST_ITEMS
+			throw 'an AVIF of more pictures than medialib takes';
+		;;
+		it is items + item_n * sizeof MdAvifItem;
+		it.id is id;
+		item_n++;
+	[end: it]
+
+	[Meta: u32 p: 0; u32 stop: 0;]
+		# (what iref and ipma say is about items iinf and iloc list, in any order)
+		u32 start: p;
+		while p + 8 <= stop
+			u32 b: (Box: p stop);
+			u32 e: box_end;
+			ptr<u8> tag: d + p + 4;
+			if (Tag: tag 'pitm')
+				if (U8: b) is 0
+					primary is (U16: b + 4) as int;
+				;;
+				else
+					primary is (U32: b + 4) as int;
+				;;
+			;;
+			elif (Tag: tag 'idat')
+				idat_at is b;
+				idat_n is e - b;
+			;;
+			elif (Tag: tag 'iinf')
+				u32 count: (U16: b + 4);
+				u32 q: b + 6;
+				if (U8: b) is not 0
+					count is (U32: b + 4);
+					q is b + 8;
+				;;
+				while count > 0 and q + 8 <= e
+					u32 c: (Box: q e);
+					u32 next_: box_end;
+					u32 version: (U8: c);
+					if (Tag: d + q + 4 'infe') and version >= 2
+						int id: (U16: c + 4) as int;
+						u32 t: c + 8;
+						if version >= 3
+							id is (U32: c + 4) as int;
+							t is c + 10;
+						;;
+						u32 kind: (U32: t);
+						# (only those that can matter: a file can list a great many others)
+						if kind is 0x61763031 or kind is 0x67726964
+							ptr<MdAvifItem> it: (Need: id);
+							it.type is 1;
+							if kind is 0x67726964
+								it.type is 2;
+							;;
+						;;
+					;;
+					q is next_;
+					count--;
+				;;
+			;;
+			p is e;
+		;;
+		p is start;
+		while p + 8 <= stop
+			u32 b: (Box: p stop);
+			u32 e: box_end;
+			ptr<u8> tag: d + p + 4;
+			if (Tag: tag 'iloc')
+				call Places: b e;
+			;;
+			elif (Tag: tag 'iref')
+				call References: b e;
+			;;
+			elif (Tag: tag 'iprp')
+				call Properties: b e;
+			;;
+			p is e;
+		;;
+	[end]
+
+	[Places: u32 b: 0; u32 e: 0;]
+		u32 version: (U8: b);
+		u32 sizes: (U16: b + 4);
+		u32 off_n: sizes >> 12;
+		u32 len_n: (sizes >> 8) & 15;
+		u32 base_n: (sizes >> 4) & 15;
+		u32 index_n: sizes & 15;
+		if version is 0
+			index_n is 0;
+		;;
+		u32 q: b + 6;
+		u32 count: 0;
+		if version < 2
+			count is (U16: q);
+			q++ 2;
+		;;
+		else
+			count is (U32: q);
+			q++ 4;
+		;;
+		while count > 0 and q < e
+			count--;
+			int id: 0;
+			if version < 2
+				id is (U16: q) as int;
+				q++ 2;
+			;;
+			else
+				id is (U32: q) as int;
+				q++ 4;
+			;;
+			int how: 0;
+			if version > 0
+				how is ((U16: q) & 15) as int;
+				q++ 2;
+			;;
+			q++ 2;
+			u32 base: (Sized: q base_n);
+			q++ base_n;
+			u32 many: (U16: q);
+			q++ 2;
+			ptr<MdAvifItem> it: (Item: id);
+			while u32 k: 0; k < many; k++;
+				q++ index_n;
+				u32 off: (Sized: q off_n);
+				q++ off_n;
+				u32 len: (Sized: q len_n);
+				q++ len_n;
+				if it is 0
+					continue;
+				;;
+				if k >= 16 or off > 0xFFFFFFFF - base
+					throw 'a picture in more pieces than medialib takes';
+				;;
+				it.from:k is base + off;
+				it.size:k is len;
+				it.pieces is k as int + 1;
+				it.base is how;
+			;;
+		;;
+	[end]
+
+	[References: u32 b: 0; u32 e: 0;]
+		u32 version: (U8: b);
+		u32 q: b + 4;
+		u32 id_n: 2;
+		if version is not 0
+			id_n is 4;
+		;;
+		while q + 8 <= e
+			u32 c: (Box: q e);
+			u32 next_: box_end;
+			int from: (Id: c id_n);
+			u32 many: (U16: c + id_n);
+			ptr<MdAvifItem> it: (Item: from);
+			u32 at_: c + id_n + 2;
+			while u32 k: 0; k < many and at_ + id_n <= next_; k++;
+				int to_: (Id: at_ id_n);
+				at_++ id_n;
+				if it is not 0
+					if (Tag: d + q + 4 'auxl')
+						it.alpha_of is to_;
+					;;
+					elif (Tag: d + q + 4 'dimg')
+						if it.tile_n >= 64
+							throw 'a grid of more than 64 tiles';
+						;;
+						it.tiles:(it.tile_n) is to_;
+						it.tile_n++;
+					;;
+				;;
+			;;
+			q is next_;
+		;;
+	[end]
+
+	[Id: u32 p: 0; u32 size: 0; : int]
+		if size is 2 return (U16: p) as int;
+	[end: (U32: p) as int]
+
+	const int ISPE: 1;
+	const int COLR: 2;
+	const int AUXC: 3;
+	const int IROT: 4;
+	const int IMIR: 5;
+	const int CLAP: 6;
+
+	[Properties: u32 b: 0; u32 e: 0;]
+		u32 q: b;
+		while q + 8 <= e
+			u32 c: (Box: q e);
+			u32 next_: box_end;
+			if (Tag: d + q + 4 'ipco')
+				u32 r: c;
+				while r + 8 <= next_ and props < 255
+					u32 f: (Box: r next_);
+					ptr<u8> tag: d + r + 4;
+					props++;
+					prop_at:props is f;
+					prop_n:props is box_end - f;
+					prop_kind:props is 0;
+					if (Tag: tag 'ispe')
+						prop_kind:props is ISPE;
+					;;
+					elif (Tag: tag 'colr')
+						prop_kind:props is COLR;
+					;;
+					elif (Tag: tag 'auxC')
+						prop_kind:props is AUXC;
+					;;
+					elif (Tag: tag 'irot')
+						prop_kind:props is IROT;
+					;;
+					elif (Tag: tag 'imir')
+						prop_kind:props is IMIR;
+					;;
+					elif (Tag: tag 'clap')
+						prop_kind:props is CLAP;
+					;;
+					elif not (Tag: tag 'av1C') and not (Tag: tag 'pixi') and not (Tag: tag 'pasp')
+						prop_kind:props is -1;
+					;;
+					r is box_end;
+				;;
+			;;
+			elif (Tag: d + q + 4 'ipma')
+				u32 version: (U8: c);
+				bln wide: ((U8: c + 3) & 1) is 1;
+				u32 count: (U32: c + 4);
+				u32 r: c + 8;
+				while count > 0 and r < next_
+					count--;
+					u32 id_n: 2;
+					if version > 0
+						id_n is 4;
+					;;
+					ptr<MdAvifItem> it: (Item: (Id: r id_n));
+					r++ id_n;
+					u32 many: (U8: r);
+					r++;
+					while many > 0
+						many--;
+						u32 v: (U8: r);
+						bln must: v >= 128;
+						v is v & 127;
+						r++;
+						if wide
+							v is (v << 8) | (U8: r);
+							r++;
+						;;
+						if it is not 0 and v > 0 and v <= props as u32
+							call Apply: it v as int must;
+						;;
+					;;
+				;;
+			;;
+			q is next_;
+		;;
+	[end]
+
+	[Apply: ptr<MdAvifItem> it: 0; int i: 0; bln must: false;]
+		u32 p: prop_at:i;
+		u32 size: prop_n:i;
+		when prop_kind:i
+			is ISPE
+				it.w is (U32: p + 4) as int;
+				it.h is (U32: p + 8) as int;
+			;;
+			is COLR
+				if size >= 11 and (Tag: d + p 'nclx')
+					it.nclx is true;
+					it.matrix is (U16: p + 8) as int;
+					it.full is (U8: p + 10) >= 128;
+				;;
+			;;
+			is AUXC
+				# (its name ends in auxiliary:alpha, or auxid:1 in older files)
+				u32 k: p + 4;
+				while k + 5 <= p + size
+					if (Tag: d + k ':alp') or ((Tag: d + k 'xid:') and d:(k + 4) is '1')
+						it.is_alpha is true;
+					;;
+					k++;
+				;;
+			;;
+			is IROT
+				it.turn is ((U8: p) & 3) as int;
+			;;
+			is IMIR
+				it.mirror is 1 + ((U8: p) & 1) as int;
+			;;
+			is CLAP
+				if size >= 32
+					it.cropped is true;
+					while int k: 0; k < 8; k++;
+						it.crop:k is (U32: p + (k * 4) as u32);
+					;;
+				;;
+			;;
+			is -1
+				if must
+					it.hard is true;
+				;;
+			;;
+			else
+			;;
+		;;
+	[end]
+
+	# ---------------------------------------------------------------- decoding
+
+	# an item's bytes: where they are, or put together (made set, to be freed)
+	ptr<u8> made: 0;
+	[Bytes: ptr<MdAvifItem> it: 0; ptr<u32> size: 0; : ptr<u8>]
+		made is 0;
+		if it.pieces < 1 or it.base > 1
+			throw 'a picture whose bytes the file doesn't say where to find';
+		;;
+		u32 total: 0;
+		while int k: 0; k < it.pieces; k++;
+			u32 at_: it.from:k;
+			u32 len: it.size:k;
+			u32 room: n;
+			if it.base is 1
+				room is idat_n;
+			;;
+			if at_ > room
+				throw 'a picture's bytes are past the end of the file';
+			;;
+			if len is 0
+				len is room - at_;
+				it.size:k is len;
+			;;
+			if len > room - at_
+				throw 'the file is cut short';
+			;;
+			if it.base is 1
+				it.from:k is at_ + idat_at;
+			;;
+			total++ len;
+		;;
+		it.base is 0;
+		size:0 is total;
+		if it.pieces is 1 return d + it.from:0;
+		made is new u8[total];
+		if made is 0
+			throw 'out of memory';
+		;;
+		u32 put: 0;
+		while int k: 0; k < it.pieces; k++;
+			call Mem.Copy: made + put d + it.from:k it.size:k;
+			put++ it.size:k;
+		;;
+	[end: made]
+
+	# the picture's pixels: its planes, its alpha's, and then turned as it says
+	[Made: ptr<MdAvifItem> it: 0; ptr<MdAvifPlanes> main: 0; ptr<MdAvifPlanes> clear: 0; u32 most: 0; : ptr<u32>]
+		if it.type is 0
+			throw 'a picture that isn't AV1';
+		;;
+		call Planes: it main most;
+		if it.nclx
+			main.matrix is it.matrix;
+			main.full is it.full;
+		;;
+		while int i: 0; i < item_n; i++;
+			ptr<MdAvifItem> a: items + i * sizeof MdAvifItem;
+			if a.is_alpha and a.alpha_of is it.id and not has_alpha
+				call Planes: a clear most;
+				has_alpha is (clear.w is main.w and clear.h is main.h);
+			;;
+		;;
+		ptr<u32> px: new u32[main.w * main.h];
+		if px is 0
+			throw 'out of memory';
+		;;
+		call Colours: main px;
+		if has_alpha
+			call Alpha: clear px;
+		;;
+		w is main.w;
+		h is main.h;
+		if it.cropped
+			px is (Cropped: it px);
+		;;
+		while int k: 0; k < it.turn; k++;
+			px is (Turned: px);
+		;;
+		if it.mirror > 0
+			call Mirrored: px it.mirror;
+		;;
+	[end: px]
+
+	# an item decoded: its own picture, or its grid's
+	[Planes: ptr<MdAvifItem> it: 0; ptr<MdAvifPlanes> to_: 0; u32 most: 0;]
+		if it.type is 1
+			call One: it to_ most 0 0 0 0;
+			return;
+		;;
+		if it.type is not 2
+			throw 'a picture that isn't AV1';
+		;;
+		u32 size: 0;
+		ptr<u8> g: (Bytes: it addr size);
+		if size < 8 or made is not 0
+			if made is not 0
+				free made;
+			;;
+			throw 'a damaged grid';
+		;;
+		int rows: g:2 as int + 1;
+		int cols: g:3 as int + 1;
+		int gw: 0;
+		int gh: 0;
+		if (g:1 & 1) is 1
+			if size < 12
+				throw 'a damaged grid';
+			;;
+			gw is (((g:4 as u32) << 24) | ((g:5 as u32) << 16) | ((g:6 as u32) << 8) | g:7) as int;
+			gh is (((g:8 as u32) << 24) | ((g:9 as u32) << 16) | ((g:10 as u32) << 8) | g:11) as int;
+		;;
+		else
+			gw is (((g:4 as u32) << 8) | g:5) as int;
+			gh is (((g:6 as u32) << 8) | g:7) as int;
+		;;
+		if rows * cols is not it.tile_n or gw < 1 or gh < 1
+			throw 'a damaged grid';
+		;;
+		if (gw as u64) * (gh as u64) > most as u64
+			throw gw ' by ' gh ' is more than the limit of ' most ' pixels';
+		;;
+		while int i: 0; i < it.tile_n; i++;
+			ptr<MdAvifItem> t: (Item: it.tiles:i);
+			if t is 0
+				throw 'a grid's tile isn't there';
+			;;
+			if t.type is not 1
+				throw 'a grid's tile isn't AV1';
+			;;
+			call One: t to_ most i % cols i / cols gw gh;
+		;;
+	[end]
+
+	# An AV1 picture into planes: they're made for it, or (in a grid, gw by gh) for the first tile, and it
+	# goes where column col and row row of tiles its size are.
+	[One: ptr<MdAvifItem> it: 0; ptr<MdAvifPlanes> to_: 0; u32 most: 0; int col: 0; int row: 0; int gw: 0; int gh: 0;]
+		# (what the file says it is, before anything that big is decoded)
+		if it.w > 0 and it.h > 0 and (it.w as u64) * (it.h as u64) > most as u64
+			throw it.w ' by ' it.h ' is more than the limit of ' most ' pixels';
+		;;
+		u32 size: 0;
+		ptr<u8> bytes: (Bytes: it addr size);
+		ptr<u8> mine: made;
+		ptr<MdAv1> a: (MdAv1Dec.New);
+		if a is 0
+			if mine is not 0
+				free mine;
+			;;
+			throw 'out of memory';
+		;;
+		a.any_format is true;
+		a.run_jobs is run_jobs;
+		int got: (MdAv1Dec.Decode: a bytes size as int 0);
+		bln ok: got > 0;
+		if ok
+			ok is (MdAv1Dec.Take: a);
+		;;
+		str why: '';
+		if not ok
+			why is 'its AV1: ' MdAv1Dec.error;
+			if MdAv1Dec.error.len is 0
+				why is 'its AV1 has no picture in it';
+			;;
+		;;
+		elif (a.w as u64) * (a.h as u64) > most as u64
+			why is 'more pixels than the limit';
+		;;
+		elif call Keep: a to_ col row gw gh throws err
+			why is err.text;
+		;;
+		call MdAv1Dec.Free: a;
+		if mine is not 0
+			free mine;
+		;;
+		if why.len > 0
+			throw why;
+		;;
+	[end]
+
+	[Keep: ptr<MdAv1> a: 0; ptr<MdAvifPlanes> to_: 0; int col: 0; int row: 0; int gw: 0; int gh: 0;]
+		int sx: a.subsampling_x;
+		int sy: a.subsampling_y;
+		bln gray: a.mono_chrome is 1;
+		if to_.y is 0
+			to_.w is a.w;
+			to_.h is a.h;
+			if gw > 0
+				to_.w is gw;
+				to_.h is gh;
+			;;
+			to_.cw is (to_.w + sx) >> sx;
+			to_.ch is (to_.h + sy) >> sy;
+			if gray
+				to_.cw is 0;
+				to_.ch is 0;
+			;;
+			to_.bits is a.out_bit_depth;
+			to_.matrix is a.matrix_coefficients;
+			to_.full is (a.color_range is 1);
+			int all: to_.w * to_.h + to_.cw * to_.ch * 2;
+			to_.y is new u16[all];
+			if to_.y is 0
+				throw 'out of memory';
+			;;
+			call Mem.Fill: to_.y as ptr<u8> 0 (all * 2) as u32;
+			to_.u is to_.y + to_.w * to_.h * 2;
+			to_.v is to_.u + to_.cw * to_.ch * 2;
+		;;
+		elif to_.bits is not a.out_bit_depth or (to_.cw is 0) is not gray or (not gray and to_.cw is not (to_.w + sx) >> sx)
+			throw 'a grid of tiles that aren't alike';
+		;;
+		int x: col * a.w;
+		int y: row * a.h;
+		call Plane: a.out_y a.ys a.out_bit_depth > 8 a.w a.h to_.y to_.w to_.h x y;
+		if not gray
+			int cw: (a.w + sx) >> sx;
+			int ch: (a.h + sy) >> sy;
+			call Plane: a.out_u a.uvs a.out_bit_depth > 8 cw ch to_.u to_.cw to_.ch x >> sx y >> sy;
+			call Plane: a.out_v a.uvs a.out_bit_depth > 8 cw ch to_.v to_.cw to_.ch x >> sx y >> sy;
+		;;
+	[end]
+
+	# a decoded plane, pw by ph, into one tw by th at (x, y)
+	[Plane: ptr<u8> from: 0; int stride: 0; bln wide: false; int pw: 0; int ph: 0; ptr<u16> to_: 0; int tw: 0; int th: 0; int x: 0; int y: 0;]
+		if x >= tw return;
+		if pw > tw - x
+			pw is tw - x;
+		;;
+		unsafe
+			while int r: 0; r < ph and y + r < th; r++;
+				ptr<u8> s: from + r * stride;
+				ptr<u16> t: to_ + ((y + r) * tw + x) * 2;
+				if wide
+					ptr<u16> s16: s as ptr<u16>;
+					while int c: 0; c < pw; c++;
+						t:c is s16:c;
+					;;
+				;;
+				else
+					while int c: 0; c < pw; c++;
+						t:c is s:c;
+					;;
+				;;
+			;;
+		;;
+	[end]
+
+	# ---------------------------------------------------------------- colours
+
+	# Y, U and V made pixels. Colours at half size are brought up by how near each is: three parts of
+	# the nearest to one of the next, each way.
+	[Colours: ptr<MdAvifPlanes> p: 0; ptr<u32> px: 0;]
+		int top: (1 << p.bits) - 1;
+		f64 unit: (1 << (p.bits - 8)) as f64;
+		# what Y, U and V add, in 65536ths of a step of 255
+		f64 ys: 255.0 / (219.0 * unit);
+		f64 yo: 16.0 * unit;
+		f64 cs: 255.0 / (224.0 * unit);
+		if p.full
+			ys is 255.0 / top;
+			yo is 0.0;
+			cs is 255.0 / top;
+		;;
+		int mid: 1 << (p.bits - 1);
+		f64 kr: 0.299;
+		f64 kb: 0.114;
+		when p.matrix
+			is 1
+				kr is 0.2126;
+				kb is 0.0722;
+			;;
+			is 4
+				kr is 0.30;
+				kb is 0.11;
+			;;
+			is 7
+				kr is 0.212;
+				kb is 0.087;
+			;;
+			is 9 10
+				kr is 0.2627;
+				kb is 0.0593;
+			;;
+			else
+			;;
+		;;
+		f64 kg: 1.0 - kr - kb;
+		f64 one: 65536.0;
+		int ym: (ys * one + 0.5) as int;
+		int y0: (yo * ys * one) as int - 32768;
+		int rv: (2.0 * (1.0 - kr) * cs * one + 0.5) as int;
+		int bu: (2.0 * (1.0 - kb) * cs * one + 0.5) as int;
+		int gu: (2.0 * (1.0 - kb) * kb / kg * cs * one + 0.5) as int;
+		int gv: (2.0 * (1.0 - kr) * kr / kg * cs * one + 0.5) as int;
+		bln identity: p.matrix is 0 and p.cw is p.w and p.ch is p.h;
+		bln ycgco: p.matrix is 8;
+		int uv_scale: (cs * one + 0.5) as int;
+		bln half_x: p.cw > 0 and p.cw is not p.w;
+		bln half_y: p.ch > 0 and p.ch is not p.h;
+		ptr<int> ur: new int[p.w * 2 + 2];
+		if ur is 0
+			free px;
+			throw 'out of memory';
+		;;
+		ptr<int> vr: ur + (p.w + 1) * 4;
+		unsafe
+			while int y: 0; y < p.h; y++;
+				ptr<u16> yr: p.y + y * p.w * 2;
+				ptr<u32> o: px + y * p.w * 4;
+				if p.cw > 0
+					call Row: p.u p.cw p.ch y p.w half_x half_y ur;
+					call Row: p.v p.cw p.ch y p.w half_x half_y vr;
+				;;
+				while int x: 0; x < p.w; x++;
+					int yy: yr:x * ym - y0;
+					if p.bits > 10
+						yy is (((yr:x as i64) * ym) as int) - y0;
+					;;
+					int r: yy;
+					int g: yy;
+					int b: yy;
+					if identity
+						# (green, blue and red themselves)
+						b is ur:x * ym - y0;
+						r is vr:x * ym - y0;
+					;;
+					elif p.cw > 0
+						int u: ur:x - mid;
+						int v: vr:x - mid;
+						if ycgco
+							int cg: u * uv_scale;
+							int co: v * uv_scale;
+							r is yy - cg + co;
+							g is yy + cg;
+							b is yy - cg - co;
+						;;
+						else
+							r is yy + v * rv;
+							g is yy - u * gu - v * gv;
+							b is yy + u * bu;
+						;;
+					;;
+					r is r >> 16;
+					g is g >> 16;
+					b is b >> 16;
+					if (r | g | b) & -256
+						if r < 0
+							r is 0;
+						;;
+						elif r > 255
+							r is 255;
+						;;
+						if g < 0
+							g is 0;
+						;;
+						elif g > 255
+							g is 255;
+						;;
+						if b < 0
+							b is 0;
+						;;
+						elif b > 255
+							b is 255;
+						;;
+					;;
+					o:x is 0xFF000000 | ((r as u32) << 16) | ((g as u32) << 8) | b as u32;
+				;;
+			;;
+		;;
+		free ur;
+	[end]
+
+	# row y of a colour plane at the picture's width
+	[Row: ptr<u16> c: 0; int cw: 0; int ch: 0; int y: 0; int w_: 0; bln half_x: false; bln half_y: false; ptr<int> o: 0;]
+		unsafe
+			int near: y;
+			int far: y;
+			if half_y
+				near is y >> 1;
+				far is near + 1;
+				if (y & 1) is 0
+					far is near - 1;
+				;;
+				if far < 0
+					far is 0;
+				;;
+				if far >= ch
+					far is ch - 1;
+				;;
+			;;
+			ptr<u16> a: c + near * cw * 2;
+			ptr<u16> b: c + far * cw * 2;
+			if not half_x
+				while int x: 0; x < w_; x++;
+					o:x is a:x;
+				;;
+				if half_y
+					while int x: 0; x < w_; x++;
+						o:x is (a:x * 3 + b:x + 2) >> 2;
+					;;
+				;;
+				return;
+			;;
+			while int x: 0; x < w_; x++;
+				int i: x >> 1;
+				int j: i + 1;
+				if (x & 1) is 0
+					j is i - 1;
+				;;
+				if j < 0
+					j is 0;
+				;;
+				if j >= cw
+					j is cw - 1;
+				;;
+				if half_y
+					o:x is (a:i * 9 + a:j * 3 + b:i * 3 + b:j + 8) >> 4;
+				;;
+				else
+					o:x is (a:i * 3 + a:j + 2) >> 2;
+				;;
+			;;
+		;;
+	[end]
+
+	[Alpha: ptr<MdAvifPlanes> p: 0; ptr<u32> px: 0;]
+		int top: (1 << p.bits) - 1;
+		int low: 0;
+		if not p.full
+			low is 16 << (p.bits - 8);
+			top is 219 << (p.bits - 8);
+		;;
+		while int i: 0; i < p.w * p.h; i++;
+			int v: (p.y:i as int - low) * 255 + top / 2;
+			if v < 0
+				v is 0;
+			;;
+			v is v / top;
+			if v > 255
+				v is 255;
+			;;
+			px:i is (px:i & 0xFFFFFF) | ((v as u32) << 24);
+		;;
+	[end]
+
+	# ---------------------------------------------------------------- cropped, turned, mirrored
+
+	# the part a clean aperture leaves: its size, and how far its middle is from the picture's
+	[Cropped: ptr<MdAvifItem> it: 0; ptr<u32> px: 0; : ptr<u32>]
+		while int k: 1; k < 8; k++ 2;
+			if it.crop:k is 0 return px;
+		;;
+		f64 cw: (it.crop:0 as f64) / (it.crop:1 as f64);
+		f64 ch: (it.crop:2 as f64) / (it.crop:3 as f64);
+		f64 ox: (it.crop:4 as int as f64) / (it.crop:5 as f64);
+		f64 oy: (it.crop:6 as int as f64) / (it.crop:7 as f64);
+		if cw < 1.0 or ch < 1.0 or cw > w or ch > h return px;
+		int nw: cw as int;
+		int nh: ch as int;
+		int x: (ox + (w - 1) / 2.0 - (cw - 1.0) / 2.0 + 0.5) as int;
+		int y: (oy + (h - 1) / 2.0 - (ch - 1.0) / 2.0 + 0.5) as int;
+		if x < 0 or y < 0 or x + nw > w or y + nh > h return px;
+		while int r: 0; r < nh; r++;
+			call Mem.Move: (px + r * nw * 4) as ptr<u8> (px + ((y + r) * w + x) * 4) as ptr<u8> (nw * 4) as u32;
+		;;
+		w is nw;
+		h is nh;
+	[end: px]
+
+	# a quarter counter-clockwise
+	[Turned: ptr<u32> px: 0; : ptr<u32>]
+		ptr<u32> o: new u32[w * h];
+		if o is 0
+			free px;
+			throw 'out of memory';
+		;;
+		unsafe
+			while int y: 0; y < h; y++;
+				while int x: 0; x < w; x++;
+					o:((w - 1 - x) * h + y) is px:(y * w + x);
+				;;
+			;;
+		;;
+		free px;
+		int t: w;
+		w is h;
+		h is t;
+	[end: o]
+
+	[Mirrored: ptr<u32> px: 0; int how: 1;]
+		if how is 1
+			while int y: 0; y < h / 2; y++;
+				while int x: 0; x < w; x++;
+					u32 t: px:(y * w + x);
+					px:(y * w + x) is px:((h - 1 - y) * w + x);
+					px:((h - 1 - y) * w + x) is t;
+				;;
+			;;
+			return;
+		;;
+		while int y: 0; y < h; y++;
+			while int x: 0; x < w / 2; x++;
+				u32 t: px:(y * w + x);
+				px:(y * w + x) is px:(y * w + w - 1 - x);
+				px:(y * w + w - 1 - x) is t;
+			;;
+		;;
+	[end]
+}

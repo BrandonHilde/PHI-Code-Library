@@ -46,7 +46,7 @@ samples, gray or three components (YCbCr, or RGB when an Adobe marker or the com
 any sampling factors that divide evenly, interleaved scans or one component a scan, and restart
 markers. The color space is chosen as libjpeg-turbo chooses it. What it refuses is what libjpeg
 refuses: headers and tables that are wrong, and no image at all. Not done: progressive (SOF2, which
-is next), lossless, hierarchical and arithmetic coding, 12-bit samples, four components (CMYK). EXIF
+is next), lossless, hierarchical and arithmetic coding, 12-bit samples. EXIF
 orientation isn't applied.
 """
 import array
@@ -377,7 +377,7 @@ def read(d, max_pixels):
     last_smoothed = frame.progressive and smoothing_ok(frame)
     for c in frame.comps:
         samples(c)
-    return orient(frame.width, frame.height, output(frame, rgb), exif or 1)
+    return orient(frame.width, frame.height, output(frame, rgb, adobe == 2), exif or 1)
 
 
 def smoothing_ok(frame):
@@ -418,9 +418,7 @@ def read_frame(body, max_pixels):
         raise Refused('a frame header of the wrong length')
     if precision != 8:
         raise Refused('%d-bit samples, which aren\'t supported' % precision)
-    if count == 4:
-        raise Refused('four components (CMYK), which isn\'t supported')
-    if count != 1 and count != 3:
+    if count not in (1, 3, 4):
         raise Refused('%d components, which isn\'t supported' % count)
     if height == 0:
         raise Refused('a height of 0, to be set by a DNL marker, which isn\'t supported')
@@ -872,10 +870,25 @@ def clamp(v):
     return 0 if v < 0 else 255 if v > 255 else v
 
 
-def output(frame, rgb):
+def ink(v, k):
+    """how much of v's light k (255: no black) lets through, both kept upside down: as Pillow rounds it"""
+    t = (255 - v) * k + 128
+    return k - (((t >> 8) + t) >> 8)
+
+
+def output(frame, rgb, ycck=False):
     w, h = frame.width, frame.height
     planes = [upsample(frame, c) for c in frame.comps]
     out = array.array('I', [0]) * (w * h)
+    if len(planes) == 4:
+        # CMYK, upside down as Adobe has it (and browsers take it, whether or not the file says it's Adobe's)
+        for y in range(h):
+            for x in range(w):
+                c, m, e, k = (p[y][x] for p in planes)
+                if ycck:
+                    c, m, e = (255 - clamp(c + CR_R[e]), 255 - clamp(c + ((CB_G[m] + CR_G[e]) >> 16)), 255 - clamp(c + CB_B[m]))
+                out[y * w + x] = 0xFF000000 | ink(c, k) << 16 | ink(m, k) << 8 | ink(e, k)
+        return out
     for y in range(h):
         if len(planes) == 1:
             row = planes[0][y]
