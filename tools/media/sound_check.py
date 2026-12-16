@@ -265,6 +265,24 @@ def aac():
     return 60.0, cases
 
 
+def heaac():
+    """HE-AAC: there's no encoder for it here, so sbr_streams.py's random ones (and in LATM). Decoders go on
+    from one set of bands to another in their own ways, so a few blocks aren't alike: see sbr_streams.py"""
+    import sbr_streams
+    cases = []
+    for rate in (24000, 22050, 16000):
+        for ch, kind in ((1, 'mono'), (2, 'pair'), (1, 'ps')):
+            core = os.path.join(tmp, 'core.%d.%d.aac' % (rate, ch))
+            ff('-i', source(rate, ch, 4), '-filter:a', 'volume=0.4', '-c:a', 'aac', '-b:a', '%dk' % (32 * ch), '-aac_pns', '0', core)
+            for seed in (1, 2, 3):
+                name = 'sbr%d.%s.%d.aac' % (seed, kind, rate)
+                write(name, sbr_streams.stream(open(core, 'rb').read(), seed, kind == 'ps'))
+                cases.append((name, rate * 2, 2 if kind != 'mono' else 1, None))
+    ff('-i', os.path.join(tmp, 'sbr1.pair.24000.aac'), '-c', 'copy', '-f', 'latm', os.path.join(tmp, 'sbr.latm'))
+    cases.append(('sbr.latm', 48000, 2, None))
+    return 29.0, cases
+
+
 def vorbis():
     cases = []
     for rate, ch in ((44100, 2), (48000, 1), (22050, 2)):
@@ -273,7 +291,7 @@ def vorbis():
     return 60.0, cases
 
 
-FORMATS = {'flac': flac, 'alac': alac, 'pcm': pcm, 'mp2': mp2, 'mp1': mp1, 'ac3': ac3, 'aac': aac, 'vorbis': vorbis}
+FORMATS = {'flac': flac, 'alac': alac, 'pcm': pcm, 'mp2': mp2, 'mp1': mp1, 'ac3': ac3, 'aac': aac, 'heaac': heaac, 'vorbis': vorbis}
 
 
 def files(prog, paths):

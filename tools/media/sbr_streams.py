@@ -8,7 +8,7 @@ coding direction and coupling comes up; they sound of nothing much.
 The codebooks are medialib's own (libs/media/medialib/sbrtables.phi); everything else here is written
 from the standard, apart from medialib's decoder.
 """
-import math, os, random, re
+import copy, math, os, random, re
 
 here = os.path.dirname(os.path.abspath(__file__))
 
@@ -91,8 +91,34 @@ def bands(rate, h):
     # (the standard's limit: the patches must reach, and the core must have what's copied)
     if kx > 32 or high < 2:
         return None
+    if not patched(rate, [k0 + sum(d[:i]) for i in range(len(d) + 1)], kx):
+        return None
     noise = max(1, near(h['noise'] * math.log2(k2 / kx))) if h['noise'] else 1
     return (high, (high + 1) // 2, noise) if noise <= 5 else None
+
+
+def patched(rate, master, kx):
+    """whether everything from kx up is copied from below (4.6.18.6.3). A last patch of under 3 bands is
+    dropped, and decoders differ in what they then make of the bands it was for."""
+    k0, goal = master[0], near(2048000 / rate)
+    msb, usb, n = k0, kx, 0
+    k = next((i for i, m in enumerate(master) if m >= goal), len(master) - 1)
+    for _ in range(40):
+        j = k
+        while master[j] > k0 - 1 + msb - ((master[j] - 2 + k0) & 1):
+            j -= 1
+        sb = master[j]
+        size = sb - usb
+        if size > 0:
+            usb = msb = sb
+            n += 1
+        else:
+            msb = kx
+        if master[k] - sb < 3:
+            k = len(master) - 1
+        if sb == master[-1]:
+            return n == 1 or size >= 3
+    return False
 
 
 class Bits:
@@ -236,10 +262,12 @@ class Stereo:
         self.iid, self.icc = rng.choice((None, 0, 1, 2, 3, 4, 5)), rng.choice((None, 0, 1, 2, 3, 4, 5))
         self.last = [None, None]
 
-    def put(self, b, change):
+    def put(self, b, change, again):
         rng = self.rng
         if self.fresh or change:
             self.mode()
+        if self.fresh or change or again:
+            # (repeated, as encoders do, or nobody could start in the middle)
             b.put(1, 1)
             for m in (self.iid, self.icc):
                 b.put(m is not None, 1)
@@ -277,7 +305,7 @@ class Stereo:
 def stream(adts, seed, ps=False, change=12):
     rng = random.Random(seed)
     out, pos, h, n = [], 0, None, 0
-    chans = [Channel(), Channel()]
+    chans, sizes = [Channel(), Channel()], None
     st = Stereo(rng)
     while pos + 7 <= len(adts):
         size = ((adts[pos + 3] & 3) << 11) | (adts[pos + 4] << 3) | (adts[pos + 5] >> 5)
@@ -286,11 +314,13 @@ def stream(adts, seed, ps=False, change=12):
         pair = ((adts[pos + 2] & 1) << 2 | adts[pos + 3] >> 6) == 2
         block = ''.join(format(x, '08b') for x in adts[pos + head:pos + size]).rstrip('0')
         assert block.endswith('111')
+        saved = copy.deepcopy((rng, chans, st, h, sizes))
         b = Bits()
         fresh = n % change == 0
-        b.put(fresh or rng.random() < 0.2, 1)
+        put_h = fresh or rng.random() < 0.4
+        b.put(put_h, 1)
         if fresh:
-            old, h = h, header(rng, rate)
+            h = header(rng, rate)
             sizes = bands(rate, h)
         if b.s[-1] == '1':
             put_header(b, h)
@@ -344,15 +374,21 @@ def stream(adts, seed, ps=False, change=12):
         if ps:
             e = Bits()
             e.put(2, 2)
-            st.put(e, rng.random() < 0.1)
+            st.put(e, rng.random() < 0.1, put_h)
             bits = str(e)
             bits += '0' * (-len(bits) % 8)
             count = len(bits) // 8
             b.put(min(count, 15), 4)
             if count >= 15:
-                b.put(count - 15, 8)
+                b.put(min(count - 15, 255), 8)         # (more is too big anyway: see below)
             b.s.append(bits)
         data = '1101' + str(b)
+        if len(data) > 269 * 8:
+            # (more than a fill element holds: made again, from where it was)
+            rng, chans, st, h, sizes = saved[0], saved[1], saved[2], saved[3], saved[4]
+            st.rng = rng
+            rng.seed(rng.random())
+            continue
         data += '0' * (-len(data) % 8)
         count = len(data) // 8
         fill = '110' + (format(count, '04b') if count < 15 else '1111' + format(count - 14, '08b')) + data

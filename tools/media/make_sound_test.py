@@ -13,6 +13,7 @@ import os, shutil, zlib
 import numpy as np
 import sound_check as sc
 import mpeg_audio_streams as mas
+import sbr_streams
 
 here = os.path.join(sc.repo, 'libs', 'media', 'tests', 'media', 'sound')
 os.makedirs(here, exist_ok=True)
@@ -34,11 +35,23 @@ CLOSE = [
     ('loud.eac3', 44100, 1, 0.2, ['-filter_complex', 'anoisesrc=r=44100:a=0.2:d=0.2:seed=4', '-c:a', 'eac3', '-b:a', '1024k']),
     ('six.ac3', 48000, 6, 0.2, ['-c:a', 'ac3', '-b:a', '320k', '-cpl_start_band', '1', '-center_mixlev', '0.707', '-surround_mixlev', '0.707']),
     ('adts.aac', 44100, 2, 0.4, ['-c:a', 'aac', '-b:a', '128k', '-aac_pns', '0']),
+    ('six.m4a', 48000, 6, 0.25, ['-c:a', 'aac', '-b:a', '256k', '-aac_pns', '0']),
 ]
 MADE = [
     ('joint.mp2', lambda: mas.stream(2, 3, 0, 9, 1, 8, 5)),
+    ('sbr.aac', lambda: he(24000, 1, 4)),
+    ('sbrpair.aac', lambda: he(22050, 2, 3)),
+    ('stereo.aac', lambda: he(16000, 1, 1, True)),
     ('layer1.mp1', lambda: mas.stream(1, 3, 1, 8, 1, 24, 6)),
 ]
+
+
+def he(rate, ch, seed, ps=False):
+    """HE-AAC: random SBR data in an ordinary stream"""
+    core = os.path.join(sc.tmp, 'core.aac')
+    sc.ff('-ss', '0.2', '-t', '0.7', '-i', sc.source(rate, ch, 1.5), '-filter:a', 'volume=0.4', '-c:a', 'aac', '-b:a', '%dk' % (24 * ch),
+          '-aac_pns', '0', '-bitexact', core)
+    return sbr_streams.stream(open(core, 'rb').read(), seed, ps, 6)
 
 
 def made(name, rate, ch, seconds, args):

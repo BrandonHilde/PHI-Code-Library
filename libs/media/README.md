@@ -45,6 +45,7 @@ call MdMedia.Close: m;
 | WebM, MP4 | AV1 video (Main profile: 8- and 10-bit 4:2:0 and monochrome; every tool of the specification's decoding process: all intra modes with palettes, filter intra and chroma from luma; every transform; inter frames with compound, wedge and difference masks, inter-intra, OBMC, warped and global motion, scaled references, reference motion vectors; segmentation; deblocking, CDEF, loop restoration and superres; film grain; tiles; 64x64 and 128x128 superblocks) | dav1d (VideoLAN's), through ffmpeg, `tools/media/av1_reference.py`, which can check libaom (AOM's own) agrees | Streams made by libaom, SVT-AV1 and rav1e from `flower.mp4` (2026-12-14): every picture the same to the bit (`test_av1`'s eleven, and six of 30 to 60 pictures while developing); film grain streams from libaom and SVT-AV1 and libaom's 16 grain test vectors, every picture dav1d's (and libaom's); 10-bit streams from libaom (inter, screen content, monochrome, warped motion and tiles, film grain and its 16 grain test vectors), SVT-AV1 (superres, scaled references) and rav1e, every picture dav1d's; a 3840x2160 YouTube stream (23.976 frames a second, 32 tiles), 79 pictures at two places in it, every one dav1d's |
 | WebM, Ogg | Vorbis | Brave's WebCodecs (`tools/media/audio_reference.py`) | Commons recordings: every sample within 1 (11025 and 22050 Hz mono; 44100 Hz stereo piano, 45 s: 80.6 dB) or 4 (48000 Hz stereo, 74 dB) |
 | MP4, M4A | AAC Low Complexity | Apple's decoder | Apple-encoded music (128 kbit/s stereo and 32 kbit/s mono): 79 and 81 dB, within 6 and 3, gapless (iTunes's iTunSMPB); a made clip of attacks and hiss (64 kbit/s, short windows, TNS): 76 dB, within 18 in one frame of attacks |
+| AAC (ADTS and LATM), MP4, Matroska, AVI, MPEG TS and PS | HE-AAC, versions 1 and 2 (SBR and parametric stereo, said in any of the ways a stream can say it), and AAC of up to 8 channels, mixed to two | ffmpeg's decoder, and through it the standard's test streams | The standard's SBR and PS streams: 69 to 79 dB; random streams of every grid, coupling and header (`tools/media/sbr_streams.py`): 71 to 73 dB for SBR and 51 to 69 with parametric stereo, whose blocks that go between 20 and 34 bands decoders each do in their own way; 3 to 8 channels: 85 dB |
 | Ogg, WebM, MP4 | Opus: SILK, CELT and hybrid, every bandwidth, frame length (2.5 to 60 ms) and packet code (0 to 3), mono and stereo, changes of mode (with their redundant CELT frames); channel mapping family 1 (up to 8 channels, several streams) mixed to two | libopus 1.5.2 (ffmpeg's `-c:a libopus`), `tools/media/make_opus_test.py` | Files made by libopus's encoder (2026-12-14): SILK (narrow, medium and wide band; 10 to 60 ms; mono and stereo; in-band FEC data; a stream switching between all of them) the same to the bit; hybrid 97 to 98 dB, within 1; CELT 80 to 83 dB, within 2 (libopus's float build is the reference: against its float output before rounding, 87 to 89 dB); streams changing between hybrid and CELT 84 and 88 dB; 5.1 mixed to two 79 dB; every length the reference's (pre-skip, and the end by Ogg's granule position, WebM's DiscardPadding or MP4's edit) |
 
 The everyday test (`test_media`) checks VP8 and H.264 to the bit, MP3's length and samples, and
@@ -78,14 +79,16 @@ plays it in real time so, making each picture BGRA on the same threads (`ArgbRow
 
 Containers: MP4 and MOV, Matroska (WebM and `.mkv`), Ogg, AVI (and OpenDML's past 1 GB), MPEG's
 transport stream (`.ts`, `.m2ts`) and program stream (`.mpg`, `.vob`, MPEG-1's too), and files of one
-sound stream (MP3, MP2, FLAC, WAV, ADTS AAC, AC-3). The first video and the first sound track of codecs it
+sound stream (MP3, MP2, FLAC, WAV, AAC in ADTS or LATM, AC-3). The first video and the first sound track of codecs it
 decodes are taken. `tools/media/video_check.py` checks every picture and when it's shown, with H.264
 in 16 kinds of file, against ffmpeg (2026-12-15); `tools/media/fuzz.py` damages files of every kind at
 random and plays them. Sound that starts later than the pictures has silence put before it.
 
 Not yet: VP9; AV1's High and
 Professional profiles (12 bits, 4:2:2 and 4:4:4) and its large scale tiles and spatial layers; H.264's interlacing (fields, MBAFF), 4:2:2, 4:4:4 and more than 8 bits,
-and Baseline's slice groups (FMO); HE-AAC's SBR and PS (it plays its core, at half its rate).
+and Baseline's slice groups (FMO); AAC's other profiles (Main,
+LTP, LD, xHE-AAC), its coupling channels (left out of the sound) and its blocks of 960 samples;
+parametric stereo's phase differences (IPD and OPD: left out, as a baseline decoder may).
 
 Fragmented MP4 (`MdSource`, for Media Source Extensions): `test_media` appends `flower.mp4` made
 into a video source and a sound source (`tools/media/fragment_mp4.py`) in pieces that don't fall on
@@ -133,7 +136,7 @@ after a `Reset`. A fragmented MP4 kept as one file opens with `MdSource.OpenFile
 | `MdMp3.New` → / `d.Frame: data length` → | An MP3 decoder by itself: one frame to `d.pcm` (`d.channels` interleaved, `d.rate`) |
 
 | `MdVorbis.New` → / `d.Header: packet length` → / `d.Decode: packet length` → | A Vorbis decoder by itself: its three headers, then audio packets into `d.pcm` |
-| `MdAac.New` → / `d.Config: asc length` → / `d.Decode: block length` → | An AAC decoder by itself: its AudioSpecificConfig, then raw data blocks into `d.pcm` (1024 frames) |
+| `MdAac.New` → / `d.Config: asc length` → / `d.Decode: block length` → | An AAC decoder by itself: its AudioSpecificConfig, then raw data blocks into `d.pcm` (1024 frames, or 2048 with SBR). `d.Sniff: block length` first, if the configuration may not say there's SBR |
 | `MdAv1Dec.New` → / `MdAv1Dec.Free: d` | An AV1 decoder by itself (a `ptr<MdAv1>`) |
 | `MdAv1Dec.Configure: d av1c length` → / `MdAv1Dec.Decode: d sample length us` → | Its setup (an av1C's, from MP4 or WebM: the sequence header), then a temporal unit's OBUs: the pictures ready, or -1 (`MdAv1Dec.error`) |
 | `MdAv1Dec.Take: d` → / `MdAv1Dec.Reset: d` | The next picture shown: `d.out_y`, `out_u`, `out_v`, rows `d.ys` and `d.uvs` bytes apart, `d.w` by `d.h`, at `d.out_us`, of `d.out_bit_depth` bits (above 8, `u16` samples) (good until the next `Take` or `Decode`) / before a seek (decoding goes on from a key frame) |
@@ -145,7 +148,7 @@ after a `Reset`. A fragmented MP4 kept as one file opens with `MdSource.OpenFile
 
 Everything else (`MdMp3Math`, `MdMp3Tables`, `MdMp3Bands`, `MdWebm`, `MdOgg`, `MdMp4`, `MdMdct`,
 `MdVp8Tables`, `MdVp8Bool`, `MdVp8Frame`, `MdVp8Mb`, `MdVorbisTables`, `MdVorbisBook`, `MdVorbisFloor`,
-`MdVorbisResidue`, `MdVorbisMapping`, `MdAacTables`, `MdOpusStream`, `MdOpusRange`, `MdOpusSilk`,
+`MdVorbisResidue`, `MdVorbisMapping`, `MdAacTables`, `MdSbr`, `MdPs`, `MdSbrTables`, `MdLatm`, `MdOpusStream`, `MdOpusRange`, `MdOpusSilk`,
 `MdOpusCelt` and the rest of `MdOpus*`, `MdAv1` (the decoder's state) and the rest of `MdAv1*`, `MdH264Tables`, `MdH264Bits`, `MdH264Cabac`,
 `MdH264Sps`, `MdH264Pps`, `MdH264Pic`, `MdH264Rec`, `MdH264Loop`, `MdH264Cavlc`) is how it works, and
 may change.
@@ -173,6 +176,10 @@ size sets is made.
 - MPEG audio's Layers I and II: written from ISO/IEC 11172-3 and 13818-3, sharing MP3's filterbank.
 - FLAC: written from RFC 9639. ALAC: written from Apple's description and reference decoder
   (github.com/macosforge/alac, Apache License 2.0).
+- SBR and parametric stereo: their formulas are the standard's (ISO/IEC 14496-3), checked against the
+  PacketVideo AAC decoder in Android's source and Ittiam's libxaac (both Apache 2.0); the Huffman
+  codebooks, the filter bank's window and the noise, which no formula gives, are read from those two by
+  `tools/media/sbr_tables.py`. In floating point, unlike the rest.
 - AC-3 and E-AC-3: written from ATSC A/52B (the 2005 edition, as the FreeBSD project's
   people.freebsd.org has it), its tables read from its text by `tools/media/ac3_tables.py`, which
   checks each against what's known of it.
