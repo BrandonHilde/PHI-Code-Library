@@ -2,8 +2,9 @@
 # as its planes one after another, 8-bit samples a byte each and others two, into OUT; then a line of how many there
 # were, their size, and how long it took.
 #
-#   hevcdump IN OUT [THREADS]
+#   hevcdump IN OUT [THREADS [plain]]
 use medialib;
+use medialib.hevcvec;
 use user.threads;
 use user.wholefile;
 
@@ -18,6 +19,8 @@ phi.HevcDump:Program
 	to is (Next);
 	str many: '';
 	many is (Next);
+	str plain: '';              # (anything here: without hevcvec.phi)
+	plain is (Next);
 	int threads: 0;
 	if many.len > 0
 		threads is many:0 - '0';
@@ -38,10 +41,14 @@ phi.HevcDump:Program
 	;;
 	ptr<u8> data: new u8[size + 8];
 	size is (OS.ReadFile: in_ data size);
+	if not (plain.len > 0)
+		call MdHevcVec.Use;
+	;;
 	ptr<MdHevc> d: (MdHevcDec.New);
 	d.native is true;
 	if threads > 0
 		d.run_jobs is addr Run;
+		d.idle is addr Rest;
 		while int i: 0; i < threads; i++;
 			int t: (Threads.Start: addr Worker i StackSize.HUGE);
 		;;
@@ -190,6 +197,10 @@ phi.HevcDump:Program
 			job_done++;
 		;;
 	[end: true]
+
+	[Rest: int none: 0;]
+		call OS.Yield;
+	[end]
 
 	[Worker: int id: 0;]
 		while true

@@ -517,12 +517,36 @@ struct.MdHevcRead
 
 	# a map filled over a square of 4x4s
 	[Fill: ptr<u8> map: 0; int x: 0; int y: 0; int log2: 3; int v: 0;]
-		int m: 1 << (log2 - 2);
 		unsafe
 			ptr<u8> row: map + (y >> 2) * w4 + (x >> 2);
+			if log2 is 3
+				u16 v2: (v * 0x0101) as u16;
+				ptr<u16> o: row as ptr<u16>;
+				o:0 is v2;
+				o is (row + w4) as ptr<u16>;
+				o:0 is v2;
+				return;
+			;;
+			if log2 is 2
+				row:0 is v as u8;
+				return;
+			;;
+			u32 v4: (v as u32) * 0x01010101;
+			int m: 1 << (log2 - 2);
+			if log2 is 4
+				while int r: 0; r < 4; r++;
+					ptr<u32> o: row as ptr<u32>;
+					o:0 is v4;
+					row is row + w4;
+				;;
+				return;
+			;;
+			u64 v8: (v4 as u64) | ((v4 as u64) << 32);
 			while int r: 0; r < m; r++;
-				while int c: 0; c < m; c++;
-					row:c is v as u8;
+				ptr<u64> o: row as ptr<u64>;
+				o:0 is v8;
+				if m is 16
+					o:1 is v8;
 				;;
 				row is row + w4;
 			;;
@@ -1160,6 +1184,7 @@ struct.MdHevcRead
 
 	[Predict: int c: 0; int x: 0; int y: 0; int log2: 2; int dir: 0;]
 		unsafe
+			k.near:ctb is (k.near:ctb | MdHevcDo.HAS_INTRA) as u8;
 			u32 v: (MdHevcDo.INTRA | (c << 4) | (log2 << 8) | (dir << 16)) as u32;
 			if sps.implicit_rdpcm and bypass
 				v is v | 0x1000000;
@@ -1378,39 +1403,101 @@ struct.MdHevcRead
 					m is 1;
 					from is last - 1;
 				;;
-				# which places have one
+				# which places have one: each's context first, and then Bin, written out here with what it works on kept at
+				# hand, as this is where most of a stream's bits go
+				ptr<u8> map: (addr MdHevcRenorm.near) as ptr<u8> + near_ * 64;
+				int base_: sig_base + kind_base;
+				if c is 0 and i > 0
+					base_ is base_ + 3;
+				;;
+				if one_ctx
+					base_ is MdHevcTables.SIG + 42 + ci;
+				;;
+				ptr<u8> states: addr ctx;
+				u32 val: value;
+				u32 rng: range;
+				int nd: need;
 				int place: from;
 				while place >= 0
-					if place is 0 and sure
-						# (all the others hadn't)
-						places:m is 0;
-						m++;
-						break;
-					;;
-					int cs: 0;
-					if one_ctx
-						cs is MdHevcTables.SIG + 42 + ci;
-					;;
-					elif log2 is 2
-						int v: in4:place;
-						cs is sig_base + MdHevcTables.sig4:((v >> 4) * 4 + (v & 15));
-					;;
-					elif place is 0 and i is 0
-						cs is sig_base;
-					;;
-					else
-						cs is sig_base + kind_base + MdHevcRenorm.near:(near_ * 64 + in4:place);
-						if c is 0 and i > 0
-							cs++ 3;
+					int cs: base_;
+					if place is 0
+						if sure
+							# (all the others hadn't)
+							places:m is 0;
+							m++;
+							break;
+						;;
+						if i is 0 and not one_ctx
+							cs is sig_base;
+						;;
+						elif not one_ctx
+							if log2 is 2
+								cs is sig_base;
+							;;
+							else
+								cs is base_ + map:0;
+							;;
 						;;
 					;;
-					if (Bin: cs) is 1
+					elif not one_ctx
+						int v: in4:place;
+						if log2 is 2
+							cs is sig_base + MdHevcTables.sig4:((v >> 4) * 4 + (v & 15));
+						;;
+						else
+							cs is base_ + map:v;
+						;;
+					;;
+					u32 st: states:cs;
+					u32 lps: MdH264Tables.range_lps:(((st >> 1) * 4 + ((rng >> 6) & 3)) as int);
+					rng-- lps;
+					u32 scaled: rng << 7;
+					u32 bin: st & 1;
+					if val < scaled
+						states:cs is ((MdH264Tables.trans:(((st >> 1) * 2 + 1) as int) << 1) | bin) as u8;
+						if scaled < 0x8000
+							rng is scaled >> 6;
+							val is val << 1;
+							nd++;
+							if nd is 0
+								nd is -8;
+								if pos < n
+									val is val | d:pos;
+								;;
+								pos++;
+							;;
+						;;
+					;;
+					else
+						val-- scaled;
+						u32 mps: bin;
+						bin is 1 - bin;
+						if st < 2
+							mps is 1 - mps;
+						;;
+						states:cs is ((MdH264Tables.trans:(((st >> 1) * 2) as int) << 1) | mps) as u8;
+						int by: MdHevcRenorm.by:((lps >> 3) as int);
+						val is val << by;
+						rng is lps << by;
+						nd++ by;
+						if nd >= 0
+							if pos < n
+								val is val | (d:pos << nd);
+							;;
+							pos++;
+							nd-- 8;
+						;;
+					;;
+					if bin is 1
 						places:m is place;
 						m++;
 						sure is false;
 					;;
 					place--;
 				;;
+				value is val;
+				range is rng;
+				need is nd;
 				if m is 0
 					i--;
 					continue;
@@ -1626,18 +1713,15 @@ struct.MdHevcRead
 			int a: (y >> 2) * w4 + (x >> 2);
 			int cols: bw >> 2;
 			int rows: bh >> 2;
-			ptr<u32> mvs: pic.mvs + a * 8;
-			ptr<i8> refs: pic.refs + a * 2;
-			u32 m0: m.mv:0;
-			u32 m1: m.mv:1;
-			i8 r0: m.from_:0 as i8;
-			i8 r1: m.from_:1 as i8;
+			# (the two vectors as one number, and the two indexes)
+			ptr<u64> mvs: (pic.mvs + a * 8) as ptr<u64>;
+			ptr<u16> refs: (pic.refs + a * 2) as ptr<u16>;
+			u64 both_: (m.mv:0 as u64) | ((m.mv:1 as u64) << 32);
+			u16 two_: ((m.from_:0 & 255) | ((m.from_:1 & 255) << 8)) as u16;
 			while int r: 0; r < rows; r++;
 				while int c: 0; c < cols; c++;
-					mvs:(c * 2) is m0;
-					mvs:(c * 2 + 1) is m1;
-					refs:(c * 2) is r0;
-					refs:(c * 2 + 1) is r1;
+					mvs:c is both_;
+					refs:c is two_;
 				;;
 				mvs is mvs + w4 * 8;
 				refs is refs + w4 * 2;

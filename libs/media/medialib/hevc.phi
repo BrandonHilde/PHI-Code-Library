@@ -17,7 +17,8 @@
 #
 # What's taken is 4:2:0 whatever the stream is, unless d.native is true: then it's as coded (d.cw by d.ch is the colours'
 # size, 0 for gray). A program with threads gives run_jobs a method that runs MdHevcDec.Job: d i for each i below n, at
-# once, and comes back when they're all done (the player's Pool does).
+# once, and comes back when they're all done (the player's Pool does). Then one of them reads a picture while the others
+# make the one before it, so a picture's ready one Decode later than it would be.
 
 use memory.mem;
 use user.math;
@@ -55,6 +56,8 @@ phi.MdHevcDec:Library
 		;;
 		call Mem.Fill: d.rd as ptr<u8> 0 sizeof MdHevcRead;
 		d.fresh is true;
+		d.work is addr d.works:0;
+		d.finished is true;
 		d.limit is 140000000;
 	[end: d]
 
@@ -79,28 +82,88 @@ phi.MdHevcDec:Library
 		free d;
 	[end]
 
-	# one of the jobs run_jobs is asked to run: a row of coding tree blocks, of what's being done
+	const int HANDS: 8;                 # how many jobs run_jobs is asked to run: more threads than this get in each other's way
+
+	# one of the jobs run_jobs is asked to run
 	[Job: ptr<MdHevc> d: 0; int i: 0;]
-		ptr<MdHevcWork> k: addr d.work;
-		when d.stage
-			is 0
+		if i is 0 and d.reading
+			call d.Units: d.in_data d.in_n;
+		;;
+		while (Help: d)
+		;;
+	[end]
+
+	# something done to a row of coding tree blocks of what's being made, if there's a row ready for it: false when
+	# it's all done. Each thing's done to the rows in order, as soon as it can be: what's nearest the end first.
+	[Help: ptr<MdHevc> d: 0; : bln]
+		if d.finished return false;
+		int row: -1;
+		int what: LAST;
+		locked d.hands
+			if d.finished return false;
+			while what >= 0
+				int r: d.next_row:what;
+				if r < d.row_count
+					if (d.Ready: what r)
+						row is r;
+						d.next_row:what is r + 1;
+						break;
+					;;
+				;;
+				what--;
+			;;
+		;;
+		if row < 0
+			# (what's left waits for what others are at)
+			if d.idle is not 0
+				while int i: 0; i < 8 and not d.finished; i++;
+					call d.idle: 0;
+				;;
+			;;
+			return true;
+		;;
+		call Do: d what row;
+		locked d.hands
+			call d.RowDone: what row;
+		;;
+	[end: true]
+
+	# what's done to a row
+	const int MAKE: 0;
+	const int DEBLOCK_V: 1;
+	const int DEBLOCK_H: 2;
+	const int KEEP: 3;
+	const int OFFSETS: 4;
+	const int EDGES: 5;                 # (and the samples made bytes)
+	const int LAST: 5;
+
+	[Do: ptr<MdHevc> d: 0; int what: 0; int i: 0;]
+		ptr<MdHevcWork> k: d.making;
+		when what
+			is MAKE
+				if k.holes
+					call d.Holes: k i;
+				;;
 				ptr<MdHevcRow> r: d.rows:i;
 				call r.Make: k i;
 			;;
-			is 1
+			is DEBLOCK_V
 				call MdHevcLoop.Deblock: k i true;
 			;;
-			is 2
+			is DEBLOCK_H
 				call MdHevcLoop.Deblock: k i false;
 			;;
-			is 3
+			is KEEP
 				call MdHevcLoop.Keep: k i d.copy;
 			;;
-			is 4
+			is OFFSETS
 				call MdHevcLoop.Offsets: k i d.copy;
 			;;
 			else
 				call MdHevcLoop.Edges: k i;
+				if k.pic.has_small
+					call MdHevcLoop.Small: k i;
+				;;
 			;;
 		;;
 	[end]
@@ -114,13 +177,26 @@ struct.MdHevc
 	ptr<MdHevcSps> sps;         # the sequence's (a copy of the one its first picture named)
 	MdHevcSps own;
 	MdHevcPps now;              # the picture's
-	MdHevcWork work;
+	MdHevcWork works[2];        # what's read of a picture: of the one being read, and of the one before it, being made
+	ptr<MdHevcWork> work;
 	ptr<ptr<MdHevcRow>> rows;   # scratch space for each row of coding tree blocks
 	int row_n;
 	ptr<u16> copy;              # a picture as it was before its sample adaptive offsets
 	MdHevcPic pics[20];
 	ptr<MdHevcPic> cur;
-	int stage;
+	# making a picture: which, and how far that is (under hands)
+	ptr<MdHevcWork> making;     # (0: nothing is; what's read and not made yet, between calls)
+	ptr<MdHevcPic> made_next;   # its picture
+	lock hands;
+	volatile bln finished;
+	int row_count;
+	int next_row[6];            # of each thing done, the row it's to be done to next,
+	ptr<u8> done;               # and whether it's been done to each: 6 a row
+	int ended;                  # rows that all's been done to
+	bln reading;                # job 0's to read what's at in_data
+	ptr<u8> in_data;
+	u32 in_n;
+	method<int> idle;           # (the program's, if it gives one: called while a thread waits for others)
 	method<ptr<u8> int> run_jobs;
 	i64 limit;                  # the most luma samples a picture may have
 	bln native;
@@ -177,8 +253,13 @@ struct.MdHevc
 		while int i: 0; i < MdHevcDec.PICS; i++;
 			call FreePic: addr pics:i;
 		;;
-		call work.Free;
+		call works:0.Free;
+		call works:1.Free;
 		call FreeRows;
+		if done is not 0
+			free done;
+			done is 0;
+		;;
 		if copy is not 0
 			free copy;
 			copy is 0;
@@ -214,6 +295,9 @@ struct.MdHevc
 		;;
 		if p.ref_long is not 0
 			free p.ref_long;
+		;;
+		if p.small is not 0
+			free p.small;
 		;;
 		call Mem.Fill: p as ptr<u8> 0 sizeof MdHevcPic;
 	[end]
@@ -251,6 +335,27 @@ struct.MdHevc
 		call Returned;
 		cur_us is us;
 		if failed return -1;
+		if making is 0
+			call Units: data n;
+		;;
+		else
+			# the picture before is made while this one's read
+			call Shown: made_next;
+			in_data is data;
+			in_n is n;
+			reading is true;
+			call Run;
+			reading is false;
+		;;
+		call Finish;
+		if run_jobs is 0
+			call Made;
+		;;
+		if failed return -1;
+	[end: ready_n]
+
+	# a sample's NAL units read
+	[Units: ptr<u8> data: 0; u32 n: 0;]
 		if nal_len > 0
 			u32 pos: 0;
 			while pos + nal_len as u32 <= n
@@ -293,9 +398,7 @@ struct.MdHevc
 				call Nal: data + start as u32 (n - start as u32) as int;
 			;;
 		;;
-		call Finish;
-		if failed return -1;
-	[end: ready_n]
+	[end]
 
 	# the pictures taken last time may be used again now
 	[Returned]
@@ -308,13 +411,16 @@ struct.MdHevc
 	[Flush: : int]
 		call Returned;
 		call Finish;
+		call Made;
 		while (Bump)
 		;;
 	[end: ready_n]
 
 	# a seek: everything goes, and decoding goes on from the next picture that doesn't depend on others
 	[Reset]
-		call Finish;
+		cur is 0;
+		making is 0;
+		made_next is 0;
 		failed is false;
 		while int i: 0; i < MdHevcDec.PICS; i++;
 			pics:i.state is 0;
@@ -731,7 +837,7 @@ struct.MdHevc
 		if s.type is not 2 and s.tmvp
 			rd.col is addr pics:(s.col);
 		;;
-		if call rd.Segment: addr work rbsp rbsp_len start ts follows work.slice_n - 1 throws err
+		if call rd.Segment: work rbsp rbsp_len start ts follows work.slice_n - 1 throws err
 			# the block it happened in isn't there; those before it are
 			work.first:(rd.ctb) is 0;
 			work.pic.slice_of:(rd.ctb) is 0xFFFF;
@@ -894,12 +1000,12 @@ struct.MdHevc
 		while int go: 0; go < 2; go++;
 			while int i: 0; i < MdHevcDec.PICS; i++;
 				ptr<MdHevcPic> p: addr pics:i;
-				if p.state is 0 and not p.wanted and not p.taken return i;
+				if p.state is 0 and not p.wanted and not p.taken and not (Busy: p) return i;
 			;;
 			# (a damaged stream that keeps more than there may be)
 			int old: -1;
 			while int i: 0; i < MdHevcDec.PICS; i++;
-				if not pics:i.taken
+				if not pics:i.taken and not (Busy: addr pics:i)
 					if old < 0 or pics:i.no < pics:old.no
 						old is i;
 					;;
@@ -913,14 +1019,30 @@ struct.MdHevc
 		;;
 	[end: 0]
 
+	# being made, or to be
+	[Busy: ptr<MdHevcPic> p: 0; : bln]
+		if p is made_next return true;
+		ptr<MdHevcWork> k: making;
+		if k is 0 return false;
+	[end: k.pic is p]
+
 	# pictures, and what they're read into, of the sequence's size
 	[Allocate]
+		call Settle;
+		if making is not 0 and not reading
+			call Made;
+		;;
 		shape++;
-		call work.Allocate: sps;
+		call works:0.Allocate: sps;
+		call works:1.Allocate: sps;
 		call FreeRows;
 		row_n is sps.ctb_h;
+		if done is not 0
+			free done;
+		;;
+		done is new u8[(row_n + 1) * 6];
 		rows is new ptr<MdHevcRow>[row_n];
-		if rows is 0
+		if rows is 0 or done is 0
 			throw 'out of memory';
 		;;
 		call Mem.Fill: rows as ptr<u8> 0 (row_n * 8) as u32;
@@ -957,7 +1079,10 @@ struct.MdHevc
 		;;
 		int cs: ys_ >> shx;
 		int rows_: sps.h + MdHevcDo.PAD * 2;
-		if p.mem is not 0 and p.shape is shape return;
+		if p.mem is not 0 and p.shape is shape
+			return;
+		;;
+		call Settle;
 		call FreePic: p;
 		p.shape is shape;
 		p.mem is new u16[(Samples) as int];
@@ -1069,6 +1194,7 @@ struct.MdHevc
 				;;
 			;;
 		;;
+		call Settle;
 		int slot: (FreeSlot);
 		ptr<MdHevcPic> p: addr pics:slot;
 		p.state is 2;
@@ -1185,45 +1311,175 @@ struct.MdHevc
 
 	# ---------------------------------------------------------------- made, and shown
 
-	[Run: int what: 0;]
-		stage is what;
-		int n: sps.ctb_h;
-		if run_jobs is not 0 and n > 1
-			call run_jobs: self as ptr<u8> n;
-			return;
+	# the picture that's been read and not made is, by as many threads as there are (and reading is what one of them
+	# does first, if there's something to be read)
+	[Run]
+		call Start;
+		if run_jobs is not 0
+			call run_jobs: self as ptr<u8> MdHevcDec.HANDS;
 		;;
-		while int i: 0; i < n; i++;
-			call MdHevcDec.Job: self i;
+		else
+			call MdHevcDec.Job: self 0;
 		;;
 	[end]
 
-	# the picture being read is all here: its samples are made
+	[Start]
+		ptr<MdHevcWork> k: making;
+		k.idle is idle;
+		int n: k.sps.ctb_h;
+		while int i: 0; i <= n; i++;
+			k.row_done:i is 0;
+		;;
+		locked hands
+			row_count is n;
+			ended is 0;
+			call Mem.Fill: done 0 ((n + 1) * 6) as u32;
+			while int i: 0; i < 6; i++;
+				next_row:i is 0;
+			;;
+			# (what isn't needed is past already)
+			if not k.deblock
+				next_row:(MdHevcDec.DEBLOCK_V) is n;
+				next_row:(MdHevcDec.DEBLOCK_H) is n;
+			;;
+			if not k.any_sao
+				next_row:(MdHevcDec.KEEP) is n;
+				next_row:(MdHevcDec.OFFSETS) is n;
+			;;
+			finished is false;
+		;;
+	[end]
+
+	# whether something's been done to a row and the one under it (if there is one)
+	[Both: int what: 0; int row: 0; : bln]
+		if done:(row * 6 + what) is 0 return false;
+		if row + 1 >= row_count return true;
+	[end: done:((row + 1) * 6 + what) is not 0]
+
+	# whether a row's ready for something: all that changes what it looks at has been, and nothing's still to look at
+	# what it changes
+	[Ready: int what: 0; int row: 0; : bln]
+		ptr<MdHevcWork> k: making;
+		when what
+			is MdHevcDec.MAKE
+				return true;
+			;;
+			is MdHevcDec.DEBLOCK_V
+				# (the row under it's predicted from this one as it was made)
+				return (Both: MdHevcDec.MAKE row);
+			;;
+			is MdHevcDec.DEBLOCK_H
+				# (its top side is the bottom of the row over it)
+				if row > 0
+					if done:((row - 1) * 6 + MdHevcDec.DEBLOCK_V) is 0 return false;
+				;;
+				return done:(row * 6 + MdHevcDec.DEBLOCK_V) is not 0;
+			;;
+			is MdHevcDec.KEEP
+				if k.deblock return (Both: MdHevcDec.DEBLOCK_H row);
+				return (Both: MdHevcDec.MAKE row);
+			;;
+			is MdHevcDec.OFFSETS
+				if row > 0
+					if done:((row - 1) * 6 + MdHevcDec.KEEP) is 0 return false;
+				;;
+				return (Both: MdHevcDec.KEEP row);
+			;;
+			else
+			;;
+		;;
+		if k.any_sao return done:(row * 6 + MdHevcDec.OFFSETS) is not 0;
+		if k.deblock return (Both: MdHevcDec.DEBLOCK_H row);
+	[end: (Both: MdHevcDec.MAKE row)]
+
+	[RowDone: int what: 0; int row: 0;]
+		done:(row * 6 + what) is 1;
+		if what is MdHevcDec.LAST
+			ended++;
+			if ended is row_count
+				making is 0;
+				finished is true;
+			;;
+		;;
+	[end]
+
+	# what's been read is made now, and may be shown
+	[Made]
+		if making is 0 return;
+		call Shown: made_next;
+		call Run;
+	[end]
+
+	# (while another picture's read: that one's done with, before something both use is changed)
+	[Settle]
+		if not reading return;
+		while (MdHevcDec.Help: self)
+		;;
+	[end]
+
+	# the picture being read is all here: it's next to be made
 	[Finish]
 		if cur is 0 return;
 		ptr<MdHevcPic> p: cur;
+		if reading
+			# (two in one sample: the one before has to be done first)
+			call Settle;
+		;;
+		elif making is not 0
+			call Made;
+		;;
 		cur is 0;
-		call Holes: p;
-		while int i: 0; i <= sps.ctb_h; i++;
-			work.row_done:i is 0;
-		;;
-		call Run: 0;
-		if work.deblock
-			call Run: 1;
-			call Run: 2;
-		;;
-		if work.any_sao
-			if copy is 0
-				copy is new u16[(Samples) as int];
+		while int i: 0; i < work.ctbs; i++;
+			if p.slice_of:i is 0xFFFF
+				work.holes is true;
 			;;
+		;;
+		if work.holes
+			while int j: 0; j < MdHevcDec.PICS; j++;
+				ptr<MdHevcPic> o: addr pics:j;
+				if o is not p and o.mem is not 0 and (o.state >= 2 or o.wanted) and o.shape is p.shape
+					if work.filler is 0
+						work.filler is o;
+					;;
+					elif o.no > work.filler.no
+						work.filler is o;
+					;;
+				;;
+			;;
+		;;
+		if work.any_sao and copy is 0
+			copy is new u16[(Samples) as int];
 			if copy is 0
 				call Fail: 'out of memory';
 				return;
 			;;
-			call Run: 3;
-			call Run: 4;
 		;;
-		call Run: 5;
-		# C.5.2.3
+		p.has_small is not native and p.depth is 8 and p.depth_c is 8 and p.array is 1;
+		if p.has_small and p.small is 0
+			p.small is new u8[p.w * p.h + ((p.w + 1) >> 1) * ((p.h + 1) >> 1) * 2];
+			if p.small is 0
+				p.has_small is false;
+			;;
+		;;
+		ptr<MdHevcWork> other: addr works:1;
+		if work is other
+			other is addr works:0;
+		;;
+		making is work;
+		made_next is p;
+		work is other;
+		if reading
+			# (made here and now, by this thread and any that are still about)
+			call Shown: p;
+			call Start;
+			call Settle;
+		;;
+	[end]
+
+	# C.5.2.3: what's shown, now that a picture's decoded (or will be, by the time anybody can look)
+	[Shown: ptr<MdHevcPic> p: 0;]
+		if p is 0 return;
+		made_next is 0;
 		while int i: 0; i < MdHevcDec.PICS; i++;
 			if pics:i.wanted and addr pics:i is not p
 				pics:i.late++;
@@ -1238,25 +1494,14 @@ struct.MdHevc
 	[end]
 
 	# blocks that never came: as the picture before had them, or gray
-	[Holes: ptr<MdHevcPic> p: 0;]
+	[Holes: ptr<MdHevcWork> k: 0; int row: 0;]
+		ptr<MdHevcPic> p: k.pic;
+		ptr<MdHevcPic> from: k.filler;
+		ptr<MdHevcSps> sps: k.sps;
 		int cw_: sps.ctb_w;
-		ptr<MdHevcPic> from: 0;
-		while int i: 0; i < work.ctbs; i++;
+		while int i: row * cw_; i < (row + 1) * cw_; i++;
 			if p.slice_of:i is not 0xFFFF
 				continue;
-			;;
-			if from is 0
-				while int j: 0; j < MdHevcDec.PICS; j++;
-					ptr<MdHevcPic> o: addr pics:j;
-					if o is not p and o.mem is not 0 and (o.state >= 2 or o.wanted) and o.ys is p.ys
-						if from is 0
-							from is o;
-						;;
-						elif o.no > from.no
-							from is o;
-						;;
-					;;
-				;;
 			;;
 			int planes: 3;
 			if sps.array is 0
@@ -1306,7 +1551,7 @@ struct.MdHevc
 	[Waiting: : int]
 		int n: 0;
 		while int i: 0; i < MdHevcDec.PICS; i++;
-			if pics:i.wanted and addr pics:i is not cur
+			if pics:i.wanted and addr pics:i is not cur and addr pics:i is not made_next
 				n++;
 			;;
 		;;
@@ -1316,7 +1561,7 @@ struct.MdHevc
 	[Late: : bln]
 		if sps.latency is 0 return false;
 		while int i: 0; i < MdHevcDec.PICS; i++;
-			if pics:i.wanted and addr pics:i is not cur and pics:i.late >= sps.latency return true;
+			if pics:i.wanted and addr pics:i is not cur and addr pics:i is not made_next and pics:i.late >= sps.latency return true;
 		;;
 	[end: false]
 
@@ -1333,7 +1578,7 @@ struct.MdHevc
 	[Bump: : bln]
 		int best: -1;
 		while int i: 0; i < MdHevcDec.PICS; i++;
-			if pics:i.wanted and addr pics:i is not cur
+			if pics:i.wanted and addr pics:i is not cur and addr pics:i is not made_next
 				if best < 0 or pics:i.poc < pics:best.poc
 					best is i;
 				;;
@@ -1380,6 +1625,16 @@ struct.MdHevc
 		if p.array is not 0
 			cw is (w + shx) >> shx;
 			ch is (h + shy) >> shy;
+		;;
+		if p.has_small
+			cw is (w + 1) >> 1;
+			ch is (h + 1) >> 1;
+			out_y is p.small;
+			out_u is p.small + w * h;
+			out_v is out_u + cw * ch;
+			ys is w;
+			uvs is cw;
+			return;
 		;;
 		bln same: p.depth is p.depth_c;
 		if bit_depth > 8 and same and (native or p.array is 1)

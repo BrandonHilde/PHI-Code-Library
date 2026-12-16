@@ -1,0 +1,506 @@
+# The busiest of HEVC's loops, eight samples at a time (PHI's vec), for 64-bit programs: the same numbers as hevcrec.phi's,
+# sooner. 32-bit code has no vec, so medialib.phi doesn't include this: a 64-bit program that decodes HEVC does, and says so
+# once:
+#
+#   use medialib.hevcvec;
+#   call MdHevcVec.Use;
+#
+# The filters' sums need more than 16 bits, which the lanes have. But what's wanted of a sum is it shifted down, and that's
+# the sum of the numbers' high parts, and the sum of their low parts shifted: each of which fits.
+
+use medialib.hevctables;
+use medialib.hevcrec;
+
+phi.MdHevcVec:Library
+{
+	[Use]
+		MdHevcFast.fast_eight is addr Eight;
+		MdHevcFast.fast_eight_down is addr EightDown;
+		MdHevcFast.fast_four is addr Four;
+		MdHevcFast.fast_four_down is addr FourDown;
+		MdHevcFast.fast_one is addr One;
+		MdHevcFast.fast_two is addr Two;
+		MdHevcFast.fast_add is addr Add;
+		MdHevcFast.fast_whole is addr Whole;
+		MdHevcFast.fast_weigh is addr Weigh;
+		MdHevcFast.fast_cosines is addr Cosines;
+		MdHevcFast.fast_edge is addr Edge;
+		MdHevcFast.fast_band is addr Band;
+		call MdHevcTables.Ready;
+		while int i: 0; i < 1024; i++;
+			wave:i is MdHevcTables.dct:i;
+		;;
+		MdHevcFast.fast_ready is true;
+	[end]
+
+	# the luma filter along a row (step 1) or down a column (step a row's length), from samples to 14-bit numbers
+	[Eight: ptr<u16> f: 0; int rs: 0; int step: 1; ptr<i16> o: 0; int pw: 8; int ph: 8; int part: 1; int down: 0;]
+		unsafe
+			ptr<i8> k8: (addr MdHevcTables.luma) as ptr<i8> + part * 8;
+			vec<i16> c0: k8:0;
+			vec<i16> c1: k8:1;
+			vec<i16> c2: k8:2;
+			vec<i16> c3: k8:3;
+			vec<i16> c4: k8:4;
+			vec<i16> c5: k8:5;
+			vec<i16> c6: k8:6;
+			vec<i16> c7: k8:7;
+			int s2: step * 2;
+			f is f - step * 6;
+			vec<i16> low: ((1 << down) - 1) as i16;
+			while int y: 0; y < ph; y++;
+				int x: 0;
+				while x < pw
+					ptr<vec<i16>> p: (f + x * 2) as ptr<vec<i16>>;
+					vec<i16> v0: p:0;
+					p is p + s2;
+					vec<i16> v1: p:0;
+					p is p + s2;
+					vec<i16> v2: p:0;
+					p is p + s2;
+					vec<i16> v3: p:0;
+					p is p + s2;
+					vec<i16> v4: p:0;
+					p is p + s2;
+					vec<i16> v5: p:0;
+					p is p + s2;
+					vec<i16> v6: p:0;
+					p is p + s2;
+					vec<i16> v7: p:0;
+					vec<i16> sum;
+					if down is 0
+						sum is c0 * v0 + c1 * v1 + c2 * v2 + c3 * v3 + c4 * v4 + c5 * v5 + c6 * v6 + c7 * v7;
+					;;
+					else
+						vec<i16> l: c0 * (v0 & low) + c1 * (v1 & low) + c2 * (v2 & low) + c3 * (v3 & low) + c4 * (v4 & low) + c5 * (v5 & low) + c6 * (v6 & low) + c7 * (v7 & low);
+						sum is c0 * (v0 >> down) + c1 * (v1 >> down) + c2 * (v2 >> down) + c3 * (v3 >> down) + c4 * (v4 >> down) + c5 * (v5 >> down) + c6 * (v6 >> down) + c7 * (v7 >> down) + (l >> down);
+					;;
+					ptr<vec<i16>> w1: (o + x * 2) as ptr<vec<i16>>;
+					w1:0 is sum;
+					x++ 8;
+				;;
+				f is f + rs * 2;
+				o is o + 128;
+			;;
+		;;
+	[end]
+
+	# the same down rows of those (64 apart)
+	[EightDown: ptr<i16> t: 0; ptr<i16> o: 0; int pw: 8; int ph: 8; int part: 1;]
+		unsafe
+			ptr<i8> k8: (addr MdHevcTables.luma) as ptr<i8> + part * 8;
+			vec<i16> c0: k8:0;
+			vec<i16> c1: k8:1;
+			vec<i16> c2: k8:2;
+			vec<i16> c3: k8:3;
+			vec<i16> c4: k8:4;
+			vec<i16> c5: k8:5;
+			vec<i16> c6: k8:6;
+			vec<i16> c7: k8:7;
+			vec<i16> low: 63;
+			while int x: 0; x < pw; x++ 8;
+				# (a column of eights: seven of the eight rows are the last sum's)
+				ptr<vec<i16>> p: (t + x * 2) as ptr<vec<i16>>;
+				ptr<vec<i16>> q: (o + x * 2) as ptr<vec<i16>>;
+				vec<i16> v0: p:0;
+				vec<i16> v1: p:8;
+				vec<i16> v2: p:16;
+				vec<i16> v3: p:24;
+				vec<i16> v4: p:32;
+				vec<i16> v5: p:40;
+				vec<i16> v6: p:48;
+				while int y: 0; y < ph; y++;
+					vec<i16> v7: p:56;
+					vec<i16> l: c0 * (v0 & low) + c1 * (v1 & low) + c2 * (v2 & low) + c3 * (v3 & low) + c4 * (v4 & low) + c5 * (v5 & low) + c6 * (v6 & low) + c7 * (v7 & low);
+					q:0 is c0 * (v0 >> 6) + c1 * (v1 >> 6) + c2 * (v2 >> 6) + c3 * (v3 >> 6) + c4 * (v4 >> 6) + c5 * (v5 >> 6) + c6 * (v6 >> 6) + c7 * (v7 >> 6) + (l >> 6);
+					v0 is v1;
+					v1 is v2;
+					v2 is v3;
+					v3 is v4;
+					v4 is v5;
+					v5 is v6;
+					v6 is v7;
+					p is p + 128;
+					q is q + 128;
+				;;
+			;;
+		;;
+	[end]
+
+	[Four: ptr<u16> f: 0; int rs: 0; int step: 1; ptr<i16> o: 0; int pw: 8; int ph: 8; int part: 1; int down: 0;]
+		unsafe
+			ptr<i8> k4: (addr MdHevcTables.chroma) as ptr<i8> + part * 4;
+			vec<i16> c0: k4:0;
+			vec<i16> c1: k4:1;
+			vec<i16> c2: k4:2;
+			vec<i16> c3: k4:3;
+			int s2: step * 2;
+			f is f - s2;
+			vec<i16> low: ((1 << down) - 1) as i16;
+			while int y: 0; y < ph; y++;
+				int x: 0;
+				while x < pw
+					ptr<vec<i16>> p: (f + x * 2) as ptr<vec<i16>>;
+					vec<i16> v0: p:0;
+					p is p + s2;
+					vec<i16> v1: p:0;
+					p is p + s2;
+					vec<i16> v2: p:0;
+					p is p + s2;
+					vec<i16> v3: p:0;
+					vec<i16> sum;
+					if down is 0
+						sum is c0 * v0 + c1 * v1 + c2 * v2 + c3 * v3;
+					;;
+					else
+						vec<i16> l: c0 * (v0 & low) + c1 * (v1 & low) + c2 * (v2 & low) + c3 * (v3 & low);
+						sum is c0 * (v0 >> down) + c1 * (v1 >> down) + c2 * (v2 >> down) + c3 * (v3 >> down) + (l >> down);
+					;;
+					ptr<vec<i16>> w2: (o + x * 2) as ptr<vec<i16>>;
+					w2:0 is sum;
+					x++ 8;
+				;;
+				f is f + rs * 2;
+				o is o + 128;
+			;;
+		;;
+	[end]
+
+	[FourDown: ptr<i16> t: 0; ptr<i16> o: 0; int pw: 8; int ph: 8; int part: 1;]
+		unsafe
+			ptr<i8> k4: (addr MdHevcTables.chroma) as ptr<i8> + part * 4;
+			vec<i16> c0: k4:0;
+			vec<i16> c1: k4:1;
+			vec<i16> c2: k4:2;
+			vec<i16> c3: k4:3;
+			vec<i16> low: 63;
+			while int x: 0; x < pw; x++ 8;
+				ptr<vec<i16>> p: (t + x * 2) as ptr<vec<i16>>;
+				ptr<vec<i16>> q: (o + x * 2) as ptr<vec<i16>>;
+				vec<i16> v0: p:0;
+				vec<i16> v1: p:8;
+				vec<i16> v2: p:16;
+				while int y: 0; y < ph; y++;
+					vec<i16> v3: p:24;
+					vec<i16> l: c0 * (v0 & low) + c1 * (v1 & low) + c2 * (v2 & low) + c3 * (v3 & low);
+					q:0 is c0 * (v0 >> 6) + c1 * (v1 >> 6) + c2 * (v2 >> 6) + c3 * (v3 >> 6) + (l >> 6);
+					v0 is v1;
+					v1 is v2;
+					v2 is v3;
+					p is p + 128;
+					q is q + 128;
+				;;
+			;;
+		;;
+	[end]
+
+	# the last of a row, fewer than eight: four, and two
+	[Some: ptr<u16> to: 0; vec<i16> v; int many: 4;]
+		unsafe
+			vec<u32> two: v as vec<u32>;
+			if many < 4
+				ptr<u32> o: to as ptr<u32>;
+				o:0 is two:0;
+				return;
+			;;
+			vec<u64> four_: v as vec<u64>;
+			ptr<u64> q: to as ptr<u64>;
+			q:0 is four_:0;
+			if many > 4
+				ptr<u32> o: (to + 8) as ptr<u32>;
+				o:0 is two:2;
+			;;
+		;;
+	[end]
+
+	# 14-bit numbers made samples. (A sum too big for 16 bits stops at the most there is, which is past white as it is.)
+	[One: ptr<i16> a: 0; ptr<u16> to: 0; int s: 0; int pw: 8; int ph: 8; int depth: 8;]
+		unsafe
+			int down: 14 - depth;
+			vec<i16> half: (1 << (down - 1)) as i16;
+			vec<i16> top: ((1 << depth) - 1) as i16;
+			vec<i16> none;
+			while int y: 0; y < ph; y++;
+				int x: 0;
+				while x < pw
+					ptr<vec<i16>> pa: (a + x * 2) as ptr<vec<i16>>;
+					vec<i16> v: pa:0;
+					v is (v.AddSat: half) >> down;
+					v is (v.Max: none);
+					v is (v.Min: top);
+					if pw - x >= 8
+						ptr<vec<i16>> w6: (to + x * 2) as ptr<vec<i16>>;
+						w6:0 is v;
+					;;
+					else
+						call Some: to + x * 2 v pw - x;
+					;;
+					x++ 8;
+				;;
+				a is a + 128;
+				to is to + s * 2;
+			;;
+		;;
+	[end]
+
+	[Two: ptr<i16> a: 0; ptr<i16> b: 0; ptr<u16> to: 0; int s: 0; int pw: 8; int ph: 8; int depth: 8;]
+		unsafe
+			int down: 15 - depth;
+			vec<i16> half: (1 << (down - 1)) as i16;
+			vec<i16> top: ((1 << depth) - 1) as i16;
+			vec<i16> none;
+			while int y: 0; y < ph; y++;
+				int x: 0;
+				while x < pw
+					ptr<vec<i16>> pa: (a + x * 2) as ptr<vec<i16>>;
+					vec<i16> v: pa:0;
+					ptr<vec<i16>> pb: (b + x * 2) as ptr<vec<i16>>;
+					v is (v.AddSat: pb:0);
+					v is (v.AddSat: half) >> down;
+					v is (v.Max: none);
+					v is (v.Min: top);
+					if pw - x >= 8
+						ptr<vec<i16>> w7: (to + x * 2) as ptr<vec<i16>>;
+						w7:0 is v;
+					;;
+					else
+						call Some: to + x * 2 v pw - x;
+					;;
+					x++ 8;
+				;;
+				a is a + 128;
+				b is b + 128;
+				to is to + s * 2;
+			;;
+		;;
+	[end]
+
+	# a block's residue added to its samples
+	[Add: ptr<int> r: 0; ptr<u16> to: 0; int s: 0; int n: 8; int top_: 255;]
+		unsafe
+			vec<i16> top: top_ as i16;
+			vec<i16> none;
+			while int y: 0; y < n; y++;
+				if n is 4
+					ptr<vec<int>> q: r as ptr<vec<int>>;
+					vec<int> a: q:0;
+					vec<i16> v: (a.Narrow: a);
+					ptr<u64> o: to as ptr<u64>;
+					vec<u64> was: o:0;
+					v is (v.AddSat: was as vec<i16>);
+					v is (v.Max: none);
+					v is (v.Min: top);
+					vec<u64> now: v as vec<u64>;
+					o:0 is now:0;
+				;;
+				else
+					while int x: 0; x < n; x++ 8;
+						ptr<vec<int>> q: (r + x * 4) as ptr<vec<int>>;
+						vec<int> a: q:0;
+						vec<i16> v: (a.Narrow: q:1);
+						ptr<vec<i16>> o: (to + x * 2) as ptr<vec<i16>>;
+						v is (v.AddSat: o:0);
+						v is (v.Max: none);
+						v is (v.Min: top);
+						o:0 is v;
+					;;
+				;;
+				r is r + n * 4;
+				to is to + s * 2;
+			;;
+		;;
+	[end]
+
+	# whole samples as 14-bit numbers
+	[Whole: ptr<u16> f: 0; int rs: 0; ptr<i16> o: 0; int pw: 8; int ph: 8; int up: 6;]
+		unsafe
+			while int y: 0; y < ph; y++;
+				ptr<vec<i16>> p: f as ptr<vec<i16>>;
+				ptr<vec<i16>> q: o as ptr<vec<i16>>;
+				int n: (pw + 7) >> 3;
+				while int i: 0; i < n; i++;
+					vec<i16> v: p:i;
+					q:i is v << up;
+				;;
+				f is f + rs * 2;
+				o is o + 128;
+			;;
+		;;
+	[end]
+
+	# ((a by + b by2 + add) >> down), kept to a sample; b is 0 for one picture's
+	[Weigh: ptr<i16> a: 0; ptr<i16> b: 0; ptr<u16> to: 0; int s: 0; int pw: 8; int ph: 8; int by: 1; int by2: 0; int add: 0; int down: 1; int top_: 255;]
+		unsafe
+			vec<int> w: by;
+			vec<int> w2: by2;
+			vec<int> plus: add;
+			vec<i16> top: top_ as i16;
+			vec<i16> none;
+			while int y: 0; y < ph; y++;
+				int x: 0;
+				while x < pw
+					ptr<vec<i16>> pa: (a + x * 2) as ptr<vec<i16>>;
+					vec<i16> v: pa:0;
+					vec<int> l: (v.Widen);
+					vec<int> h: (v.WidenHigh);
+					l is l * w + plus;
+					h is h * w + plus;
+					if b is not 0
+						ptr<vec<i16>> pb: (b + x * 2) as ptr<vec<i16>>;
+						vec<i16> u: pb:0;
+						vec<int> l2: (u.Widen);
+						vec<int> h2: (u.WidenHigh);
+						l is l + l2 * w2;
+						h is h + h2 * w2;
+					;;
+					l is l >> down;
+					h is h >> down;
+					v is (l.Narrow: h);
+					v is (v.Max: none);
+					v is (v.Min: top);
+					if pw - x >= 8
+						ptr<vec<i16>> o: (to + x * 2) as ptr<vec<i16>>;
+						o:0 is v;
+					;;
+					else
+						call Some: to + x * 2 v pw - x;
+					;;
+					x++ 8;
+				;;
+				a is a + 128;
+				if b is not 0
+					b is b + 128;
+				;;
+				to is to + s * 2;
+			;;
+		;;
+	[end]
+
+	int wave[1024];                 # the cosine transform's matrix (hevctables.phi's), as ints
+
+	# The cosine transform, in place: r is n by n, with nothing right of far_x or under far_y. Down the columns first,
+	# four at a time, each output the sum of its inputs times a column of the matrix; then along the rows.
+	[Cosines: ptr<int> r: 0; ptr<int> mid: 0; int log2: 2; int far_x: 0; int far_y: 0; int down: 12;]
+		unsafe
+			int n: 1 << log2;
+			int skip: (32 >> log2) * 32;        # (from row to row of this size's matrix, in the biggest's)
+			vec<int> most: 32767;
+			vec<int> least: -32768;
+			vec<int> half: 64;
+			int cols: (far_x >> 2) + 1;
+			while int c: 0; c < cols; c++;
+				ptr<vec<int>> from: (r + c * 16) as ptr<vec<int>>;
+				while int y: 0; y < n; y++;
+					vec<int> sum: half;
+					ptr<int> m: (addr wave) as ptr<int> + y * 4;
+					ptr<vec<int>> p: from;
+					while int k: 0; k <= far_y; k++;
+						sum is sum + p:0 * m:0;
+						p is p + n * 4;
+						m is m + skip * 4;
+					;;
+					sum is sum >> 7;
+					sum is (sum.Min: most);
+					ptr<vec<int>> o: (mid + (y * n + c * 4) * 4) as ptr<vec<int>>;
+					o:0 is (sum.Max: least);
+				;;
+			;;
+			vec<int> half2: 1 << (down - 1);
+			int blocks: n >> 2;
+			while int y: 0; y < n; y++;
+				ptr<int> in_: mid + y * n * 4;
+				ptr<vec<int>> o: (r + y * n * 4) as ptr<vec<int>>;
+				while int b: 0; b < blocks; b++;
+					vec<int> sum: half2;
+					ptr<vec<int>> m: ((addr wave) as ptr<int> + b * 16) as ptr<vec<int>>;
+					while int k: 0; k <= far_x; k++;
+						sum is sum + m:0 * in_:k;
+						m is m + skip * 4;
+					;;
+					sum is sum >> down;
+					sum is (sum.Min: most);
+					o:b is (sum.Max: least);
+				;;
+			;;
+		;;
+	[end]
+
+	# a line's sample adaptive offsets by how each sample is to the two beside it (one before, one after): add is the
+	# offset of each case but the middle
+	[Edge: ptr<u16> f: 0; int one: 1; ptr<u16> to: 0; int n: 0; ptr<int> add: 0; int top_: 255;]
+		unsafe
+			vec<i16> top: top_ as i16;
+			vec<i16> none;
+			vec<i16> a0: add:0 as i16;
+			vec<i16> a1: add:1 as i16;
+			vec<i16> a3: add:3 as i16;
+			vec<i16> a4: add:4 as i16;
+			vec<i16> m2: -2;
+			vec<i16> m1: -1;
+			vec<i16> p1: 1;
+			vec<i16> p2: 2;
+			int x: 0;
+			while x < n
+				ptr<vec<i16>> p: (f + x * 2) as ptr<vec<i16>>;
+				ptr<vec<i16>> pa: (f + (x + one) * 2) as ptr<vec<i16>>;
+				ptr<vec<i16>> pb: (f + (x - one) * 2) as ptr<vec<i16>>;
+				vec<i16> v: p:0;
+				vec<i16> a: pa:0;
+				vec<i16> b: pb:0;
+				# (a mask is -1)
+				vec<i16> e: (v.Less: a) - (v.Greater: a) + (v.Less: b) - (v.Greater: b);
+				vec<i16> plus: ((e.Equal: m2) & a0) | ((e.Equal: m1) & a1) | ((e.Equal: p1) & a3) | ((e.Equal: p2) & a4);
+				v is v + plus;
+				v is (v.Max: none);
+				v is (v.Min: top);
+				if n - x >= 8
+					ptr<vec<i16>> o: (to + x * 2) as ptr<vec<i16>>;
+					o:0 is v;
+				;;
+				else
+					# (the last few: one at a time)
+					while int i: 0; i < n - x; i++;
+						to:(x + i) is v:i as u16;
+					;;
+				;;
+				x++ 8;
+			;;
+		;;
+	[end]
+
+	# or by which of four bands it's in: offs at o:2 on, the first band's number at o:1
+	[Band: ptr<u16> f: 0; ptr<u16> to: 0; int n: 0; ptr<i16> off: 0; int down: 3; int top_: 255;]
+		unsafe
+			vec<i16> top: top_ as i16;
+			vec<i16> none;
+			int band: off:1;
+			vec<i16> b0: band as i16;
+			vec<i16> b1: ((band + 1) & 31) as i16;
+			vec<i16> b2: ((band + 2) & 31) as i16;
+			vec<i16> b3: ((band + 3) & 31) as i16;
+			vec<i16> a0: off:2;
+			vec<i16> a1: off:3;
+			vec<i16> a2: off:4;
+			vec<i16> a3: off:5;
+			int x: 0;
+			while x < n
+				ptr<vec<i16>> p: (f + x * 2) as ptr<vec<i16>>;
+				vec<i16> v: p:0;
+				vec<i16> b: v >> down;
+				v is v + (((b.Equal: b0) & a0) | ((b.Equal: b1) & a1) | ((b.Equal: b2) & a2) | ((b.Equal: b3) & a3));
+				v is (v.Max: none);
+				v is (v.Min: top);
+				if n - x >= 8
+					ptr<vec<i16>> o: (to + x * 2) as ptr<vec<i16>>;
+					o:0 is v;
+				;;
+				else
+					while int i: 0; i < n - x; i++;
+						to:(x + i) is v:i as u16;
+					;;
+				;;
+				x++ 8;
+			;;
+		;;
+	[end]
+}

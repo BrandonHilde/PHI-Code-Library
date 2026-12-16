@@ -10,6 +10,24 @@ use user.math;
 use medialib.hevctables;
 use medialib.hevcsets;
 
+# quicker versions of the busiest parts, if the program has some (hevcvec.phi)
+phi.MdHevcFast:Library
+{
+	bln fast_ready: false;
+	method<ptr<u16> int int ptr<i16> int int int int> fast_eight: 0;
+	method<ptr<i16> ptr<i16> int int int> fast_eight_down: 0;
+	method<ptr<u16> int int ptr<i16> int int int int> fast_four: 0;
+	method<ptr<i16> ptr<i16> int int int> fast_four_down: 0;
+	method<ptr<i16> ptr<u16> int int int int> fast_one: 0;
+	method<ptr<i16> ptr<i16> ptr<u16> int int int int> fast_two: 0;
+	method<ptr<int> ptr<u16> int int int> fast_add: 0;
+	method<ptr<u16> int ptr<i16> int int int> fast_whole: 0;
+	method<ptr<i16> ptr<i16> ptr<u16> int int int int int int int int> fast_weigh: 0;
+	method<ptr<int> ptr<int> int int int int> fast_cosines: 0;
+	method<ptr<u16> int ptr<u16> int ptr<int> int> fast_edge: 0;
+	method<ptr<u16> ptr<u16> int ptr<i16> int int> fast_band: 0;
+}
+
 struct.MdHevcPic
 {
 	ptr<u16> mem;               # the planes, each with PAD samples round it (chroma's share of it)
@@ -42,6 +60,8 @@ struct.MdHevcPic
 	int array;
 	int depth;
 	int depth_c;
+	ptr<u8> small;              # its samples a byte each, if that's how they're wanted (8 bits, 4:2:0)
+	bln has_small;
 }
 
 # pred_weight_table's numbers for one picture of a list: Y, U and V
@@ -121,6 +141,7 @@ phi.MdHevcDo:Library
 	const int UP: 2;
 	const int UP_RIGHT: 4;
 	const int UP_LEFT: 8;
+	const int HAS_INTRA: 16;    # (and whether it has blocks predicted from those beside them)
 
 	const int SAO: 24;          # numbers for each coding tree block: for each plane, the kind (0 none, 1 band, 2 edge),
 	                            # the band or direction, and four offsets
@@ -146,9 +167,13 @@ phi.MdHevcDo:Library
 # what's read of a picture, for it to be made from
 struct.MdHevcWork
 {
+	MdHevcSps own_sps;          # (copies: the stream may send others while a picture's being made)
+	MdHevcPps own_pps;
 	ptr<MdHevcSps> sps;
 	ptr<MdHevcPps> pps;
 	ptr<MdHevcPic> pic;
+	ptr<MdHevcPic> filler;      # what blocks that never came are taken from (0: gray)
+	bln holes;
 	int w4;
 	int h4;
 	int ctbs;
@@ -268,9 +293,13 @@ struct.MdHevcWork
 
 	# a picture begins: nothing's read of it
 	[Begin: ptr<MdHevcSps> s: 0; ptr<MdHevcPps> p: 0; ptr<MdHevcPic> to: 0;]
-		sps is s;
-		pps is p;
+		call Mem.Copy: addr own_sps s as ptr<u8> sizeof MdHevcSps;
+		call Mem.Copy: addr own_pps p as ptr<u8> sizeof MdHevcPps;
+		sps is addr own_sps;
+		pps is addr own_pps;
 		pic is to;
+		filler is 0;
+		holes is false;
 		slice_of is to.slice_of;
 		used is 1;
 		slice_n is 0;

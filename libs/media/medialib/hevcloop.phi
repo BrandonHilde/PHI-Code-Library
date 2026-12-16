@@ -421,16 +421,21 @@ phi.MdHevcLoop:Library
 				;;
 				int sh: depth - 5;
 				while int y: 0; y < h; y++;
-					while int x: 0; x < w; x++;
-						int v: f:x;
-						v is v + add:(v >> sh);
-						if v < 0
-							v is 0;
+					if MdHevcFast.fast_ready
+						call MdHevcFast.fast_band: f to w o sh top;
+					;;
+					else
+						while int x: 0; x < w; x++;
+							int v: f:x;
+							v is v + add:(v >> sh);
+							if v < 0
+								v is 0;
+							;;
+							if v > top
+								v is top;
+							;;
+							to:x is v as u16;
 						;;
-						if v > top
-							v is top;
-						;;
-						to:x is v as u16;
 					;;
 					f is f + s * 2;
 					to is to + s * 2;
@@ -472,7 +477,15 @@ phi.MdHevcLoop:Library
 						;;
 					;;
 					bln mid: may:(ra * 3 + 1) and may:(rb * 3 + 1);
-					while int x: 0; x < w; x++;
+					int hop: 1;
+					if MdHevcFast.fast_ready and w > 2
+						# (all but the ends, at once)
+						if mid
+							call MdHevcFast.fast_edge: f + 2 one to + 2 w - 2 addr add top;
+						;;
+						hop is w - 1;
+					;;
+					while int x: 0; x < w; x++ hop;
 						if x is 0 or x is w - 1
 							int ca: 1;
 							int cb: 1;
@@ -599,6 +612,51 @@ phi.MdHevcLoop:Library
 				ptr<u8> from: (p + ((h - 1) * s - px) * 2) as ptr<u8>;
 				while int i: 1; i <= py; i++;
 					call Mem.Copy: from + i * s * 2 from bytes as u32;
+				;;
+			;;
+		;;
+	[end]
+
+	# a row's samples, as many as are shown, a byte each, into the picture's small copy: Y, U and V one after another
+	[Small: ptr<MdHevcWork> k: 0; int row: 0;]
+		ptr<MdHevcPic> p: k.pic;
+		int y0: row << k.log2;
+		int y1: (row + 1) << k.log2;
+		if row is k.sps.ctb_h - 1
+			y1 is k.sps.h;
+		;;
+		y0 is (Math.Max: y0 - p.crop_y 0);
+		y1 is (Math.Min: y1 - p.crop_y p.h);
+		int cw: (p.w + 1) >> 1;
+		int ch: (p.h + 1) >> 1;
+		call Bytes: p.y + (p.crop_y * p.ys + p.crop_x) * 2 p.ys p.small p.w y0 y1;
+		int c_at: (p.crop_y >> 1) * p.uvs + (p.crop_x >> 1);
+		# (the rows' ends are even, but for the picture's own)
+		int c0: (y0 + 1) >> 1;
+		int c1: (Math.Min: (y1 + 1) >> 1 ch);
+		call Bytes: p.u + c_at * 2 p.uvs p.small + p.w * p.h cw c0 c1;
+		call Bytes: p.v + c_at * 2 p.uvs p.small + p.w * p.h + cw * ch cw c0 c1;
+	[end]
+
+	[Bytes: ptr<u16> f: 0; int s: 0; ptr<u8> to: 0; int w: 0; int y0: 0; int y1: 0;]
+		unsafe
+			while int y: y0; y < y1; y++;
+				ptr<u16> l: f + y * s * 2;
+				ptr<u8> o: to + y * w;
+				# (four at a time)
+				int x: 0;
+				ptr<u64> l8: l as ptr<u64>;
+				ptr<u32> o4: o as ptr<u32>;
+				int n: w >> 2;
+				while int i: 0; i < n; i++;
+					u64 v: l8:i;
+					v is (v | (v >> 8)) & 0x0000FFFF0000FFFF;
+					o4:i is (v | (v >> 16)) as u32;
+				;;
+				x is n * 4;
+				while x < w
+					o:x is l:x as u8;
+					x++;
 				;;
 			;;
 		;;

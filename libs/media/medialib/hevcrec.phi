@@ -2,7 +2,7 @@
 # its weights, and the residue: scaled, transformed and added (8.6).
 #
 # A row of coding tree blocks is made by one thread, each with scratch space of its own (MdHevcRow), and no further on
-# than the row over it allows: a block may use samples up to one coding tree block to the right of it, up there.
+# than the row over it allows, where it's predicted from what's beside it: a block may use samples up to one coding tree block to the right of it, up there.
 # Samples are 16 bits each, whatever their depth.
 
 use memory.mem;
@@ -39,7 +39,8 @@ struct.MdHevcRow
 		int cw: sps.ctb_w;
 		volatile ptr<int> done: k.row_done;
 		while int x: 0; x < cw; x++;
-			if row > 0
+			int ctb: row * cw + x;
+			if row > 0 and (k.near:ctb & MdHevcDo.HAS_INTRA) is not 0
 				int want: x + 2;
 				if want > cw
 					want is cw;
@@ -52,7 +53,6 @@ struct.MdHevcRow
 					;;
 				;;
 			;;
-			int ctb: row * cw + x;
 			if k.first:ctb is not 0
 				sl is (k.Slice: ctb);
 				call List: k.list + k.first:ctb * 4;
@@ -528,6 +528,10 @@ struct.MdHevcRow
 		int down: depth - 8;
 		unsafe
 			if fx is 0 and fy is 0
+				if MdHevcFast.fast_ready
+					call MdHevcFast.fast_whole: f rs o pw ph up;
+					return;
+				;;
 				while int y: 0; y < ph; y++;
 					while int x: 0; x < pw; x++;
 						o:x is (f:x << up) as i16;
@@ -548,6 +552,10 @@ struct.MdHevcRow
 				;;
 				ptr<i16> t: addr rows;
 				call Eight: f - rs * 6 rs 1 t pw ph + 7 fx down;
+				if MdHevcFast.fast_ready
+					call MdHevcFast.fast_eight_down: t o pw ph fy;
+					return;
+				;;
 				ptr<i8> k8: (addr MdHevcTables.luma) as ptr<i8> + fy * 8;
 				int c0: k8:0;
 				int c1: k8:1;
@@ -576,6 +584,10 @@ struct.MdHevcRow
 			;;
 			ptr<i16> t: addr rows;
 			call Four: f - rs * 2 rs 1 t pw ph + 3 fx down;
+			if MdHevcFast.fast_ready
+				call MdHevcFast.fast_four_down: t o pw ph fy;
+				return;
+			;;
 			ptr<i8> k4: (addr MdHevcTables.chroma) as ptr<i8> + fy * 4;
 			int c0: k4:0;
 			int c1: k4:1;
@@ -593,6 +605,10 @@ struct.MdHevcRow
 
 	# the luma filter along a row (step 1) or down a column (step a row's length)
 	[Eight: ptr<u16> f: 0; int rs: 0; int step: 1; ptr<i16> o: 0; int pw: 8; int ph: 8; int part: 1; int down: 0;]
+		if MdHevcFast.fast_ready
+			call MdHevcFast.fast_eight: f rs step o pw ph part down;
+			return;
+		;;
 		unsafe
 			ptr<i8> k8: (addr MdHevcTables.luma) as ptr<i8> + part * 8;
 			int c0: k8:0;
@@ -621,6 +637,10 @@ struct.MdHevcRow
 	[end]
 
 	[Four: ptr<u16> f: 0; int rs: 0; int step: 1; ptr<i16> o: 0; int pw: 8; int ph: 8; int part: 1; int down: 0;]
+		if MdHevcFast.fast_ready
+			call MdHevcFast.fast_four: f rs step o pw ph part down;
+			return;
+		;;
 		unsafe
 			ptr<i8> k4: (addr MdHevcTables.chroma) as ptr<i8> + part * 4;
 			int c0: k4:0;
@@ -642,6 +662,10 @@ struct.MdHevcRow
 
 	# p0 made samples
 	[One: ptr<u16> to: 0; int s: 0; int pw: 8; int ph: 8; int depth: 8;]
+		if MdHevcFast.fast_ready
+			call MdHevcFast.fast_one: addr p0 to s pw ph depth;
+			return;
+		;;
 		int down: 14 - depth;
 		int half: 1 << (down - 1);
 		int top: (1 << depth) - 1;
@@ -666,6 +690,10 @@ struct.MdHevcRow
 
 	# the mean of p0 and p1
 	[Two: ptr<u16> to: 0; int s: 0; int pw: 8; int ph: 8; int depth: 8;]
+		if MdHevcFast.fast_ready
+			call MdHevcFast.fast_two: addr p0 addr p1 to s pw ph depth;
+			return;
+		;;
 		int down: 15 - depth;
 		int half: 1 << (down - 1);
 		int top: (1 << depth) - 1;
@@ -707,6 +735,11 @@ struct.MdHevcRow
 			half is 1 << (down - 1);
 		;;
 		ptr<i16> a: addr p0;
+		if MdHevcFast.fast_ready
+			# (the offset put in before the shift)
+			call MdHevcFast.fast_weigh: a 0 to s pw ph by 0 half + add * (1 << down) down top;
+			return;
+		;;
 		unsafe
 			while int y: 0; y < ph; y++;
 				while int x: 0; x < pw; x++;
@@ -733,6 +766,10 @@ struct.MdHevcRow
 		int top: (1 << depth) - 1;
 		ptr<i16> a: addr p0;
 		ptr<i16> b: addr p1;
+		if MdHevcFast.fast_ready
+			call MdHevcFast.fast_weigh: a b to s pw ph by by2 add down + 1 top;
+			return;
+		;;
 		unsafe
 			while int y: 0; y < ph; y++;
 				while int x: 0; x < pw; x++;
@@ -909,6 +946,10 @@ struct.MdHevcRow
 					r:i is r:i + ((scale * ((luma_res:i * (1 << sps.depth_c)) >> sps.depth)) >> 3);
 				;;
 			;;
+			if MdHevcFast.fast_ready
+				call MdHevcFast.fast_add: r to s n top;
+				return;
+			;;
 			while int i: 0; i < n; i++;
 				while int j: 0; j < n; j++;
 					int t: to:j + r:j;
@@ -962,6 +1003,10 @@ struct.MdHevcRow
 	# the cosine one of any size: columns (only those that have something), then rows
 	[Cosines: ptr<int> r: 0; int log2: 2; int far_x: 0; int far_y: 0; int down: 12;]
 		int n: 1 << log2;
+		if MdHevcFast.fast_ready
+			call MdHevcFast.fast_cosines: r addr mid log2 far_x far_y down;
+			return;
+		;;
 		unsafe
 			while int i: 0; i <= far_x; i++;
 				call Line: r + i * 4 n log2 far_y 7;

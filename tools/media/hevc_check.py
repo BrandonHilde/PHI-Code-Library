@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Check medialib's HEVC decoder against ffmpeg's, every sample of every picture.
 
-    python3 tools/media/hevc_check.py FILE|DIR ... [--threads 8] [--first] [--match TEXT]
+    python3 tools/media/hevc_check.py FILE|DIR ... [--threads 8] [--plain] [--first] [--match TEXT]
 
 Files are streams of start codes: the conformance streams of ITU-T H.265.1 (from
 https://www.itu.int/wftp3/av-arch/jctvc-site/bitstream_exchange/draft_conformance/, HEVC_v1 and RExt: a folder of them
@@ -38,7 +38,7 @@ def build():
 def one(exe, f, a):
     with tempfile.TemporaryDirectory(dir=a.tmp) as d:
         try:
-            r = subprocess.run([exe, f, d + '/a', str(a.threads)], capture_output=True, text=True, timeout=a.timeout)
+            r = subprocess.run([exe, f, d + '/a', str(a.threads)] + (['plain'] if a.plain else []), capture_output=True, text=True, timeout=a.timeout)
         except subprocess.TimeoutExpired:
             return 'TIMEOUT', ''
         m = re.search(r'(\d+) pictures (\d+) (\d+) (\d+) (\d+) (\d+) ms (\d+) errors (\d+) ?(.*)', r.stdout)
@@ -91,6 +91,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('paths', nargs='+')
     ap.add_argument('--threads', type=int, default=0)
+    ap.add_argument('--plain', action='store_true', help="without hevcvec.phi's quicker loops")
     ap.add_argument('--first', action='store_true')
     ap.add_argument('--match', default='')
     ap.add_argument('--jobs', type=int, default=8)
