@@ -13,6 +13,7 @@ the program, so there's nothing extra to ship.
 | `fontlib` | Font files in; metrics and smooth glyph bitmaps out | Reads TrueType, CFF (`.otf`), WOFF and WOFF2 fonts (faces, outlines, metrics, characters), makes FreeType's glyph bitmaps, and measures, kerns and draws text, in [libs/font](libs/font) |
 | `corelib` | Checked byte reading; inflate, deflate and Brotli; shared by `imagelib` and `fontlib` | Built and tested, in [libs/core](libs/core) |
 | `vectorlib` | Shapes drawn smooth onto pixels: paths, SVG path data, transforms, gradients, outlines, dashes, clipping | Built and tested, in [libs/vector](libs/vector); checked against Quartz |
+| `svglib` | SVG pictures drawn at any size: shapes, gradients, patterns, text, clips, masks, filters, CSS | Built and tested, in [libs/svg](libs/svg); checked against librsvg on 15,000 files |
 | `encodinglib` | Text in the web's encodings made UTF-8, and an HTML page's encoding found as browsers find it | Built and tested, in [libs/encoding](libs/encoding): UTF-8, UTF-16 and the 28 single-byte encodings |
 | `netlib` | HTTP/1.1 messages for a client (requests, answers, gzip, deflate and Brotli bodies), cookies as browsers keep them, and TLS 1.2 for servers without 1.3 | Built and tested, in [libs/net](libs/net): checked against OpenSSL's server, and in PHI OS's browser |
 | `editlib` | Text being edited: the caret, selecting, moving by words and lines, undo and redo, finding | Built and tested, in [libs/edit](libs/edit); PHI OS's text fields and Notes use it |

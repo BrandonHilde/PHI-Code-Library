@@ -7,6 +7,7 @@
 		@{ Name = 'fontlib'; Folder = 'libs\font'; Uses = @('corelib') }
 		@{ Name = 'editlib'; Folder = 'libs\edit'; Uses = @() }
 		@{ Name = 'vectorlib'; Folder = 'libs\vector'; Uses = @() }
+		@{ Name = 'svglib'; Folder = 'libs\svg'; Uses = @('corelib', 'imagelib', 'fontlib', 'vectorlib') }
 		@{ Name = 'medialib'; Folder = 'libs\media'; Uses = @() }
 		@{ Name = 'weblib'; Folder = 'libs\web'; Uses = @('corelib', 'vectorlib', 'medialib') }
 		@{ Name = 'encodinglib'; Folder = 'libs\encoding'; Uses = @() }

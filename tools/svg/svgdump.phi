@@ -1,0 +1,120 @@
+# SVG files as svglib draws them, for tools/svg/check_svg.py: for each file named in LIST (a line each), its own
+# size, then it drawn with its longer side SIZE pixels, all into OUT: 4 bytes each of 1 if it was drawn, its width
+# and height in 64ths of a pixel, the picture's width and height and the time it took in milliseconds, then its pixels
+# (0xAARRGGBB).
+#
+#   svgdump LIST OUT SIZE [FONT]
+use svglib;
+use fontlib;
+use user.wholefile;
+
+phi.SvgDump:Program
+{
+	str args: '';
+	args is (OS.Arguments);
+	int pos: 0;
+	ptr<FntFace> face: 0;
+	call FontLib.Start;
+	str list: '';
+	list is (Next);
+	str to: '';
+	to is (Next);
+	str number: '';
+	number is (Next);
+	int side: 0;
+	while int i: 0; i < number.len; i++;
+		side is side * 10 + (number:i - '0');
+	;;
+	str font: '';
+	font is (Next);
+	if font.len > 0
+		int fn: (WholeFile.Size: font);
+		ptr<u8> fb: new u8[fn];
+		fn is (OS.ReadFile: font fb fn);
+		face is (Fnt.Load: fb fn as u32);
+		Svg.font is addr OneFont;
+	;;
+	int size: (WholeFile.Size: list);
+	ptr<u8> names: new u8[size + 1];
+	size is (OS.ReadFile: list names size);
+	names:size is 0;
+	ptr<u32> pixels: new u32[side * side + 8];
+	int wrote: (OS.WriteFile: to '' 0);
+	int spot: 0;
+	while spot < size
+		str name: '';
+		while spot < size and names:spot is not 10
+			name++ names:spot as chr;
+			spot++;
+		;;
+		spot++;
+		if name.len > 0
+			call One: name;
+		;;
+	;;
+	exit 0;
+
+	[OneFont: ptr<u8> family: 0; int weight: 0; bln slanted: false; int code: 0; : ptr<FntFace>]
+	[end: face]
+
+	[Next: : str]
+		str word: '';
+		while args:pos is ' '
+			pos++;
+		;;
+		while args:pos is not 0 and args:pos is not ' '
+			word++ args:pos as chr;
+			pos++;
+		;;
+	[end: word]
+
+	[One: str name;]
+		int n: (WholeFile.Size: name);
+		ptr<u32> head: pixels;
+		while int i: 0; i < 6; i++;
+			head:i is 0;
+		;;
+		int bytes: 24;
+		if n > 0
+			ptr<u8> data: new u8[n + 1];
+			n is (OS.ReadFile: name data n);
+			int t0: (OS.GetTicks);
+			ptr<SvgDoc> d: (Svg.Open: data n as u32);
+			if d is not 0
+				f64 long_: d.w;
+				if d.h > long_
+					long_ is d.h;
+				;;
+				int w: (d.w * side / long_ + 0.5) as int;
+				int h: (d.h * side / long_ + 0.5) as int;
+				if w < 1
+					w is 1;
+				;;
+				if h < 1
+					h is 1;
+				;;
+				while int i: 0; i < w * h; i++;
+					pixels:(6 + i) is 0;
+				;;
+				head:1 is (d.w * 64.0) as u32;
+				head:2 is (d.h * 64.0) as u32;
+				if (Svg.Draw: d pixels + 24 w h w)
+					head:0 is 1;
+					head:3 is w as u32;
+					head:4 is h as u32;
+					bytes is 24 + w * h * 4;
+				;;
+				else
+					log name ': ' Svg.error '\n';
+				;;
+				call Svg.Free: d;
+			;;
+			else
+				log name ': ' Svg.error '\n';
+			;;
+			head:5 is ((OS.GetTicks) - t0) as u32;
+			free data;
+		;;
+		int put: (OS.AppendFile: to pixels as ptr<u8> bytes);
+	[end]
+}

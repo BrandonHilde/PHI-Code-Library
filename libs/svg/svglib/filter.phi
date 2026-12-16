@@ -1,0 +1,816 @@
+# SVG's filters, done to a layer: blurs, shadows, colors changed, and pictures put together.
+#
+# Each step (fe...) makes a picture from one or two before it. They're all of the filter's region, its pixels
+# premultiplied, 8 bits each, and their colors linear or as they're shown, whichever the step that made it works in
+# (color-interpolation-filters: linear, unless it says otherwise).
+
+use memory.mem;
+use user.math;
+use vectorlib;
+use svglib.names;
+use svglib.read;
+use svglib.values;
+
+struct.SvgFx
+{
+	int w;                      # the region's size, and where it is on the layer
+	int h;
+	int left;
+	int top;
+	ptr<u32> px[34];            # the steps' pictures: 0 is what's filtered
+	bln linear[34];
+	ptr<u8> name[34];
+	int n;
+	ptr<u32> spare;             # (one in the other kind of color, for the step being done)
+	ptr<u32> spare2;
+	VgMatrix m;
+	f64 sx;                     # pixels to a unit, across and down
+	f64 sy;
+	f64 bw;                     # the box's size, for primitiveUnits
+	f64 bh;
+	f64 bx;
+	f64 by;
+	bln by_box;
+	# the part of the region a step fills
+	int x0;
+	int y0;
+	int x1;
+	int y1;
+
+	[New: : ptr<u32>]
+		ptr<u32> p: new u32[w * h];
+		if p is 0
+			throw 'out of memory';
+		;;
+		call Mem.Fill: p as ptr<u8> 0 (w * h * 4) as u32;
+	[end: p]
+
+	[Done]
+		while int i: 0; i < 34; i++;
+			if px:i is not 0
+				free px:i;
+			;;
+			px:i is 0;
+		;;
+		if spare is not 0
+			free spare;
+		;;
+		if spare2 is not 0
+			free spare2;
+		;;
+		spare is 0;
+		spare2 is 0;
+	[end]
+
+	# the filter's steps, on what's in layer (stride of it a row, straight alpha) in the region: the last one's
+	# picture left there. False if it has no steps (and so shows nothing).
+	[Run: ptr<SvgNode> filter: 0; ptr<u32> layer: 0; int stride: 0; : bln]
+		px:0 is (New);
+		spare is (New);
+		spare2 is (New);
+		linear:0 is false;
+		n is 1;
+		ptr<u32> source: px:0;
+		while int y: 0; y < h; y++;
+			ptr<u32> row: layer + ((top + y) * stride + left) * 4;
+			while int x: 0; x < w; x++;
+				source:(y * w + x) is (Vg.Premultiply: row:x 1.0);
+			;;
+		;;
+		ptr<SvgNode> k: filter.first;
+		bln any: false;
+		while k is not 0 and n < 33
+			if k.tag >= SvgTag.FE_GAUSSIAN_BLUR and k.tag <= SvgTag.FE_COMPONENT_TRANSFER and k.tag is not SvgTag.FE_MERGE_NODE
+				any is true;
+				call Step: k filter;
+				n++;
+			;;
+			k is k.next;
+		;;
+		if not any return false;
+		ptr<u32> out_: (As: n - 1 false spare);
+		while int y: 0; y < h; y++;
+			ptr<u32> row: layer + ((top + y) * stride + left) * 4;
+			while int x: 0; x < w; x++;
+				row:x is (Straight: out_:(y * w + x));
+			;;
+		;;
+	[end: true]
+
+	[Straight: u32 c: 0; : u32]
+		u32 a: c >> 24;
+		if a is 0 return 0;
+		if a is 255 return c;
+		u32 r: (((c >> 16) & 255) * 255 + a / 2) / a;
+		u32 g: (((c >> 8) & 255) * 255 + a / 2) / a;
+		u32 b: ((c & 255) * 255 + a / 2) / a;
+		if r > 255
+			r is 255;
+		;;
+		if g > 255
+			g is 255;
+		;;
+		if b > 255
+			b is 255;
+		;;
+	[end: (a << 24) | (r << 16) | (g << 8) | b]
+
+	# a picture in linear colors, or as they're shown: itself if it is, or into other
+	[As: int i: 0; bln want: false; ptr<u32> other: 0; : ptr<u32>]
+		ptr<u32> p: px:i;
+		if linear:i is want return p;
+		call SvgLight.Ready;
+		ptr<u8> table: addr SvgLight.shown;
+		if want
+			table is addr SvgLight.linear;
+		;;
+		while int k: 0; k < w * h; k++;
+			u32 c: p:k;
+			if (c >> 24) is 0
+				other:k is 0;
+				continue;
+			;;
+			c is (Straight: c);
+			c is (c & 0xFF000000) | (table:((c >> 16) & 255) as u32 << 16) | (table:((c >> 8) & 255) as u32 << 8) | table:(c & 255);
+			other:k is (Vg.Premultiply: c 1.0);
+		;;
+	[end: other]
+
+	# what 'in' names: a step's picture, or the source; into other if it has to be made
+	[Input: ptr<SvgNode> node: 0; int which: 0; bln want: false; ptr<u32> other: 0; : ptr<u32>]
+		ptr<u8> t: (node.Get: which);
+		int i: n - 1;
+		if t is not 0
+			if (SvgName.Same: t 'SourceGraphic')
+				i is 0;
+			;;
+			elif (SvgName.Same: t 'SourceAlpha')
+				ptr<u32> s: px:0;
+				while int k: 0; k < w * h; k++;
+					other:k is s:k & 0xFF000000;
+				;;
+				return other;
+			;;
+			elif (SvgName.Same: t 'BackgroundImage') or (SvgName.Same: t 'BackgroundAlpha')
+				call Mem.Fill: other as ptr<u8> 0 (w * h * 4) as u32;
+				return other;
+			;;
+			else
+				while int k: n - 1; k > 0; k--;
+					if name:k is not 0
+						if (SvgName.Same: name:k t)
+							i is k;
+							break;
+						;;
+					;;
+				;;
+			;;
+		;;
+	[end: (As: i want other)]
+
+	[Scaled: ptr<SvgNode> k: 0; int which: 0; f64 other: 0.0; bln across: true; : f64]
+		f64 v: (SvgVal.Number: (k.Get: which) other);
+		if by_box
+			if across return v * bw * sx;
+			return v * bh * sy;
+		;;
+		if across return v * sx;
+	[end: v * sy]
+
+	[Step: ptr<SvgNode> k: 0; ptr<SvgNode> filter: 0;]
+		ptr<u8> t: (k.Get: SvgName.COLOR_INTERPOLATION_FILTERS);
+		if t is 0
+			t is (filter.Get: SvgName.COLOR_INTERPOLATION_FILTERS);
+		;;
+		bln lin: true;
+		if t is not 0
+			lin is not (SvgName.Same: t 'sRGB');
+		;;
+		ptr<u32> o: (New);
+		px:n is o;
+		linear:n is lin;
+		name:n is (k.Get: SvgName.RESULT);
+		call Part: k;
+		when k.tag
+			is SvgTag.FE_GAUSSIAN_BLUR
+				f64 dx: 0.0;
+				f64 dy: 0.0;
+				call Deviation: k 0.0 addr dx addr dy;
+				call Blur: (Input: k SvgName.IN lin spare) o dx dy;
+			;;
+			is SvgTag.FE_OFFSET
+				call Offset: (Input: k SvgName.IN lin spare) o (Scaled: k SvgName.DX 0.0 true) (Scaled: k SvgName.DY 0.0 false);
+			;;
+			is SvgTag.FE_FLOOD
+				u32 c: (Flood: k lin);
+				while int i: 0; i < w * h; i++;
+					o:i is c;
+				;;
+			;;
+			is SvgTag.FE_COLOR_MATRIX
+				call Matrix: k (Input: k SvgName.IN lin spare) o;
+			;;
+			is SvgTag.FE_COMPOSITE
+				call Composite: k (Input: k SvgName.IN lin spare) (Input: k SvgName.IN2 lin spare2) o;
+			;;
+			is SvgTag.FE_MERGE
+				ptr<SvgNode> j: k.first;
+				while j is not 0
+					if j.tag is SvgTag.FE_MERGE_NODE
+						call Over: (Input: j SvgName.IN lin spare) o;
+					;;
+					j is j.next;
+				;;
+			;;
+			is SvgTag.FE_BLEND
+				call Blend: k (Input: k SvgName.IN lin spare) (Input: k SvgName.IN2 lin spare2) o;
+			;;
+			is SvgTag.FE_DROP_SHADOW
+				ptr<u32> in_: (Input: k SvgName.IN lin spare);
+				f64 dx: 0.0;
+				f64 dy: 0.0;
+				call Deviation: k 2.0 addr dx addr dy;
+				call Offset: in_ spare2 (Scaled: k SvgName.DX 2.0 true) (Scaled: k SvgName.DY 2.0 false);
+				call Blur: spare2 o dx dy;
+				u32 c: (Flood: k lin);
+				while int i: 0; i < w * h; i++;
+					o:i is (Times: c (o:i >> 24));
+				;;
+				call Over: in_ o;
+			;;
+			is SvgTag.FE_COMPONENT_TRANSFER
+				call Transfer: k (Input: k SvgName.IN lin spare) o;
+			;;
+			else
+			;;
+		;;
+		# nothing outside its part
+		while int y: 0; y < h; y++;
+			while int x: 0; x < w; x++;
+				if y < y0 or y >= y1 or x < x0 or x >= x1
+					o:(y * w + x) is 0;
+				;;
+			;;
+		;;
+	[end]
+
+	# the part of the region a step's kept to, if it says
+	[Part: ptr<SvgNode> k: 0;]
+		x0 is 0;
+		y0 is 0;
+		x1 is w;
+		y1 is h;
+		# (of a turned drawing it's the whole)
+		if m.b is not 0.0 or m.c is not 0.0 return;
+		ptr<u8> t: (k.Get: SvgName.X);
+		f64 x: 0.0;
+		f64 y: 0.0;
+		bln from_x: t is not 0;
+		if from_x
+			x is (Place: t true);
+			x0 is (Math.Max: 0 (Round: (m.X: x 0.0)) - left);
+		;;
+		t is (k.Get: SvgName.Y);
+		bln from_y: t is not 0;
+		if from_y
+			y is (Place: t false);
+			y0 is (Math.Max: 0 (Round: (m.Y: 0.0 y)) - top);
+		;;
+		t is (k.Get: SvgName.WIDTH);
+		if t is not 0 and from_x
+			x1 is (Math.Min: w (Round: (m.X: x + (Size: t true) 0.0)) - left);
+		;;
+		t is (k.Get: SvgName.HEIGHT);
+		if t is not 0 and from_y
+			y1 is (Math.Min: h (Round: (m.Y: 0.0 y + (Size: t false))) - top);
+		;;
+	[end]
+
+	[Round: f64 v: 0.0; : int]
+		if v < -1000000.0 return -1000000;
+		if v > 1000000.0 return 1000000;
+	[end: (Float.Floor: v + 0.5) as int]
+
+	[Size: ptr<u8> t: 0; bln across: true; : f64]
+		f64 v: (SvgVal.Length: t 0.0 16.0 1.0);
+		if not by_box return v;
+		if across return v * bw;
+	[end: v * bh]
+
+	[Place: ptr<u8> t: 0; bln across: true; : f64]
+		f64 v: (Size: t across);
+		if not by_box return v;
+		if across return bx + v;
+	[end: by + v]
+
+	[Deviation: ptr<SvgNode> k: 0; f64 other: 0.0; ptr<f64> dx: 0; ptr<f64> dy: 0;]
+		ptr<u8> t: (k.Get: SvgName.STD_DEVIATION);
+		int e: 0;
+		f64 a: (SvgVal.Number: t other addr e);
+		f64 b: a;
+		if t is not 0
+			b is (SvgVal.Number: t + e a);
+		;;
+		if by_box
+			a is a * bw;
+			b is b * bh;
+		;;
+		dx:0 is a * sx;
+		dy:0 is b * sy;
+	[end]
+
+	[Flood: ptr<SvgNode> k: 0; bln lin: false; : u32]
+		u32 c: 0xFF000000;
+		bln known: (SvgVal.Color: (k.Get: SvgName.FLOOD_COLOR) addr c);
+		if lin
+			call SvgLight.Ready;
+			c is (c & 0xFF000000) | (SvgLight.linear:((c >> 16) & 255) as u32 << 16) | (SvgLight.linear:((c >> 8) & 255) as u32 << 8) | SvgLight.linear:(c & 255);
+		;;
+	[end: (Vg.Premultiply: c (SvgVal.Part: (k.Get: SvgName.FLOOD_OPACITY) 1.0))]
+
+	# all four of a color's numbers times a (of 255)
+	[Times: u32 c: 0; u32 a: 255; : u32]
+		if a is 255 return c;
+		u32 r: ((((c >> 16) & 255) * a + 127) / 255) << 16;
+		u32 g: ((((c >> 8) & 255) * a + 127) / 255) << 8;
+		u32 b: ((c & 255) * a + 127) / 255;
+	[end: ((((c >> 24) * a + 127) / 255) << 24) | r | g | b]
+
+	# s over what's in o
+	[Over: ptr<u32> s: 0; ptr<u32> o: 0;]
+		while int i: 0; i < w * h; i++;
+			u32 c: s:i;
+			u32 a: c >> 24;
+			if a is 255
+				o:i is c;
+				continue;
+			;;
+			o:i is (Sum: c (Times: o:i 255 - a));
+		;;
+	[end]
+
+	# two colors added, each number to 255 at most
+	[Sum: u32 a: 0; u32 b: 0; : u32]
+		u32 sum: 0;
+		while u32 sh: 0; sh < 32; sh++ 8;
+			u32 v: ((a >> sh) & 255) + ((b >> sh) & 255);
+			if v > 255
+				v is 255;
+			;;
+			sum is sum | (v << sh);
+		;;
+	[end: sum]
+
+	[Offset: ptr<u32> s: 0; ptr<u32> o: 0; f64 dx: 0.0; f64 dy: 0.0;]
+		int ox: (Round: dx);
+		int oy: (Round: dy);
+		while int y: 0; y < h; y++;
+			while int x: 0; x < w; x++;
+				u32 c: 0;
+				if y - oy >= 0 and y - oy < h and x - ox >= 0 and x - ox < w
+					c is s:((y - oy) * w + x - ox);
+				;;
+				o:(y * w + x) is c;
+			;;
+		;;
+	[end]
+
+	# ---- blurring: a Gaussian's weights while they're few, or three plain averages, which come to nearly one
+
+	[Blur: ptr<u32> s: 0; ptr<u32> o: 0; f64 dx: 0.0; f64 dy: 0.0;]
+		if dx < 0.0 or dy < 0.0 return;
+		call Mem.Copy: o s (w * h * 4) as u32;
+		call Along: o dx w h 1 w;
+		call Along: o dy h w w 1;
+	[end]
+
+	# lines of n pixels, step apart, next_ from one line to the next
+	[Along: ptr<u32> o: 0; f64 d: 0.0; int count: 0; int lines: 0; int step: 1; int next_: 1;]
+		if d < 0.05 return;
+		ptr<u32> line: new u32[count * 2];
+		if line is 0
+			throw 'out of memory';
+		;;
+		ptr<u32> to: line + count * 4;
+		if d < 3.0
+			f64 weights[12];
+			int reach: (Float.Ceil: d * 3.0) as int;
+			f64 all: 0.0;
+			while int i: 0; i <= reach; i++;
+				weights:i is (Float.Exp: 0.0 - (i * i) / (2.0 * d * d));
+				all++ weights:i;
+				if i > 0
+					all++ weights:i;
+				;;
+			;;
+			int ks[12];
+			while int i: 0; i <= reach; i++;
+				ks:i is (weights:i / all * 65536.0 + 0.5) as int;
+			;;
+			while int y: 0; y < lines; y++;
+				ptr<u32> row: o + (y * next_) * 4;
+				bln some: false;
+				while int x: 0; x < count; x++;
+					u32 c: row:(x * step);
+					line:x is c;
+					if c is not 0
+						some is true;
+					;;
+				;;
+				if not some
+					continue;
+				;;
+				while int x: 0; x < count; x++;
+					u32 a: 32768;
+					u32 r: 32768;
+					u32 g: 32768;
+					u32 b: 32768;
+					int from: (Math.Max: 0 - reach 0 - x);
+					int stop: (Math.Min: reach count - 1 - x);
+					while int i: from; i <= stop; i++;
+						u32 c: line:(x + i);
+						if c is not 0
+							u32 k: ks:(Math.Abs: i) as u32;
+							a++ (c >> 24) * k;
+							r++ ((c >> 16) & 255) * k;
+							g++ ((c >> 8) & 255) * k;
+							b++ (c & 255) * k;
+						;;
+					;;
+					a is (Math.Min: 255 (a >> 16) as int) as u32;
+					row:(x * step) is (a << 24) | ((Math.Min: 255 (r >> 16) as int) as u32 << 16) | ((Math.Min: 255 (g >> 16) as int) as u32 << 8) | (Math.Min: 255 (b >> 16) as int) as u32;
+				;;
+			;;
+			free line;
+			return;
+		;;
+		# (SVG's own words for it: how wide the averages are)
+		int wide: (Math.Min: count * 2 (Float.Floor: d * 3.0 * (Float.Sqrt: 2.0 * Vg.PI) / 4.0 + 0.5) as int);
+		while int y: 0; y < lines; y++;
+			ptr<u32> row: o + (y * next_) * 4;
+			bln some: false;
+			while int x: 0; x < count; x++;
+				u32 c: row:(x * step);
+				line:x is c;
+				if c is not 0
+					some is true;
+				;;
+			;;
+			if not some
+				continue;
+			;;
+			if wide % 2 is 1
+				call Average: line to count wide / 2 wide / 2;
+				call Average: to line count wide / 2 wide / 2;
+				call Average: line to count wide / 2 wide / 2;
+			;;
+			else
+				call Average: line to count wide / 2 wide / 2 - 1;
+				call Average: to line count wide / 2 - 1 wide / 2;
+				call Average: line to count wide / 2 wide / 2;
+			;;
+			while int x: 0; x < count; x++;
+				row:(x * step) is to:x;
+			;;
+		;;
+		free line;
+	[end]
+
+	# each pixel the mean of those from back before it to on after
+	[Average: ptr<u32> s: 0; ptr<u32> o: 0; int count: 0; int back: 0; int on: 0;]
+		u64 a: 0;
+		u64 r: 0;
+		u64 g: 0;
+		u64 b: 0;
+		u64 many: (back + on + 1) as u64;
+		u64 half: many / 2;
+		while int x: 0 - on; x < count; x++;
+			if x + on < count
+				u32 c: s:(x + on);
+				a++ c >> 24;
+				r++ (c >> 16) & 255;
+				g++ (c >> 8) & 255;
+				b++ c & 255;
+			;;
+			if x - back - 1 >= 0
+				u32 c: s:(x - back - 1);
+				a-- c >> 24;
+				r-- (c >> 16) & 255;
+				g-- (c >> 8) & 255;
+				b-- c & 255;
+			;;
+			if x >= 0
+				o:x is (((a + half) / many) as u32 << 24) | (((r + half) / many) as u32 << 16) | (((g + half) / many) as u32 << 8) | ((b + half) / many) as u32;
+			;;
+		;;
+	[end]
+
+	# ---- colors
+
+	[Byte: f64 v: 0.0; : u32]
+		if v <= 0.0 return 0;
+		if v >= 255.0 return 255;
+	[end: (v + 0.5) as u32]
+
+	[Matrix: ptr<SvgNode> k: 0; ptr<u32> s: 0; ptr<u32> o: 0;]
+		f64 v[20];
+		while int i: 0; i < 20; i++;
+			v:i is 0.0;
+			if i % 6 is 0
+				v:i is 1.0;
+			;;
+		;;
+		ptr<u8> kind: (k.Get: SvgName.TYPE);
+		ptr<u8> t: (k.Get: SvgName.VALUES);
+		if kind is not 0 and (SvgName.Same: kind 'saturate')
+			f64 a: (SvgVal.Number: t 1.0);
+			v:0 is 0.213 + 0.787 * a;
+			v:1 is 0.715 - 0.715 * a;
+			v:2 is 0.072 - 0.072 * a;
+			v:5 is 0.213 - 0.213 * a;
+			v:6 is 0.715 + 0.285 * a;
+			v:7 is 0.072 - 0.072 * a;
+			v:10 is 0.213 - 0.213 * a;
+			v:11 is 0.715 - 0.715 * a;
+			v:12 is 0.072 + 0.928 * a;
+		;;
+		elif kind is not 0 and (SvgName.Same: kind 'hueRotate')
+			f64 turn: (Vg.Radians: (SvgVal.Number: t 0.0));
+			f64 cs: (Float.Cos: turn);
+			f64 sn: (Float.Sin: turn);
+			v:0 is 0.213 + cs * 0.787 - sn * 0.213;
+			v:1 is 0.715 - cs * 0.715 - sn * 0.715;
+			v:2 is 0.072 - cs * 0.072 + sn * 0.928;
+			v:5 is 0.213 - cs * 0.213 + sn * 0.143;
+			v:6 is 0.715 + cs * 0.285 + sn * 0.140;
+			v:7 is 0.072 - cs * 0.072 - sn * 0.283;
+			v:10 is 0.213 - cs * 0.213 - sn * 0.787;
+			v:11 is 0.715 - cs * 0.715 + sn * 0.715;
+			v:12 is 0.072 + cs * 0.928 + sn * 0.072;
+		;;
+		elif kind is not 0 and (SvgName.Same: kind 'luminanceToAlpha')
+			v:0 is 0.0;
+			v:6 is 0.0;
+			v:12 is 0.0;
+			v:18 is 0.0;
+			v:15 is 0.2125;
+			v:16 is 0.7154;
+			v:17 is 0.0721;
+		;;
+		elif t is not 0
+			f64 given[20];
+			VgScan scan;
+			scan.text is t;
+			scan.pos is 0;
+			int many: 0;
+			while many < 20
+				if not (scan.Number: addr given:many)
+					break;
+				;;
+				many++;
+			;;
+			if many is 20
+				while int i: 0; i < 20; i++;
+					v:i is given:i;
+				;;
+			;;
+		;;
+		u32 last: 1;
+		u32 made: 0;
+		while int i: 0; i < w * h; i++;
+			u32 c: s:i;
+			if c is last
+				o:i is made;                        # (as most are)
+				continue;
+			;;
+			last is c;
+			u32 q: (Straight: c);
+			f64 r: (q >> 16) & 255;
+			f64 g: (q >> 8) & 255;
+			f64 b: q & 255;
+			f64 a: q >> 24;
+			u32 sum: 0;
+			while int j: 0; j < 4; j++;
+				u32 one: (Byte: v:(j * 5) * r + v:(j * 5 + 1) * g + v:(j * 5 + 2) * b + v:(j * 5 + 3) * a + v:(j * 5 + 4) * 255.0);
+				if j is 3
+					sum is sum | (one << 24);
+				;;
+				else
+					sum is sum | (one << ((2 - j) * 8));
+				;;
+			;;
+			made is (Vg.Premultiply: sum 1.0);
+			o:i is made;
+		;;
+	[end]
+
+	[Transfer: ptr<SvgNode> k: 0; ptr<u32> s: 0; ptr<u32> o: 0;]
+		u8 table[1024];
+		while int i: 0; i < 1024; i++;
+			table:i is (i & 255) as u8;
+		;;
+		ptr<SvgNode> f: k.first;
+		while f is not 0
+			int which: f.tag - SvgTag.FE_FUNC_R;
+			ptr<u8> kind: (f.Get: SvgName.TYPE);
+			if which >= 0 and which < 4 and kind is not 0
+				f64 vs[64];
+				int many: 0;
+				ptr<u8> t: (f.Get: SvgName.TABLE_VALUES);
+				if t is not 0
+					VgScan scan;
+					scan.text is t;
+					scan.pos is 0;
+					while many < 64
+						if not (scan.Number: addr vs:many)
+							break;
+						;;
+						many++;
+					;;
+				;;
+				f64 slope: (SvgVal.Number: (f.Get: SvgName.SLOPE) 1.0);
+				f64 from: (SvgVal.Number: (f.Get: SvgName.INTERCEPT) 0.0);
+				f64 tall: (SvgVal.Number: (f.Get: SvgName.AMPLITUDE) 1.0);
+				f64 power: (SvgVal.Number: (f.Get: SvgName.EXPONENT) 1.0);
+				f64 plus: (SvgVal.Number: (f.Get: SvgName.OFFSET) 0.0);
+				while int i: 0; i < 256; i++;
+					f64 c: i / 255.0;
+					f64 v: c;
+					if kind:0 is 'l'
+						v is c * slope + from;
+					;;
+					elif kind:0 is 'g'
+						v is tall * (Float.Pow: c power) + plus;
+					;;
+					elif kind:0 is 't' and many > 0
+						int j: (c * (many - 1)) as int;
+						if j >= many - 1
+							v is vs:(many - 1);
+						;;
+						else
+							v is vs:j + (c * (many - 1) - j) * (vs:(j + 1) - vs:j);
+						;;
+					;;
+					elif kind:0 is 'd' and many > 0
+						v is vs:(Math.Min: many - 1 (c * many) as int);
+					;;
+					table:(which * 256 + i) is (Byte: v * 255.0) as u8;
+				;;
+			;;
+			f is f.next;
+		;;
+		while int i: 0; i < w * h; i++;
+			u32 q: (Straight: s:i);
+			u32 c: (table:(768 + (q >> 24) as int) as u32 << 24) | (table:((q >> 16) & 255) as u32 << 16) | (table:(256 + ((q >> 8) & 255)) as u32 << 8) | table:(512 + (q & 255));
+			o:i is (Vg.Premultiply: c 1.0);
+		;;
+	[end]
+
+	# ---- two put together
+
+	[Composite: ptr<SvgNode> k: 0; ptr<u32> a: 0; ptr<u32> b: 0; ptr<u32> o: 0;]
+		ptr<u8> t: (k.Get: SvgName.OPERATOR);
+		int how: 0;
+		if t is not 0
+			str known: 'over' 'in' 'out' 'atop' 'xor' 'arithmetic' 'lighter';
+			while int i: 0; i < known.len; i++;
+				if (SvgName.Same: t known:i)
+					how is i;
+				;;
+			;;
+		;;
+		f64 k1: (SvgVal.Number: (k.Get: SvgName.K1) 0.0);
+		f64 k2: (SvgVal.Number: (k.Get: SvgName.K2) 0.0);
+		f64 k3: (SvgVal.Number: (k.Get: SvgName.K3) 0.0);
+		f64 k4: (SvgVal.Number: (k.Get: SvgName.K4) 0.0);
+		while int i: 0; i < w * h; i++;
+			u32 p: a:i;
+			u32 q: b:i;
+			u32 pa: p >> 24;
+			u32 qa: q >> 24;
+			if how is 5
+				u32 sum: 0;
+				u32 alpha: (Byte: k1 * pa * qa / 255.0 + k2 * pa + k3 * qa + k4 * 255.0);
+				while u32 sh: 0; sh < 24; sh++ 8;
+					f64 x: (p >> sh) & 255;
+					f64 y: (q >> sh) & 255;
+					u32 v: (Byte: k1 * x * y / 255.0 + k2 * x + k3 * y + k4 * 255.0);
+					if v > alpha
+						v is alpha;
+					;;
+					sum is sum | (v << sh);
+				;;
+				o:i is sum | (alpha << 24);
+				continue;
+			;;
+			u32 fa: 255;
+			u32 fb: 255;
+			when how
+				is 0
+					fb is 255 - pa;
+				;;
+				is 1
+					fa is qa;
+					fb is 0;
+				;;
+				is 2
+					fa is 255 - qa;
+					fb is 0;
+				;;
+				is 3
+					fa is qa;
+					fb is 255 - pa;
+				;;
+				is 4
+					fa is 255 - qa;
+					fb is 255 - pa;
+				;;
+				else
+				;;
+			;;
+			o:i is (Sum: (Times: p fa) (Times: q fb));
+		;;
+	[end]
+
+	[Blend: ptr<SvgNode> k: 0; ptr<u32> a: 0; ptr<u32> b: 0; ptr<u32> o: 0;]
+		ptr<u8> t: (k.Get: SvgName.MODE);
+		int how: 0;
+		if t is not 0
+			str known: 'normal' 'multiply' 'screen' 'darken' 'lighten';
+			while int i: 0; i < known.len; i++;
+				if (SvgName.Same: t known:i)
+					how is i;
+				;;
+			;;
+		;;
+		while int i: 0; i < w * h; i++;
+			u32 p: a:i;
+			u32 q: b:i;
+			u32 pa: p >> 24;
+			u32 qa: q >> 24;
+			u32 sum: (pa + qa - (pa * qa + 127) / 255) << 24;
+			while u32 sh: 0; sh < 24; sh++ 8;
+				u32 x: (p >> sh) & 255;
+				u32 y: (q >> sh) & 255;
+				u32 v: 0;
+				# (premultiplied, as SVG 1.1 writes them)
+				u32 one: x * 255 + y * (255 - pa);
+				when how
+					is 1
+						v is x * (255 - qa) + y * (255 - pa) + x * y;
+					;;
+					is 2
+						v is (x + y) * 255 - x * y;
+					;;
+					is 3
+						v is y * 255 + x * (255 - qa);
+						if one < v
+							v is one;
+						;;
+					;;
+					is 4
+						v is y * 255 + x * (255 - qa);
+						if one > v
+							v is one;
+						;;
+					;;
+					else
+						v is one;
+					;;
+				;;
+				v is (v + 127) / 255;
+				if v > 255
+					v is 255;
+				;;
+				sum is sum | (v << sh);
+			;;
+			o:i is sum;
+		;;
+	[end]
+}
+
+# sRGB's numbers as linear ones, and back
+phi.SvgLight:Library
+{
+	u8 linear[256];
+	u8 shown[256];
+	bln made: false;
+
+	[Ready]
+		if made return;
+		while int i: 0; i < 256; i++;
+			f64 c: i / 255.0;
+			f64 v: c / 12.92;
+			if c > 0.04045
+				v is (Float.Pow: (c + 0.055) / 1.055 2.4);
+			;;
+			linear:i is (v * 255.0 + 0.5) as u8;
+			v is c * 12.92;
+			if c > 0.0031308
+				v is 1.055 * (Float.Pow: c 1.0 / 2.4) - 0.055;
+			;;
+			shown:i is (v * 255.0 + 0.5) as u8;
+		;;
+		made is true;
+	[end]
+}

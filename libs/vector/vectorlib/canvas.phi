@@ -448,10 +448,17 @@ struct.VgCanvas
 		if n is 1
 			# a part with no length: a dot, if its ends are round or square
 			if cap is Vg.ROUND
-				call outline.Circle: x0 y0 hw;
+				# (round the way every outline goes, so where it's over another they don't cancel out)
+				call outline.MoveTo: x0 + hw y0;
+				call outline.Arc: x0 y0 hw 0.0 0.0 - 2.0 * Vg.PI true;
+				call outline.Close;
 			;;
 			elif cap is Vg.SQUARE
-				call outline.Rect: x0 - hw y0 - hw hw * 2.0 hw * 2.0;
+				call outline.MoveTo: x0 - hw y0 - hw;
+				call outline.LineTo: x0 - hw y0 + hw;
+				call outline.LineTo: x0 + hw y0 + hw;
+				call outline.LineTo: x0 + hw y0 - hw;
+				call outline.Close;
 			;;
 			return;
 		;;
@@ -610,6 +617,15 @@ struct.VgCanvas
 		;;
 		int old_parts: part_count;
 		int old_points: point_count;
+		# (a line that'd come to a million dashes and more is left whole: nobody could tell them apart)
+		f64 all: 0.0;
+		while int p: 0; p < old_parts; p++;
+			int first: parts:(p * 3);
+			while int i: 1; i < parts:(p * 3 + 1); i++;
+				all++ (Float.Abs: points:((first + i) * 2) - points:((first + i - 1) * 2)) + (Float.Abs: points:((first + i) * 2 + 1) - points:((first + i - 1) * 2 + 1));
+			;;
+		;;
+		if not (all / cycle * dash_count < 1000000.0) return;
 		while int p: 0; p < old_parts; p++;
 			int first: parts:(p * 3);
 			int count: parts:(p * 3 + 1);
@@ -705,11 +721,15 @@ struct.VgCanvas
 				cy is (tm.Y: d:(i + 1) d:(i + 2));
 				sx is cx;
 				sy is cy;
-				going is true;
-				if not as_edges
+				i++ 3;
+				# (a move with nothing after it isn't a part: no dot where it went)
+				going is false;
+				if i < path.used
+					going is (d:i as int is not Vg.MOVE);
+				;;
+				if going and not as_edges
 					call Begin: cx cy;
 				;;
-				i++ 3;
 				continue;
 			;;
 			if kind is Vg.CLOSE

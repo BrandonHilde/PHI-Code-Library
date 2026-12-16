@@ -71,11 +71,14 @@ phi.Img:Library
 	const u32 MOST_PIXELS: 0x1FFFFFFF;
 
 	const int TIFF: 11;
+	const int SVG: 12;          # (if the program gives what draws them: see svg)
 
 	# AVIF's pictures are AV1's, whose decoder is medialib's and big: a program that has medialib
 	# and wants them says so, with Img.avif is addr MdAvif.ForImg. It's given the bytes, their length, the most pixels
 	# a picture may have, and where its width and height go; it gives the pixels, on the heap, or 0.
 	method<ptr<u8> u32 u32 ptr<int>: ptr<u32>> avif: 0;
+	# SVG's are drawn by svglib, in the same way: Img.svg is addr Svg.ForImg.
+	method<ptr<u8> u32 u32 ptr<int>: ptr<u32>> svg: 0;
 
 	str error: [383];   # why the last call failed
 	u32 max_pixels;     # the most pixels an image may have; 0 means DEFAULT_MAX_PIXELS
@@ -126,6 +129,7 @@ phi.Img:Library
 		ImgSimple s;
 		if (s.IsIco: (data as u8[length])) return ICO;
 		if (s.IsTga: (data as u8[length])) return TGA;
+		if (IsSvg: data length) return SVG;
 	[end: UNKNOWN]
 
 	# an image in any format imagelib reads; 0 if it can't be read, with the reason in error
@@ -151,6 +155,9 @@ phi.Img:Library
 			;;
 			is TIFF
 				return (DecodeTiff: data length);
+			;;
+			is SVG
+				return (DecodeSvg: data length);
 			;;
 			is PNM QOI TGA ICO
 				return (DecodeSimple: data length (Format: data length));
@@ -202,16 +209,23 @@ phi.Img:Library
 
 	# an AVIF file, by the program's decoder; 0 if it can't be read, with the reason in error
 	[DecodeAvif: ptr<u8> data: 0; u32 length: 0; : ptr<ImgImage>]
+	[end: (DecodeBy: avif data length 'AVIF')]
+
+	# an SVG, as a picture, by the program's
+	[DecodeSvg: ptr<u8> data: 0; u32 length: 0; : ptr<ImgImage>]
+	[end: (DecodeBy: svg data length 'SVG')]
+
+	[DecodeBy: method<ptr<u8> u32 u32 ptr<int>: ptr<u32>> decoder: 0; ptr<u8> data: 0; u32 length: 0; ptr<u8> name: 0; : ptr<ImgImage>]
 		error is '';
 		orientation is 1;
-		if avif is 0
-			error is 'AVIF, which this program has no decoder for';
+		if decoder is 0
+			error is name ', which this program has no decoder for';
 			return 0;
 		;;
 		int size: 0 0;
-		ptr<u32> px: (avif: data length (Limit) addr size);
+		ptr<u32> px: (decoder: data length (Limit) addr size);
 		if px is 0
-			error is 'the AVIF can't be read';
+			error is 'the ' name ' can't be read';
 			return 0;
 		;;
 		ptr<ImgImage> image: new ImgImage;
@@ -224,6 +238,58 @@ phi.Img:Library
 		image.h is size:1;
 		image.pixels is px;
 	[end: image]
+
+	# whether it's an SVG: text whose first element, after what may come before it, is svg (or gzip, which no other
+	# picture is: an .svgz)
+	[IsSvg: ptr<u8> data: 0; u32 length: 0; : bln]
+		if length < 5 return false;
+		if data:0 is 0x1F and data:1 is 0x8B and data:2 is 8 return true;
+		u32 p: 0;
+		if data:0 is 0xEF and data:1 is 0xBB and data:2 is 0xBF
+			p is 3;
+		;;
+		int deep: 0;
+		while p + 5 < length and p < 65536
+			if data:p <= ' '
+				p++;
+				continue;
+			;;
+			if data:p is not '<' return false;
+			if data:(p + 1) is '!' and data:(p + 2) is '-'
+				while p + 3 < length and not (data:p is '-' and data:(p + 1) is '-' and data:(p + 2) is '>')
+					p++;
+				;;
+				p++ 3;
+				continue;
+			;;
+			if data:(p + 1) is '?' or data:(p + 1) is '!'
+				deep is 0;
+				while p < length
+					if data:p is '['
+						deep++;
+					;;
+					if data:p is ']'
+						deep--;
+					;;
+					if data:p is '>' and deep <= 0
+						break;
+					;;
+					p++;
+				;;
+				p++;
+				continue;
+			;;
+			p++;
+			u32 q: p;
+			while q + 4 < length and q < p + 20 and ((data:q >= 'a' and data:q <= 'z') or (data:q >= '0' and data:q <= '9'))
+				q++;
+			;;
+			if data:q is ':'
+				p is q + 1;
+			;;
+			return data:p is 's' and data:(p + 1) is 'v' and data:(p + 2) is 'g' and (data:(p + 3) <= ' ' or data:(p + 3) is '>');
+		;;
+	[end: false]
 
 	# a PNM, QOI, TGA or ICO file (format says which: Format's answer); 0 if it can't be read, with the
 	# reason in error

@@ -16,7 +16,7 @@
 #                                                # (SVG's gradientTransform, patternTransform)
 #
 # A gradient's colors are mixed premultiplied, as CSS and a canvas mix them, so a color fading
-# to transparent doesn't go gray on the way. Its offsets are kept within 0 to 1, and each at
+# to transparent doesn't go gray on the way; SVG mixes them straight (p.straight is true). Its offsets are kept within 0 to 1, and each at
 # least the one before, as SVG keeps them. A gradient with no stops paints nothing; with one, that
 # color. An image is drawn smooth (bilinear) unless smooth is false.
 
@@ -32,8 +32,8 @@ struct.VgPaint
 	f64 x1;                     # LINEAR: to; RADIAL: the focus
 	f64 y1;
 	f64 r;                      # RADIAL: the radius
-	f64 offsets[16];
-	u32 colors[16];
+	f64 offsets[32];
+	u32 colors[32];
 	int stops;
 	int spread;
 	f64 opacity;
@@ -43,6 +43,7 @@ struct.VgPaint
 	int image_h;
 	int image_stride;           # in pixels
 	bln smooth;
+	bln straight;               # a gradient's colors mixed as they are, not premultiplied
 	u32 table[256];             # a gradient's colors at each of 256 steps, premultiplied (Ready)
 
 	[Reset: int how: 0;]
@@ -51,6 +52,7 @@ struct.VgPaint
 		spread is Vg.PAD;
 		opacity is 1.0;
 		smooth is true;
+		straight is false;
 		call m.Identity;
 	[end]
 
@@ -89,9 +91,9 @@ struct.VgPaint
 		y1 is y0 + dy;
 	[end]
 
-	# a stop: at offset (0 to 1) along the gradient, this color (16 at most)
+	# a stop: at offset (0 to 1) along the gradient, this color (32 at most)
 	[Stop: f64 offset: 0.0; u32 c: 0;]
-		if stops >= 16 return;
+		if stops >= 32 return;
 		if offset < 0.0
 			offset is 0.0;
 		;;
@@ -147,6 +149,11 @@ struct.VgPaint
 			f64 w: 1.0;
 			if span > 0.0
 				w is (t - offsets:k) / span;
+			;;
+			if straight
+				# (Mix adds up any four bytes)
+				table:i is (Vg.Premultiply: (Vg.Mix: colors:k colors:(k + 1) (w * 256.0 + 0.5) as int) opacity);
+				continue;
 			;;
 			u32 a: (Vg.Premultiply: colors:k opacity);
 			u32 b: (Vg.Premultiply: colors:(k + 1) opacity);

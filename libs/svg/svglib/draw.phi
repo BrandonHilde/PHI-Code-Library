@@ -1,0 +1,2339 @@
+# An SVG's elements drawn, with vectorlib, onto pixels.
+#
+# A pen draws onto the top one of its layers, each a canvas as big as the picture. What has an opacity, a clip, a
+# mask, a filter or a blend of its own is drawn onto a fresh layer first, that's done to the layer, and it's laid
+# over the one below. A layer knows which part of it has been drawn on, so one costs no more than what's in it.
+
+use memory.mem;
+use user.math;
+use user.utf8;
+use vectorlib;
+use fontlib;
+use imagelib;
+use svglib.names;
+use svglib.read;
+use svglib.values;
+use svglib.filter;
+
+phi.SvgInk:Library
+{
+	const int NONE: 0;                  # what something's painted with
+	const int COLOR: 1;
+	const int SERVER: 2;                # (a gradient or a pattern)
+	const int MOST_DEEP: 600;           # elements in elements
+}
+
+struct.SvgStyle
+{
+	int fill;                   # SvgInk.NONE, COLOR or SERVER
+	u32 fill_color;             # (a server's: what's used if there's no such thing)
+	bln fill_current;           # it's whatever color is, for what's inside too
+	bln stroke_current;
+	ptr<SvgNode> fill_server;
+	int stroke;
+	u32 stroke_color;
+	ptr<SvgNode> stroke_server;
+	u32 color;
+	f64 fill_opacity;
+	f64 stroke_opacity;
+	int rule;
+	int clip_rule;
+	f64 width;
+	int join;
+	int cap;
+	f64 limit;
+	f64 dash[8];
+	int dash_n;
+	f64 dash_from;
+	bln hidden;
+	bln thin;                   # (vector-effect: the line's as wide however it's scaled; not inherited)
+	bln line_first;             # (paint-order)
+	f64 size;                   # the font's
+	int weight;
+	bln slanted;
+	ptr<u8> family;
+	int anchor;                 # 0 start, 1 middle, 2 end
+	f64 spacing;
+	bln keep_space;
+	ptr<SvgNode> marks[3];      # the markers: at the start, between, at the end
+}
+
+struct.SvgLayer
+{
+	VgCanvas c;
+	ptr<u32> px;
+	int x0;                     # what's been drawn on
+	int y0;
+	int x1;
+	int y1;
+}
+
+# a letter of a <text>, placed
+struct.SvgLetter
+{
+	ptr<FntFace> face;
+	u32 glyph;
+	f64 x;
+	f64 y;
+	f64 wide;
+	f64 turn;
+	ptr<SvgStyle> style;
+	bln starts;                 # a piece that's anchored by itself begins here
+}
+
+struct.SvgPen
+{
+	ptr<SvgDoc> doc;
+	int w;
+	int h;
+	ptr<SvgLayer> layers[32];
+	int top;
+	f64 vw;                     # what a percentage is of: the nearest viewBox's size
+	f64 vh;
+	int deep;
+	ptr<SvgStyle> styles;       # one for each element that's in another
+	ptr<u64> left;              # how much more may be drawn, in pixels gone over: shared with the pens inside
+	bln clipping;               # a clipPath's shapes are being drawn: white, and filled only
+	ptr<VgPath> path;
+	ptr<VgPath> glyph_path;
+	# a <text>'s letters
+	ptr<SvgLetter> letters;
+	int letter_n;
+	int letter_room;
+	f64 pen_x;
+	f64 pen_y;
+	bln gap;                    # the last letter was a space (or there's been none)
+	bln starts;
+	int patterns;               # (patterns in patterns)
+
+	[Start: ptr<SvgDoc> d: 0; ptr<u32> pixels: 0; int pw: 0; int ph: 0; int stride: 0; ptr<u64> budget: 0;]
+		doc is d;
+		w is pw;
+		h is ph;
+		left is budget;
+		styles is new SvgStyle[SvgInk.MOST_DEEP + 2];
+		path is (Vg.NewPath);
+		glyph_path is (Vg.NewPath);
+		layers:0 is new SvgLayer;
+		if styles is 0 or path is 0 or glyph_path is 0 or layers:0 is 0
+			throw 'out of memory';
+		;;
+		call Mem.Fill: layers:0 0 sizeof SvgLayer;
+		ptr<SvgLayer> l: layers:0;
+		call l.c.Start: pixels w h stride;
+		l.px is pixels;
+		call Clean: l;
+		top is 0;
+	[end]
+
+	[Done]
+		while int i: 0; i < 32; i++;
+			ptr<SvgLayer> l: layers:i;
+			if l is not 0
+				call l.c.Done;
+				if i > 0 and l.px is not 0
+					free l.px;
+				;;
+				free l;
+				layers:i is 0;
+			;;
+		;;
+		if styles is not 0
+			free styles;
+			styles is 0;
+		;;
+		call Vg.FreePath: path;
+		call Vg.FreePath: glyph_path;
+		path is 0;
+		glyph_path is 0;
+		if letters is not 0
+			free letters;
+			letters is 0;
+		;;
+	[end]
+
+	[Clean: ptr<SvgLayer> l: 0;]
+		l.x0 is 0x7FFFFFFF;
+		l.y0 is 0x7FFFFFFF;
+		l.x1 is 0;
+		l.y1 is 0;
+	[end]
+
+	# the layer on top's last shape counted as drawn on, and paid for
+	[Touched]
+		ptr<SvgLayer> l: layers:top;
+		call Touch: l l.c.box_x l.c.box_y l.c.box_x + l.c.box_w l.c.box_y + l.c.box_h;
+		call Pay: (l.c.box_w * l.c.box_h + l.c.edge_count * 4) as u64 + 64;
+	[end]
+
+	[Touch: ptr<SvgLayer> l: 0; int ax: 0; int ay: 0; int bx: 0; int by: 0;]
+		l.x0 is (Math.Max: 0 (Math.Min: l.x0 ax));
+		l.y0 is (Math.Max: 0 (Math.Min: l.y0 ay));
+		l.x1 is (Math.Min: w (Math.Max: l.x1 bx));
+		l.y1 is (Math.Min: h (Math.Max: l.y1 by));
+	[end]
+
+	[Pay: u64 much: 0;]
+		if much > left:0
+			left:0 is 0;
+			return;
+		;;
+		left:0 is left:0 - much;
+	[end]
+
+	# a fresh layer on top; false if there are too many
+	[Push: : bln]
+		if top + 1 >= 32 return false;
+		ptr<SvgLayer> l: layers:(top + 1);
+		if l is 0
+			l is new SvgLayer;
+			if l is 0
+				throw 'out of memory';
+			;;
+			call Mem.Fill: l 0 sizeof SvgLayer;
+			layers:(top + 1) is l;
+			l.px is new u32[w * h];
+			if l.px is 0
+				throw 'out of memory';
+			;;
+			call Mem.Fill: l.px as ptr<u8> 0 (w * h * 4) as u32;
+			call l.c.Start: l.px w h w;
+			call Clean: l;
+		;;
+		ptr<SvgLayer> lower: layers:top;
+		l.c.clip_x0 is lower.c.clip_x0;
+		l.c.clip_y0 is lower.c.clip_y0;
+		l.c.clip_x1 is lower.c.clip_x1;
+		l.c.clip_y1 is lower.c.clip_y1;
+		l.c.box_w is 0;
+		l.c.box_h is 0;
+		top++;
+	[end: true]
+
+	# the top layer taken off, and left clear
+	[Pop]
+		ptr<SvgLayer> l: layers:top;
+		while int y: l.y0; y < l.y1; y++;
+			if l.x1 > l.x0
+				call Mem.Fill: l.px as ptr<u8> + (y * w + l.x0) * 4 0 ((l.x1 - l.x0) * 4) as u32;
+			;;
+		;;
+		call Clean: l;
+		top--;
+	[end]
+
+	# the top layer laid over the one below, opacity of it, and taken off
+	[Merge: f64 opacity: 1.0; int blend: 0;]
+		ptr<SvgLayer> l: layers:top;
+		ptr<SvgLayer> lower: layers:(top - 1);
+		if l.x1 > l.x0 and l.y1 > l.y0
+			int much: (opacity * 255.0 + 0.5) as int;
+			while int y: l.y0; y < l.y1; y++;
+				ptr<u32> from: l.px + (y * w) * 4;
+				ptr<u32> to: lower.px + (y * lower.c.stride) * 4;
+				while int x: l.x0; x < l.x1; x++;
+					u32 c: from:x;
+					if (c >> 24) is 0
+						continue;
+					;;
+					if blend > 0
+						c is (Blend: c to:x blend);
+					;;
+					call lower.c.Over: to + x * 4 (Vg.Premultiply: c 1.0) much;
+				;;
+			;;
+			call Touch: lower l.x0 l.y0 l.x1 l.y1;
+			call Pay: ((l.x1 - l.x0) * (l.y1 - l.y0)) as u64;
+		;;
+		call Pop;
+	[end]
+
+	# mix-blend-mode's, or 0
+	[BlendOf: ptr<u8> t: 0; : int]
+		if t is 0 return 0;
+		str known: 'multiply' 'screen' 'overlay' 'darken' 'lighten' 'difference' 'exclusion' 'hard-light' 'color-dodge' 'color-burn';
+		while int i: 0; i < known.len; i++;
+			if (SvgName.Same: t known:i) return i + 1;
+		;;
+	[end: 0]
+
+	# a color as it's to be laid over d, blended with as much of d as there is
+	[Blend: u32 c: 0; u32 d: 0; int how: 0; : u32]
+		int da: (d >> 24) as int;
+		if da is 0 return c;
+		u32 all: c & 0xFF000000;
+		while int sh: 0; sh < 24; sh++ 8;
+			int s: ((c >> sh) & 255) as int;
+			int b: ((d >> sh) & 255) as int;
+			int v: s;
+			when how
+				is 1
+					v is s * b / 255;
+				;;
+				is 2
+					v is s + b - s * b / 255;
+				;;
+				is 3
+					v is (Hard: b s);
+				;;
+				is 4
+					v is (Math.Min: s b);
+				;;
+				is 5
+					v is (Math.Max: s b);
+				;;
+				is 6
+					v is (Math.Abs: s - b);
+				;;
+				is 7
+					v is s + b - 2 * s * b / 255;
+				;;
+				is 8
+					v is (Hard: s b);
+				;;
+				is 9
+					v is 255;
+					if b is 0
+						v is 0;
+					;;
+					elif s < 255
+						v is (Math.Min: 255 b * 255 / (255 - s));
+					;;
+				;;
+				is 10
+					v is 0;
+					if b is 255
+						v is 255;
+					;;
+					elif s > 0
+						v is 255 - (Math.Min: 255 (255 - b) * 255 / s);
+					;;
+				;;
+				else
+				;;
+			;;
+			v is (s * (255 - da) + v * da + 127) / 255;
+			all is all | (v as u32 << sh);
+		;;
+	[end: all]
+
+	[Hard: int s: 0; int b: 0; : int]
+		if s < 128 return 2 * s * b / 255;
+	[end: 255 - 2 * (255 - s) * (255 - b) / 255]
+
+	# ---------------------------------------------------------------- style
+
+	[Plain: ptr<SvgStyle> s: 0;]
+		call Mem.Fill: s 0 sizeof SvgStyle;
+		s.fill is SvgInk.COLOR;
+		s.fill_color is 0xFF000000;
+		s.color is 0xFF000000;
+		s.fill_opacity is 1.0;
+		s.stroke_opacity is 1.0;
+		s.width is 1.0;
+		s.limit is 4.0;
+		s.size is 16.0;
+		s.weight is 400;
+	[end]
+
+	# a word's place among some, or -1
+	[Which: ptr<u8> t: 0; ptr<u8> all: 0; : int]
+		if t is 0 return -1;
+		int spot: 0;
+		int i: 0;
+		while all:i is not 0
+			int k: 0;
+			while t:k is not 0 and t:k is all:(i + k)
+				k++;
+			;;
+			if all:(i + k) is ' ' and (t:k is 0 or t:k is ' ') return spot;
+			while all:i is not ' '
+				i++;
+			;;
+			i++;
+			spot++;
+		;;
+	[end: -1]
+
+	[Paint: ptr<u8> t: 0; ptr<int> kind: 0; ptr<u32> color: 0; ptr<ptr<SvgNode>> server: 0; ptr<bln> current: 0;]
+		if t is 0 return;
+		while t:0 is ' '
+			t is t + 1;
+		;;
+		if (SvgName.Same: t 'inherit') return;
+		current:0 is false;
+		if (SvgName.Same: t 'none')
+			kind:0 is SvgInk.NONE;
+			return;
+		;;
+		if t:0 is 'u' and t:1 is 'r' and t:2 is 'l'
+			server:0 is (doc.Named: t);
+			# (what's after it is for when there's no such thing)
+			int i: 0;
+			while t:i is not 0 and t:i is not ')'
+				i++;
+			;;
+			if t:i is ')'
+				i++;
+			;;
+			while t:i is ' '
+				i++;
+			;;
+			kind:0 is SvgInk.NONE;
+			if t:i is not 0 and not (SvgName.Same: t + i 'none')
+				ptr<SvgNode> kept: server:0;
+				call Paint: t + i kind color server current;
+				server:0 is kept;
+			;;
+			if server:0 is not 0
+				ptr<SvgNode> k: server:0;
+				if k.tag is SvgTag.LINEAR_GRADIENT or k.tag is SvgTag.RADIAL_GRADIENT or k.tag is SvgTag.PATTERN
+					kind:0 is SvgInk.SERVER;
+				;;
+			;;
+			return;
+		;;
+		u32 c: 0;
+		if (SvgName.Like: t 'currentcolor') or (SvgName.Same: t 'context-fill') or (SvgName.Same: t 'context-stroke')
+			kind:0 is SvgInk.COLOR;
+			current:0 is true;
+		;;
+		elif (SvgVal.Color: t addr c)
+			kind:0 is SvgInk.COLOR;
+			color:0 is c;
+		;;
+	[end]
+
+	# s, its parent's style, made an element's own
+	[Inherit: ptr<SvgStyle> s: 0; ptr<SvgNode> node: 0;]
+		s.thin is false;
+		bln font: false;
+		ptr<SvgAttr> a: node.attrs;
+		if a is 0 return;
+		# (what others are counted from first)
+		ptr<u8> t: (node.Get: SvgName.COLOR);
+		u32 c: 0;
+		if t is not 0 and (SvgVal.Color: t addr c)
+			s.color is c;
+		;;
+		t is (node.Get: SvgName.FONT);
+		if t is not 0
+			call Font: s t;
+		;;
+		t is (node.Get: SvgName.FONT_SIZE);
+		if t is not 0
+			call FontSize: s t;
+		;;
+		call Paint: (node.Get: SvgName.FILL) addr s.fill addr s.fill_color addr s.fill_server addr s.fill_current;
+		call Paint: (node.Get: SvgName.STROKE) addr s.stroke addr s.stroke_color addr s.stroke_server addr s.stroke_current;
+		if s.fill_current
+			s.fill_color is s.color;
+		;;
+		if s.stroke_current
+			s.stroke_color is s.color;
+		;;
+		# the rest: each name's strongest only, which is the first
+		u64 seen0: 0;
+		u64 seen1: 0;
+		while a is not 0
+			int name: a.name;
+			t is a.value;
+			a is a.next;
+			if name < 64
+				u64 bit: (1 as u64) << name;
+				if (seen0 & bit) is not 0
+					continue;
+				;;
+				seen0 is seen0 | bit;
+			;;
+			elif name < 128
+				u64 bit: (1 as u64) << (name - 64);
+				if (seen1 & bit) is not 0
+					continue;
+				;;
+				seen1 is seen1 | bit;
+			;;
+			if t:0 is 'i' and (SvgName.Same: t 'inherit')
+				continue;
+			;;
+			when name
+				is SvgName.FILL_OPACITY
+					s.fill_opacity is (SvgVal.Part: t 1.0);
+				;;
+				is SvgName.STROKE_OPACITY
+					s.stroke_opacity is (SvgVal.Part: t 1.0);
+				;;
+				is SvgName.FILL_RULE
+					s.rule is Vg.NONZERO;
+					if t:0 is 'e'
+						s.rule is Vg.EVEN_ODD;
+					;;
+				;;
+				is SvgName.CLIP_RULE
+					s.clip_rule is Vg.NONZERO;
+					if t:0 is 'e'
+						s.clip_rule is Vg.EVEN_ODD;
+					;;
+				;;
+				is SvgName.STROKE_WIDTH
+					s.width is (SvgVal.Length: t s.width s.size (Across));
+				;;
+				is SvgName.STROKE_LINECAP
+					s.cap is (Math.Max: 0 (Which: t 'butt round square '));
+				;;
+				is SvgName.STROKE_LINEJOIN
+					int k: (Which: t 'miter round bevel miter-clip arcs ');
+					s.join is Vg.MITER;
+					if k is 1 or k is 2
+						s.join is k;
+					;;
+				;;
+				is SvgName.STROKE_MITERLIMIT
+					s.limit is (SvgVal.Number: t 4.0);
+				;;
+				is SvgName.STROKE_DASHOFFSET
+					s.dash_from is (SvgVal.Length: t 0.0 s.size (Across));
+				;;
+				is SvgName.STROKE_DASHARRAY
+					s.dash_n is 0;
+					f64 sum: 0.0;
+					int i: 0;
+					while s.dash_n < 8
+						int e: 0;
+						f64 v: (SvgVal.Number: t + i 0.0 addr e);
+						if e is 0
+							break;
+						;;
+						v is (SvgVal.Length: t + i 0.0 s.size (Across));
+						if v < 0.0
+							sum is 0.0;
+							break;
+						;;
+						s.dash:(s.dash_n) is v;
+						s.dash_n++;
+						sum++ v;
+						i++ e;
+						while t:i is '%' or (t:i >= 'a' and t:i <= 'z')
+							i++;
+						;;
+					;;
+					if sum <= 0.0
+						s.dash_n is 0;
+					;;
+				;;
+				is SvgName.VISIBILITY
+					s.hidden is (t:0 is not 'v');
+				;;
+				is SvgName.VECTOR_EFFECT
+					s.thin is (t:0 is 'n' and t:4 is 's');
+				;;
+				is SvgName.PAINT_ORDER
+					s.line_first is (t:0 is 's' or (t:0 is 'm' and t:8 is 's'));
+				;;
+				is SvgName.FONT_FAMILY
+					s.family is t;
+				;;
+				is SvgName.FONT_WEIGHT
+					call Weight: s t;
+				;;
+				is SvgName.FONT_STYLE
+					s.slanted is (t:0 is 'i' or t:0 is 'o');
+				;;
+				is SvgName.TEXT_ANCHOR
+					s.anchor is (Math.Max: 0 (Which: t 'start middle end '));
+				;;
+				is SvgName.LETTER_SPACING
+					s.spacing is (SvgVal.Length: t 0.0 s.size s.size);
+				;;
+				is SvgName.SPACE
+					s.keep_space is (t:0 is 'p');
+				;;
+				is SvgName.MARKER
+					s.marks:0 is (doc.Named: t);
+					s.marks:1 is s.marks:0;
+					s.marks:2 is s.marks:0;
+				;;
+				is SvgName.MARKER_START
+					s.marks:0 is (doc.Named: t);
+				;;
+				is SvgName.MARKER_MID
+					s.marks:1 is (doc.Named: t);
+				;;
+				is SvgName.MARKER_END
+					s.marks:2 is (doc.Named: t);
+				;;
+				else
+				;;
+			;;
+		;;
+	[end]
+
+	[Weight: ptr<SvgStyle> s: 0; ptr<u8> t: 0;]
+		int k: (Which: t 'normal bold bolder lighter ');
+		if k is 0
+			s.weight is 400;
+		;;
+		elif k is 1
+			s.weight is 700;
+		;;
+		elif k is 2
+			s.weight is (Math.Max: 700 s.weight);
+		;;
+		elif k is 3
+			s.weight is (Math.Min: 300 s.weight);
+		;;
+		elif t:0 >= '1' and t:0 <= '9'
+			s.weight is (SvgVal.Number: t 400.0) as int;
+		;;
+	[end]
+
+	[FontSize: ptr<SvgStyle> s: 0; ptr<u8> t: 0;]
+		int k: (Which: t 'xx-small x-small small medium large x-large xx-large smaller larger ');
+		if k >= 0 and k < 7
+			f64 sizes: 9.0 10.0 13.0 16.0 18.0 24.0 32.0;
+			s.size is sizes:k;
+		;;
+		elif k is 7
+			s.size is s.size / 1.2;
+		;;
+		elif k is 8
+			s.size is s.size * 1.2;
+		;;
+		elif not (SvgName.Same: t 'inherit')
+			s.size is (SvgVal.Length: t s.size s.size s.size);
+		;;
+	[end]
+
+	# 'bold italic 12px/1.5 family'
+	[Font: ptr<SvgStyle> s: 0; ptr<u8> t: 0;]
+		s.weight is 400;
+		s.slanted is false;
+		int i: 0;
+		while t:i is not 0
+			while t:i is ' '
+				i++;
+			;;
+			if (t:i >= '0' and t:i <= '9') or t:i is '.'
+				f64 v: (SvgVal.Number: t + i 0.0);
+				int e: i;
+				while (t:e >= '0' and t:e <= '9') or t:e is '.'
+					e++;
+				;;
+				if t:e is ' ' and v >= 100.0
+					s.weight is v as int;
+					i is e;
+					continue;
+				;;
+				call FontSize: s t + i;
+				while t:i is not 0 and t:i is not ' '
+					i++;
+				;;
+				while t:i is ' '
+					i++;
+				;;
+				if t:i is not 0
+					s.family is t + i;
+				;;
+				return;
+			;;
+			if (Which: t + i 'bold ') is 0
+				s.weight is 700;
+			;;
+			if (Which: t + i 'italic oblique ') >= 0
+				s.slanted is true;
+			;;
+			while t:i is not 0 and t:i is not ' '
+				i++;
+			;;
+		;;
+	[end]
+
+	# an element's style, from all it's in
+	[StyleOf: ptr<SvgNode> node: 0; ptr<SvgStyle> s: 0;]
+		if node.parent is 0
+			call Plain: s;
+		;;
+		else
+			call StyleOf: node.parent s;
+		;;
+		call Inherit: s node;
+	[end]
+
+	# what a percentage that's neither across nor down is of
+	[Across: : f64]
+	[end: (Float.Sqrt: (vw * vw + vh * vh) / 2.0)]
+
+	[LengthX: ptr<SvgNode> node: 0; int name: 0; f64 other: 0.0; f64 font: 16.0; : f64]
+	[end: (SvgVal.Length: (node.Get: name) other font vw)]
+
+	[LengthY: ptr<SvgNode> node: 0; int name: 0; f64 other: 0.0; f64 font: 16.0; : f64]
+	[end: (SvgVal.Length: (node.Get: name) other font vh)]
+
+	# ---------------------------------------------------------------- elements
+
+	# the whole drawing
+	[All]
+		f64 v[4];
+		vw is doc.w;
+		vh is doc.h;
+		VgMatrix m;
+		call m.Identity;
+		ptr<SvgNode> root: doc.root;
+		if (SvgVal.Box: (root.Get: SvgName.VIEW_BOX) v)
+			bln fits: (SvgVal.Fit: v:0 v:1 v:2 v:3 w h (root.Get: SvgName.PRESERVE_ASPECT_RATIO) m);
+			vw is v:2;
+			vh is v:3;
+		;;
+		else
+			call m.Scale: w / doc.w h / doc.h;
+		;;
+		ptr<SvgStyle> s: styles;
+		call Plain: s;
+		call Inherit: s root;
+		deep is 0;
+		call InLayer: root s m true;
+	[end]
+
+	# an element, in its parent's style and place
+	[Draw: ptr<SvgNode> node: 0; ptr<SvgStyle> outer: 0; VgMatrix place;]
+		int tag: node.tag;
+		if tag <= 0 or node.busy or left:0 is 0 or deep >= SvgInk.MOST_DEEP return;
+		# (what's only drawn when something names it, or not at all)
+		if tag is SvgTag.DEFS or tag is SvgTag.SYMBOL or (tag >= SvgTag.LINEAR_GRADIENT and tag is not SvgTag.SWITCH) return;
+		ptr<u8> t: (node.Get: SvgName.DISPLAY);
+		if t is not 0 and (SvgName.Same: t 'none') return;
+		call Pay: 16;
+		VgMatrix m;
+		call m.Copy: place;
+		if not (Moved: node m) return;
+		deep++;
+		ptr<SvgStyle> s: styles + deep * sizeof SvgStyle;
+		call Mem.Copy: s outer sizeof SvgStyle;
+		call Inherit: s node;
+		node.busy is true;
+		call InLayer: node s m false;
+		node.busy is false;
+		deep--;
+	[end]
+
+	# an element's own transform, after what m has: false if it flattens it to nothing
+	[Moved: ptr<SvgNode> node: 0; VgMatrix m; : bln]
+		ptr<u8> t: (node.Get: SvgName.TRANSFORM);
+		if t is 0 return true;
+		ptr<u8> o: (node.Get: SvgName.TRANSFORM_ORIGIN);
+		f64 ox: 0.0;
+		f64 oy: 0.0;
+		if o is not 0
+			int e: 0;
+			ox is (SvgVal.Number: o 0.0 addr e);
+			if o:e is '%'
+				ox is ox * vw / 100.0;
+			;;
+			while o:e is not 0 and o:e is not ' '
+				e++;
+			;;
+			int e2: 0;
+			oy is (SvgVal.Number: o + e 0.0 addr e2);
+			if o:(e + e2) is '%'
+				oy is oy * vh / 100.0;
+			;;
+			call m.Translate: ox oy;
+		;;
+		bln right: (SvgVal.Transform: t m);
+		if o is not 0
+			call m.Translate: 0.0 - ox 0.0 - oy;
+		;;
+	[end: (m.Scaling) > 0.0]
+
+	# an element drawn, through a layer of its own if it needs one
+	[InLayer: ptr<SvgNode> node: 0; ptr<SvgStyle> s: 0; VgMatrix m; bln whole: false;]
+		f64 opacity: 1.0;
+		ptr<SvgNode> clip: 0;
+		ptr<SvgNode> mask: 0;
+		ptr<SvgNode> filter: 0;
+		int blend: 0;
+		if not clipping
+			opacity is (SvgVal.Part: (node.Get: SvgName.OPACITY) 1.0);
+			if opacity <= 0.0 return;
+			mask is (doc.Named: (node.Get: SvgName.MASK));
+			filter is (doc.Named: (node.Get: SvgName.FILTER));
+			blend is (BlendOf: (node.Get: SvgName.MIX_BLEND_MODE));
+			if mask is not 0
+				if mask.tag is not SvgTag.MASK or mask.busy
+					mask is 0;
+				;;
+			;;
+			if filter is not 0
+				if filter.tag is not SvgTag.FILTER
+					filter is 0;
+				;;
+			;;
+		;;
+		clip is (doc.Named: (node.Get: SvgName.CLIP_PATH));
+		if clip is not 0
+			if clip.tag is not SvgTag.CLIP_PATH or clip.busy
+				clip is 0;
+			;;
+		;;
+		if opacity < 1.0 and clip is 0 and mask is 0 and filter is 0 and blend is 0 and (Simple: node s)
+			# (one shape with one paint: the paint's made so much fainter instead)
+			s.fill_opacity is s.fill_opacity * opacity;
+			s.stroke_opacity is s.stroke_opacity * opacity;
+			opacity is 1.0;
+		;;
+		bln layer: opacity < 1.0 or clip is not 0 or mask is not 0 or filter is not 0 or blend > 0;
+		if layer
+			layer is (Push);
+		;;
+		call Content: node s m whole;
+		if not layer return;
+		f64 box[4];
+		bln boxed: false;
+		if clip is not 0 or mask is not 0 or filter is not 0
+			boxed is (Bounds: node box);
+		;;
+		if filter is not 0
+			call Filter: filter m box boxed;
+		;;
+		if clip is not 0
+			call Clip: clip m box boxed;
+		;;
+		if mask is not 0
+			call Mask: mask m box boxed;
+		;;
+		call Merge: opacity blend;
+	[end]
+
+	# a shape that's only filled, or only outlined, with nothing on it
+	[Simple: ptr<SvgNode> node: 0; ptr<SvgStyle> s: 0; : bln]
+		if node.tag < SvgTag.PATH or node.tag > SvgTag.POLYGON return false;
+		if s.marks:0 is not 0 or s.marks:1 is not 0 or s.marks:2 is not 0 return false;
+	[end: s.fill is SvgInk.NONE or s.stroke is SvgInk.NONE]
+
+	[Children: ptr<SvgNode> node: 0; ptr<SvgStyle> s: 0; VgMatrix m;]
+		ptr<SvgNode> k: node.first;
+		while k is not 0 and left:0 > 0
+			call Draw: k s m;
+			k is k.next;
+		;;
+	[end]
+
+	[Content: ptr<SvgNode> node: 0; ptr<SvgStyle> s: 0; VgMatrix m; bln whole: false;]
+		int tag: node.tag;
+		if tag >= SvgTag.PATH and tag <= SvgTag.POLYGON
+			if s.hidden return;
+			call path.Clear;
+			if not (Outline: node path s.size) return;
+			call Shape: path s m;
+			return;
+		;;
+		when tag
+			is SvgTag.G SvgTag.A
+				call Children: node s m;
+			;;
+			is SvgTag.SVG
+				if whole
+					call Children: node s m;
+					return;
+				;;
+				f64 x: (LengthX: node SvgName.X 0.0 s.size);
+				f64 y: (LengthY: node SvgName.Y 0.0 s.size);
+				call Inside: node s m x y (LengthX: node SvgName.WIDTH vw s.size) (LengthY: node SvgName.HEIGHT vh s.size);
+			;;
+			is SvgTag.SWITCH
+				ptr<SvgNode> k: node.first;
+				while k is not 0
+					if k.tag > 0 and k.tag is not SvgTag.FOREIGN_OBJECT and (k.Get: SvgName.REQUIRED_FEATURES) is 0 and (Spoken: (k.Get: SvgName.SYSTEM_LANGUAGE))
+						call Draw: k s m;
+						return;
+					;;
+					k is k.next;
+				;;
+			;;
+			is SvgTag.USE
+				ptr<SvgNode> what: (doc.Named: (node.Get: SvgName.HREF));
+				if what is 0 return;
+				if what.busy return;
+				VgMatrix spot;
+				call spot.Copy: m;
+				call spot.Translate: (LengthX: node SvgName.X 0.0 s.size) (LengthY: node SvgName.Y 0.0 s.size);
+				if what.tag is SvgTag.SYMBOL or what.tag is SvgTag.SVG
+					if deep >= SvgInk.MOST_DEEP return;
+					# (its size is the use's, or its own)
+					f64 bw: (LengthX: what SvgName.WIDTH vw s.size);
+					f64 bh: (LengthY: what SvgName.HEIGHT vh s.size);
+					bw is (LengthX: node SvgName.WIDTH bw s.size);
+					bh is (LengthY: node SvgName.HEIGHT bh s.size);
+					deep++;
+					ptr<SvgStyle> own: styles + deep * sizeof SvgStyle;
+					call Mem.Copy: own s sizeof SvgStyle;
+					call Inherit: own what;
+					what.busy is true;
+					call Inside: what own spot 0.0 0.0 bw bh;
+					what.busy is false;
+					deep--;
+					return;
+				;;
+				call Draw: what s spot;
+			;;
+			is SvgTag.TEXT
+				call Text: node s m;
+			;;
+			is SvgTag.IMAGE
+				if not s.hidden and not clipping
+					call Picture: node s m;
+				;;
+			;;
+			else
+			;;
+		;;
+	[end]
+
+	[Spoken: ptr<u8> t: 0; : bln]
+		if t is 0 return true;
+	[end: t:0 is 'e' and t:1 is 'n']
+
+	# what's in an svg or a symbol, in a box: its viewBox fitted to it, and nothing drawn outside
+	[Inside: ptr<SvgNode> node: 0; ptr<SvgStyle> s: 0; VgMatrix place; f64 x: 0.0; f64 y: 0.0; f64 bw: 0.0; f64 bh: 0.0;]
+		if bw <= 0.0 or bh <= 0.0 return;
+		VgMatrix m;
+		call m.Copy: place;
+		call m.Translate: x y;
+		ptr<SvgLayer> l: layers:top;
+		int cx0: l.c.clip_x0;
+		int cy0: l.c.clip_y0;
+		int cx1: l.c.clip_x1;
+		int cy1: l.c.clip_y1;
+		ptr<u8> over: (node.Get: SvgName.OVERFLOW);
+		bln shut: true;
+		if over is not 0
+			shut is not ((SvgName.Same: over 'visible') or (SvgName.Same: over 'auto'));
+		;;
+		if shut
+			call ClipTo: m 0.0 0.0 bw bh;
+		;;
+		f64 old_w: vw;
+		f64 old_h: vh;
+		vw is bw;
+		vh is bh;
+		f64 v[4];
+		bln good: true;
+		if (SvgVal.Box: (node.Get: SvgName.VIEW_BOX) v)
+			good is (SvgVal.Fit: v:0 v:1 v:2 v:3 bw bh (node.Get: SvgName.PRESERVE_ASPECT_RATIO) m);
+			vw is v:2;
+			vh is v:3;
+		;;
+		if good
+			call Children: node s m;
+		;;
+		vw is old_w;
+		vh is old_h;
+		l.c.clip_x0 is cx0;
+		l.c.clip_y0 is cy0;
+		l.c.clip_x1 is cx1;
+		l.c.clip_y1 is cy1;
+	[end]
+
+	# the top layer kept to a box, to the nearest pixel (and to what it reaches, if it's turned)
+	[ClipTo: VgMatrix m; f64 x: 0.0; f64 y: 0.0; f64 bw: 0.0; f64 bh: 0.0;]
+		f64 b[4];
+		call Nothing: b;
+		call Reach: b m x y;
+		call Reach: b m x + bw y;
+		call Reach: b m x y + bh;
+		call Reach: b m x + bw y + bh;
+		ptr<SvgLayer> l: layers:top;
+		call l.c.ClipBox: (Whole: b:0) (Whole: b:1) (Whole: b:2) (Whole: b:3);
+	[end]
+
+	# to the nearest whole number, and not past what an int holds
+	[Whole: f64 v: 0.0; : int]
+		if v < -1000000.0 return -1000000;
+		if v > 1000000.0 return 1000000;
+	[end: (Float.Floor: v + 0.5) as int]
+
+	# ---------------------------------------------------------------- shapes
+
+	# an element's shape, in its own units: false if it has none
+	[Outline: ptr<SvgNode> node: 0; ptr<VgPath> to: 0; f64 font: 16.0; : bln]
+		when node.tag
+			is SvgTag.PATH
+				ptr<u8> d: (node.Get: SvgName.D);
+				if d is 0 return false;
+				bln right: (to.Svg: d);
+			;;
+			is SvgTag.RECT
+				f64 rw: (LengthX: node SvgName.WIDTH 0.0 font);
+				f64 rh: (LengthY: node SvgName.HEIGHT 0.0 font);
+				if rw <= 0.0 or rh <= 0.0 return false;
+				# (one of the two given is both)
+				f64 rx: (LengthX: node SvgName.RX -1.0 font);
+				f64 ry: (LengthY: node SvgName.RY -1.0 font);
+				if rx < 0.0
+					rx is ry;
+				;;
+				if ry < 0.0
+					ry is rx;
+				;;
+				f64 x: (LengthX: node SvgName.X 0.0 font);
+				f64 y: (LengthY: node SvgName.Y 0.0 font);
+				if rx > 0.0 and ry > 0.0
+					call to.RoundRect: x y rw rh rx ry;
+				;;
+				else
+					call to.Rect: x y rw rh;
+				;;
+			;;
+			is SvgTag.CIRCLE
+				f64 r: (SvgVal.Length: (node.Get: SvgName.R) 0.0 font (Across));
+				if r <= 0.0 return false;
+				call Round: to (LengthX: node SvgName.CX 0.0 font) (LengthY: node SvgName.CY 0.0 font) r r;
+			;;
+			is SvgTag.ELLIPSE
+				f64 rx: (LengthX: node SvgName.RX -1.0 font);
+				f64 ry: (LengthY: node SvgName.RY -1.0 font);
+				if rx < 0.0
+					rx is ry;
+				;;
+				if ry < 0.0
+					ry is rx;
+				;;
+				if rx <= 0.0 or ry <= 0.0 return false;
+				call Round: to (LengthX: node SvgName.CX 0.0 font) (LengthY: node SvgName.CY 0.0 font) rx ry;
+			;;
+			is SvgTag.LINE
+				call to.MoveTo: (LengthX: node SvgName.X1 0.0 font) (LengthY: node SvgName.Y1 0.0 font);
+				call to.LineTo: (LengthX: node SvgName.X2 0.0 font) (LengthY: node SvgName.Y2 0.0 font);
+			;;
+			is SvgTag.POLYLINE SvgTag.POLYGON
+				ptr<u8> t: (node.Get: SvgName.POINTS);
+				if t is 0 return false;
+				VgScan scan;
+				scan.text is t;
+				scan.pos is 0;
+				f64 x: 0.0;
+				f64 y: 0.0;
+				while (scan.Number: addr x)
+					if not (scan.Number: addr y)
+						break;
+					;;
+					if (to.Empty)
+						call to.MoveTo: x y;
+					;;
+					else
+						call to.LineTo: x y;
+					;;
+				;;
+				if node.tag is SvgTag.POLYGON
+					call to.Close;
+				;;
+			;;
+			else
+				return false;
+			;;
+		;;
+		if to.failed
+			throw 'out of memory';
+		;;
+	[end: not (to.Empty)]
+
+	# an ellipse, from its right and clockwise, as SVG has its dashes go
+	[Round: ptr<VgPath> to: 0; f64 cx: 0.0; f64 cy: 0.0; f64 rx: 0.0; f64 ry: 0.0;]
+		call to.MoveTo: cx + rx cy;
+		call to.Turn: cx cy rx ry 0.0 0.0 2.0 * Vg.PI;
+		call to.Close;
+	[end]
+
+	# a shape filled and outlined as a style has it
+	[Shape: ptr<VgPath> p: 0; ptr<SvgStyle> s: 0; VgMatrix m; ptr<f64> given: 0;]
+		ptr<SvgLayer> l: layers:top;
+		call l.c.m.Copy: m;
+		VgPaint ink;
+		if clipping
+			call ink.Solid: 0xFFFFFFFF;
+			l.c.box_w is 0;
+			bln drew: (l.c.Fill: p ink s.clip_rule);
+			call Touched;
+			return;
+		;;
+		if s.line_first
+			call Line: p s m given;
+		;;
+		if s.fill is not SvgInk.NONE and s.fill_opacity > 0.0
+			if (Ink: ink s.fill s.fill_color s.fill_server s.fill_opacity p m given)
+				l.c.box_w is 0;
+				bln filled: (l.c.Fill: p ink s.rule);
+				call Touched;
+			;;
+			call Used: ink;
+		;;
+		if not s.line_first
+			call Line: p s m given;
+		;;
+		if s.marks:0 is not 0 or s.marks:1 is not 0 or s.marks:2 is not 0
+			call Marks: p s m;
+		;;
+		if l.c.failed or p.failed
+			throw 'out of memory';
+		;;
+	[end]
+
+	[Line: ptr<VgPath> p: 0; ptr<SvgStyle> s: 0; VgMatrix m; ptr<f64> given: 0;]
+		if s.stroke is SvgInk.NONE or s.stroke_opacity <= 0.0 or s.width <= 0.0 return;
+		ptr<SvgLayer> l: layers:top;
+		call l.c.m.Copy: m;
+		VgPaint ink;
+		if (Ink: ink s.stroke s.stroke_color s.stroke_server s.stroke_opacity p m given)
+			f64 wide: s.width;
+			if s.thin
+				wide is wide / (m.Scaling);
+			;;
+			call l.c.SetDash: addr s.dash s.dash_n s.dash_from;
+			l.c.box_w is 0;
+			bln drew: (l.c.Stroke: p ink wide s.join s.cap s.limit);
+			call l.c.SetDash: 0 0 0.0;
+			call Touched;
+		;;
+		call Used: ink;
+	[end]
+
+	# ---------------------------------------------------------------- how far things reach
+
+	[Nothing: ptr<f64> b: 0;]
+		b:0 is 1e300;
+		b:1 is 1e300;
+		b:2 is -1e300;
+		b:3 is -1e300;
+	[end]
+
+	[Reach: ptr<f64> b: 0; VgMatrix m; f64 x: 0.0; f64 y: 0.0;]
+		f64 px: (m.X: x y);
+		f64 py: (m.Y: x y);
+		b:0 is (Vg.Min: b:0 px);
+		b:1 is (Vg.Min: b:1 py);
+		b:2 is (Vg.Max: b:2 px);
+		b:3 is (Vg.Max: b:3 py);
+	[end]
+
+	# a path's bounds, its curves' own and not their control points', through m, into b
+	[PathBounds: ptr<VgPath> p: 0; VgMatrix m; ptr<f64> b: 0;]
+		f64 x: 0.0;
+		f64 y: 0.0;
+		f64 sx: 0.0;
+		f64 sy: 0.0;
+		int i: 0;
+		while i < p.used
+			ptr<f64> k: p.data + i * 8;
+			when k:0 as int
+				is Vg.MOVE Vg.LINE
+					x is k:1;
+					y is k:2;
+					if k:0 as int is Vg.MOVE
+						sx is x;
+						sy is y;
+						# (one that nothing's drawn from doesn't count)
+						if i + 3 >= p.used
+							return;
+						;;
+						if (k:3 as int) is Vg.MOVE
+							i++ 3;
+							continue;
+						;;
+					;;
+					call Reach: b m x y;
+					i++ 3;
+				;;
+				is Vg.QUAD
+					call Reach: b m k:3 k:4;
+					while int axis: 0; axis < 2; axis++;
+						f64 p0: x;
+						if axis is 1
+							p0 is y;
+						;;
+						f64 p1: k:(1 + axis);
+						f64 p2: k:(3 + axis);
+						f64 down: p0 - 2.0 * p1 + p2;
+						if down is not 0.0
+							f64 t: (p0 - p1) / down;
+							if t > 0.0 and t < 1.0
+								f64 u: 1.0 - t;
+								call Reach: b m u * u * x + 2.0 * u * t * k:1 + t * t * k:3 u * u * y + 2.0 * u * t * k:2 + t * t * k:4;
+							;;
+						;;
+					;;
+					x is k:3;
+					y is k:4;
+					i++ 5;
+				;;
+				is Vg.CUBIC
+					call Reach: b m k:5 k:6;
+					while int axis: 0; axis < 2; axis++;
+						f64 p0: x;
+						if axis is 1
+							p0 is y;
+						;;
+						f64 p1: k:(1 + axis);
+						f64 p2: k:(3 + axis);
+						f64 p3: k:(5 + axis);
+						f64 qa: 3.0 * p1 - p0 - 3.0 * p2 + p3;
+						f64 qb: 2.0 * (p0 - 2.0 * p1 + p2);
+						f64 qc: p1 - p0;
+						f64 t[2];
+						t:0 is -1.0;
+						t:1 is -1.0;
+						if (Float.Abs: qa) < 1e-12
+							if qb is not 0.0
+								t:0 is 0.0 - qc / qb;
+							;;
+						;;
+						else
+							f64 disc: qb * qb - 4.0 * qa * qc;
+							if disc >= 0.0
+								disc is (Float.Sqrt: disc);
+								t:0 is (disc - qb) / (2.0 * qa);
+								t:1 is (0.0 - disc - qb) / (2.0 * qa);
+							;;
+						;;
+						while int j: 0; j < 2; j++;
+							f64 v: t:j;
+							if v > 0.0 and v < 1.0
+								f64 u: 1.0 - v;
+								f64 c0: u * u * u;
+								f64 c1: 3.0 * u * u * v;
+								f64 c2: 3.0 * u * v * v;
+								f64 c3: v * v * v;
+								call Reach: b m c0 * x + c1 * k:1 + c2 * k:3 + c3 * k:5 c0 * y + c1 * k:2 + c2 * k:4 + c3 * k:6;
+							;;
+						;;
+					;;
+					x is k:5;
+					y is k:6;
+					i++ 7;
+				;;
+				else
+					x is sx;
+					y is sy;
+					i++;
+				;;
+			;;
+		;;
+	[end]
+
+	# an element's box, in the units it's drawn in (its own transform done): false if there's nothing in it
+	[Bounds: ptr<SvgNode> node: 0; ptr<f64> b: 0; : bln]
+		call Nothing: b;
+		VgMatrix none;
+		call none.Identity;
+		ptr<VgPath> p: (Vg.NewPath);
+		if p is 0 return false;
+		call Grow: node none b p 0;
+		call Vg.FreePath: p;
+	[end: b:2 >= b:0 and b:3 >= b:1]
+
+	[Grow: ptr<SvgNode> node: 0; VgMatrix m; ptr<f64> b: 0; ptr<VgPath> p: 0; int down: 0;]
+		if down > 64 or left:0 is 0 return;
+		call Pay: 16;
+		int tag: node.tag;
+		if tag >= SvgTag.PATH and tag <= SvgTag.POLYGON
+			call p.Clear;
+			if (Outline: node p 16.0)
+				call PathBounds: p m b;
+			;;
+			return;
+		;;
+		if tag is SvgTag.TEXT
+			# (about: it's only for what's of the box's size)
+			while int i: 0; i < letter_n; i++;
+				ptr<SvgLetter> k: letters + i * sizeof SvgLetter;
+				call Reach: b m k.x k.y - k.style.size;
+				call Reach: b m k.x + k.wide k.y + k.style.size * 0.25;
+			;;
+			return;
+		;;
+		if tag is SvgTag.IMAGE
+			f64 x: (LengthX: node SvgName.X);
+			f64 y: (LengthY: node SvgName.Y);
+			call Reach: b m x y;
+			call Reach: b m x + (LengthX: node SvgName.WIDTH) y + (LengthY: node SvgName.HEIGHT);
+			return;
+		;;
+		ptr<SvgNode> k: node.first;
+		VgMatrix spot;
+		if tag is SvgTag.USE
+			ptr<SvgNode> what: (doc.Named: (node.Get: SvgName.HREF));
+			if what is 0 return;
+			call spot.Copy: m;
+			call spot.Translate: (LengthX: node SvgName.X) (LengthY: node SvgName.Y);
+			if what.tag is not SvgTag.SYMBOL and what.tag is not SvgTag.SVG
+				if (Moved: what spot)
+					call Grow: what spot b p down + 1;
+				;;
+				return;
+			;;
+			k is what.first;
+			while k is not 0
+				if (Seen: k)
+					VgMatrix in_: spot;
+					call in_.Copy: spot;
+					if (Moved: k in_)
+						call Grow: k in_ b p down + 1;
+					;;
+				;;
+				k is k.next;
+			;;
+			return;
+		;;
+		if tag is not SvgTag.G and tag is not SvgTag.A and tag is not SvgTag.SVG and tag is not SvgTag.SWITCH return;
+		while k is not 0
+			if (Seen: k)
+				call spot.Copy: m;
+				if (Moved: k spot)
+					call Grow: k spot b p down + 1;
+				;;
+			;;
+			k is k.next;
+		;;
+	[end]
+
+	[Seen: ptr<SvgNode> node: 0; : bln]
+		if node.tag <= 0 return false;
+		ptr<u8> t: (node.Get: SvgName.DISPLAY);
+		if t is 0 return true;
+	[end: not (SvgName.Same: t 'none')]
+
+	# ---------------------------------------------------------------- clips and masks
+
+	# what's on the top layer kept to a clipPath's shapes
+	[Clip: ptr<SvgNode> clip: 0; VgMatrix place; ptr<f64> box: 0; bln boxed: false;]
+		if not (Push) return;
+		VgMatrix m;
+		call m.Copy: place;
+		bln good: (Moved: clip m);
+		ptr<u8> units: (clip.Get: SvgName.CLIP_PATH_UNITS);
+		if units is not 0 and (SvgName.Same: units 'objectBoundingBox')
+			good is good and boxed;
+			if good
+				call m.Translate: box:0 box:1;
+				call m.Scale: box:2 - box:0 box:3 - box:1;
+			;;
+		;;
+		if good and deep < SvgInk.MOST_DEEP
+			bln old: clipping;
+			clipping is true;
+			clip.busy is true;
+			deep++;
+			ptr<SvgStyle> s: styles + deep * sizeof SvgStyle;
+			call StyleOf: clip s;
+			call Children: clip s m;
+			deep--;
+			# (a clip may be clipped itself)
+			ptr<SvgNode> more: (doc.Named: (clip.Get: SvgName.CLIP_PATH));
+			if more is not 0
+				if more.tag is SvgTag.CLIP_PATH and not more.busy
+					call Clip: more place box boxed;
+				;;
+			;;
+			clip.busy is false;
+			clipping is old;
+		;;
+		call Keep: false;
+	[end]
+
+	[Mask: ptr<SvgNode> mask: 0; VgMatrix place; ptr<f64> box: 0; bln boxed: false;]
+		if not (Push) return;
+		VgMatrix m;
+		call m.Copy: place;
+		ptr<u8> units: (mask.Get: SvgName.MASK_UNITS);
+		f64 x: -0.1;
+		f64 y: -0.1;
+		f64 bw: 1.2;
+		f64 bh: 1.2;
+		bln good: true;
+		bln by_box: true;
+		if units is not 0 and (SvgName.Same: units 'userSpaceOnUse')
+			by_box is false;
+			x is (LengthX: mask SvgName.X vw * -0.1);
+			y is (LengthY: mask SvgName.Y vh * -0.1);
+			bw is (LengthX: mask SvgName.WIDTH vw * 1.2);
+			bh is (LengthY: mask SvgName.HEIGHT vh * 1.2);
+		;;
+		else
+			good is boxed;
+			if good
+				x is box:0 + (SvgVal.Length: (mask.Get: SvgName.X) x 16.0 1.0) * (box:2 - box:0);
+				y is box:1 + (SvgVal.Length: (mask.Get: SvgName.Y) y 16.0 1.0) * (box:3 - box:1);
+				bw is (SvgVal.Length: (mask.Get: SvgName.WIDTH) bw 16.0 1.0) * (box:2 - box:0);
+				bh is (SvgVal.Length: (mask.Get: SvgName.HEIGHT) bh 16.0 1.0) * (box:3 - box:1);
+			;;
+		;;
+		if good and bw > 0.0 and bh > 0.0 and deep < SvgInk.MOST_DEEP
+			call ClipTo: m x y bw bh;
+			units is (mask.Get: SvgName.MASK_CONTENT_UNITS);
+			if units is not 0 and (SvgName.Same: units 'objectBoundingBox') and boxed
+				call m.Translate: box:0 box:1;
+				call m.Scale: box:2 - box:0 box:3 - box:1;
+			;;
+			mask.busy is true;
+			deep++;
+			ptr<SvgStyle> s: styles + deep * sizeof SvgStyle;
+			call StyleOf: mask s;
+			call Children: mask s m;
+			deep--;
+			# (a mask may be masked itself)
+			ptr<SvgNode> more: (doc.Named: (mask.Get: SvgName.MASK));
+			if more is not 0
+				if more.tag is SvgTag.MASK and not more.busy
+					call Mask: more place box boxed;
+				;;
+			;;
+			mask.busy is false;
+		;;
+		ptr<u8> kind: (mask.Get: SvgName.MASK_TYPE);
+		bln light: true;
+		if kind is not 0
+			light is not (SvgName.Same: kind 'alpha');
+		;;
+		call Keep: light;
+	[end]
+
+	# the layer under the top one kept only as much as the top one shows (and, of a mask, is light), and the top one
+	# taken off
+	[Keep: bln light: false;]
+		ptr<SvgLayer> k: layers:top;
+		ptr<SvgLayer> l: layers:(top - 1);
+		while int y: l.y0; y < l.y1; y++;
+			ptr<u32> row: l.px + (y * w) * 4;
+			ptr<u32> by: k.px + (y * w) * 4;
+			while int x: l.x0; x < l.x1; x++;
+				u32 c: row:x;
+				if (c >> 24) is 0
+					continue;
+				;;
+				u32 a: by:x >> 24;
+				if light and a > 0
+					u32 v: by:x;
+					# (the luminance of linear RGB's weights, as SVG has it, on sRGB's numbers)
+					u32 much: (((v >> 16) & 255) * 13933 + ((v >> 8) & 255) * 46871 + (v & 255) * 4732 + 32768) >> 16;
+					a is (a * much + 127) / 255;
+				;;
+				a is ((c >> 24) * a + 127) / 255;
+				row:x is (c & 0xFFFFFF) | (a << 24);
+			;;
+		;;
+		call Pop;
+	[end]
+
+	# ---------------------------------------------------------------- paints
+
+	# what a gradient or a pattern has of a name, its own or that of what it's made from
+	[From: ptr<SvgNode> node: 0; int name: 0; : ptr<u8>]
+		while int i: 0; i < 16; i++;
+			if node is 0 return 0;
+			ptr<u8> t: (node.Get: name);
+			if t is not 0 return t;
+			node is (doc.Named: (node.Get: SvgName.HREF));
+		;;
+	[end: 0]
+
+	# a paint for a shape: false if there's nothing to paint with
+	[Ink: VgPaint ink; int kind: 0; u32 color: 0; ptr<SvgNode> server: 0; f64 opacity: 1.0; ptr<VgPath> p: 0; VgMatrix m; ptr<f64> given: 0; : bln]
+		call ink.Solid: color;
+		ink.opacity is opacity;
+		ink.image is 0;
+		if kind is not SvgInk.SERVER return true;
+		f64 b[4];
+		if given is not 0
+			while int i: 0; i < 4; i++;
+				b:i is given:i;
+			;;
+		;;
+		else
+			VgMatrix none;
+			call none.Identity;
+			call Nothing: b;
+			call PathBounds: p none b;
+		;;
+		if server.tag is SvgTag.PATTERN return (Pattern: ink server opacity m b);
+		# the stops are the first's that has any
+		ptr<SvgNode> with: server;
+		ptr<SvgNode> stop: 0;
+		while int i: 0; i < 16 and with is not 0; i++;
+			stop is with.first;
+			while stop is not 0
+				if stop.tag is SvgTag.STOP
+					break;
+				;;
+				stop is stop.next;
+			;;
+			if stop is not 0
+				break;
+			;;
+			with is (doc.Named: (with.Get: SvgName.HREF));
+		;;
+		if stop is 0 return false;
+		ptr<u8> units: (From: server SvgName.GRADIENT_UNITS);
+		bln by_box: true;
+		f64 uw: 1.0;
+		f64 uh: 1.0;
+		f64 ur: 1.0;
+		if units is not 0 and (SvgName.Same: units 'userSpaceOnUse')
+			by_box is false;
+			uw is vw;
+			uh is vh;
+			ur is (Across);
+		;;
+		if by_box and (b:2 <= b:0 or b:3 <= b:1)
+			# (a box with no inside: a fallback color, if one's given)
+			return false;
+		;;
+		if server.tag is SvgTag.LINEAR_GRADIENT
+			f64 x1: (SvgVal.Length: (From: server SvgName.X1) 0.0 16.0 uw);
+			f64 y1: (SvgVal.Length: (From: server SvgName.Y1) 0.0 16.0 uh);
+			f64 x2: (SvgVal.Length: (From: server SvgName.X2) uw 16.0 uw);
+			f64 y2: (SvgVal.Length: (From: server SvgName.Y2) 0.0 16.0 uh);
+			call ink.Linear: x1 y1 x2 y2;
+		;;
+		else
+			f64 cx: (SvgVal.Length: (From: server SvgName.CX) uw / 2.0 16.0 uw);
+			f64 cy: (SvgVal.Length: (From: server SvgName.CY) uh / 2.0 16.0 uh);
+			f64 r: (SvgVal.Length: (From: server SvgName.R) ur / 2.0 16.0 ur);
+			call ink.Radial: cx cy r;
+			call ink.Focus: (SvgVal.Length: (From: server SvgName.FX) cx 16.0 uw) (SvgVal.Length: (From: server SvgName.FY) cy 16.0 uh);
+		;;
+		ink.image is 0;
+		ink.opacity is opacity;
+		ink.straight is true;
+		ptr<u8> spread: (From: server SvgName.SPREAD_METHOD);
+		int how: (Which: spread 'pad repeat reflect ');
+		if how > 0
+			ink.spread is how;
+		;;
+		if by_box
+			call ink.m.Translate: b:0 b:1;
+			call ink.m.Scale: b:2 - b:0 b:3 - b:1;
+		;;
+		bln right: (SvgVal.Transform: (From: server SvgName.GRADIENT_TRANSFORM) ink.m);
+		while stop is not 0
+			if stop.tag is SvgTag.STOP
+				u32 c: 0xFF000000;
+				ptr<u8> t: (stop.Get: SvgName.STOP_COLOR);
+				if t is not 0
+					if (SvgName.Like: t 'currentcolor')
+						SvgStyle own;
+						call StyleOf: stop addr own;
+						c is own.color;
+					;;
+					elif (SvgName.Same: t 'inherit')
+						t is (with.Get: SvgName.STOP_COLOR);
+						bln known: (SvgVal.Color: t addr c);
+					;;
+					else
+						bln known: (SvgVal.Color: t addr c);
+					;;
+				;;
+				f64 much: (SvgVal.Part: (stop.Get: SvgName.STOP_OPACITY) 1.0);
+				if much < 1.0
+					c is (c & 0xFFFFFF) | ((((c >> 24) as f64) * much + 0.5) as u32 << 24);
+				;;
+				call ink.Stop: (SvgVal.Part: (stop.Get: SvgName.OFFSET) 0.0) c;
+			;;
+			stop is stop.next;
+		;;
+	[end: (ink.m.Scaling) > 0.0]
+
+	# a paint's picture, if it was made for it, given back
+	[Used: VgPaint ink;]
+		if ink.image is not 0
+			free ink.image;
+			ink.image is 0;
+		;;
+	[end]
+
+	# a pattern's tile drawn, at the size it'll be seen at, and laid down again and again
+	[Pattern: VgPaint ink; ptr<SvgNode> node: 0; f64 opacity: 1.0; VgMatrix m; ptr<f64> b: 0; : bln]
+		if node.busy or patterns >= 4 return false;
+		ptr<SvgNode> with: node;
+		while int i: 0; i < 16 and with is not 0; i++;
+			ptr<SvgNode> k: with.first;
+			while k is not 0 and k.tag <= 0
+				k is k.next;
+			;;
+			if k is not 0
+				break;
+			;;
+			with is (doc.Named: (with.Get: SvgName.HREF));
+		;;
+		if with is 0 return false;
+		ptr<u8> units: (From: node SvgName.PATTERN_UNITS);
+		f64 x: 0.0;
+		f64 y: 0.0;
+		f64 tw: 0.0;
+		f64 th: 0.0;
+		if units is not 0 and (SvgName.Same: units 'userSpaceOnUse')
+			x is (SvgVal.Length: (From: node SvgName.X) 0.0 16.0 vw);
+			y is (SvgVal.Length: (From: node SvgName.Y) 0.0 16.0 vh);
+			tw is (SvgVal.Length: (From: node SvgName.WIDTH) 0.0 16.0 vw);
+			th is (SvgVal.Length: (From: node SvgName.HEIGHT) 0.0 16.0 vh);
+		;;
+		else
+			if b:2 <= b:0 or b:3 <= b:1 return false;
+			x is b:0 + (SvgVal.Length: (From: node SvgName.X) 0.0 16.0 1.0) * (b:2 - b:0);
+			y is b:1 + (SvgVal.Length: (From: node SvgName.Y) 0.0 16.0 1.0) * (b:3 - b:1);
+			tw is (SvgVal.Length: (From: node SvgName.WIDTH) 0.0 16.0 1.0) * (b:2 - b:0);
+			th is (SvgVal.Length: (From: node SvgName.HEIGHT) 0.0 16.0 1.0) * (b:3 - b:1);
+		;;
+		if tw <= 0.0 or th <= 0.0 return false;
+		VgMatrix own;
+		call own.Identity;
+		bln right: (SvgVal.Transform: (From: node SvgName.PATTERN_TRANSFORM) own);
+		VgMatrix seen;
+		call seen.Copy: m;
+		call seen.Multiply: own;
+		f64 sx: (Float.Sqrt: seen.a * seen.a + seen.b * seen.b);
+		f64 sy: (Float.Sqrt: seen.c * seen.c + seen.d * seen.d);
+		if sx <= 0.0 or sy <= 0.0 return false;
+		int pw: (Math.Max: 1 (Math.Min: 3000 (Whole: (Float.Ceil: tw * sx - 0.01))));
+		int ph: (Math.Max: 1 (Math.Min: 3000 (Whole: (Float.Ceil: th * sy - 0.01))));
+		call Pay: (pw * ph) as u64;
+		if left:0 is 0 return false;
+		ptr<u32> tile: new u32[pw * ph];
+		if tile is 0
+			throw 'out of memory';
+		;;
+		call Mem.Fill: tile as ptr<u8> 0 (pw * ph * 4) as u32;
+		ptr<SvgPen> pen: new SvgPen;
+		if pen is 0
+			throw 'out of memory';
+		;;
+		call Mem.Fill: pen 0 sizeof SvgPen;
+		node.busy is true;
+		if call PatternInside: pen node with tile pw ph x y tw th b throws err
+			str why: err.text;
+			call pen.Done;
+			free pen;
+			free tile;
+			throw why;
+		;;
+		node.busy is false;
+		call pen.Done;
+		free pen;
+		call ink.Image: tile pw ph pw;
+		ink.opacity is opacity;
+		ink.spread is Vg.REPEAT;
+		call ink.m.Copy: own;
+		call ink.m.Translate: x y;
+		call ink.m.Scale: tw / pw th / ph;
+	[end: true]
+
+	[PatternInside: ptr<SvgPen> pen: 0; ptr<SvgNode> node: 0; ptr<SvgNode> with: 0; ptr<u32> tile: 0; int pw: 0; int ph: 0; f64 x: 0.0; f64 y: 0.0; f64 tw: 0.0; f64 th: 0.0; ptr<f64> b: 0;]
+		call pen.Start: doc tile pw ph pw left;
+		pen.patterns is patterns + 1;
+		pen.vw is vw;
+		pen.vh is vh;
+		VgMatrix to;
+		call to.Identity;
+		call to.Scale: pw / tw ph / th;
+		f64 v[4];
+		if (SvgVal.Box: (From: node SvgName.VIEW_BOX) v)
+			bln fits: (SvgVal.Fit: v:0 v:1 v:2 v:3 tw th (From: node SvgName.PRESERVE_ASPECT_RATIO) to);
+		;;
+		else
+			call to.Translate: 0.0 - x 0.0 - y;
+			ptr<u8> units: (From: node SvgName.PATTERN_CONTENT_UNITS);
+			if units is not 0 and (SvgName.Same: units 'objectBoundingBox')
+				call to.Translate: b:0 b:1;
+				call to.Scale: b:2 - b:0 b:3 - b:1;
+			;;
+		;;
+		call pen.StyleOf: with pen.styles;
+		call pen.Children: with pen.styles to;
+	[end]
+
+	# ---------------------------------------------------------------- markers
+
+	# a path's markers drawn: where it starts, at each point between, and where it ends
+	[Marks: ptr<VgPath> p: 0; ptr<SvgStyle> s: 0; VgMatrix m;]
+		# (its points, and which way it goes into and out of each: kept, as drawing uses the path again)
+		int most: p.used / 3 + 2;
+		ptr<f64> spot: new f64[most * 6];
+		if spot is 0
+			throw 'out of memory';
+		;;
+		int n: 0;
+		f64 x: 0.0;
+		f64 y: 0.0;
+		f64 sx: 0.0;
+		f64 sy: 0.0;
+		int begun: 0;
+		int i: 0;
+		while i < p.used and n < most
+			ptr<f64> k: p.data + i * 8;
+			int kind: k:0 as int;
+			ptr<f64> to: spot + n * 48;
+			to:2 is 0.0;
+			to:3 is 0.0;
+			to:4 is 0.0;
+			to:5 is 0.0;
+			f64 nx: sx;
+			f64 ny: sy;
+			f64 ox: 0.0;
+			f64 oy: 0.0;
+			if kind is Vg.MOVE or kind is Vg.LINE
+				nx is k:1;
+				ny is k:2;
+				i++ 3;
+				ox is nx - x;
+				oy is ny - y;
+				to:2 is ox;
+				to:3 is oy;
+				if kind is Vg.MOVE
+					sx is nx;
+					sy is ny;
+					begun is n;
+					to:2 is 0.0;
+					to:3 is 0.0;
+				;;
+			;;
+			elif kind is Vg.QUAD or kind is Vg.CUBIC
+				int last: 3;
+				if kind is Vg.CUBIC
+					last is 5;
+				;;
+				nx is k:last;
+				ny is k:(last + 1);
+				ox is k:1 - x;
+				oy is k:2 - y;
+				if ox is 0.0 and oy is 0.0
+					ox is k:3 - x;
+					oy is k:4 - y;
+				;;
+				to:2 is nx - k:(last - 2);
+				to:3 is ny - k:(last - 1);
+				if to:2 is 0.0 and to:3 is 0.0
+					to:2 is nx - x;
+					to:3 is ny - y;
+				;;
+				i++ last + 2;
+			;;
+			else
+				i++;
+				ox is nx - x;
+				oy is ny - y;
+				to:2 is ox;
+				to:3 is oy;
+				if ox is 0.0 and oy is 0.0
+					# (it was back there already)
+					if n > 0
+						ptr<f64> first: spot + begun * 48;
+						ptr<f64> end_: spot + (n - 1) * 48;
+						end_:4 is first:4;
+						end_:5 is first:5;
+						first:2 is end_:2;
+						first:3 is end_:3;
+					;;
+					continue;
+				;;
+				ptr<f64> first: spot + begun * 48;
+				to:4 is first:4;
+				to:5 is first:5;
+				first:2 is ox;
+				first:3 is oy;
+			;;
+			if n > 0 and kind is not Vg.MOVE
+				ptr<f64> before: spot + (n - 1) * 48;
+				before:4 is ox;
+				before:5 is oy;
+			;;
+			to:0 is nx;
+			to:1 is ny;
+			x is nx;
+			y is ny;
+			n++;
+		;;
+		while int j: 0; j < n; j++;
+			int which: 1;
+			if j is 0
+				which is 0;
+			;;
+			elif j is n - 1
+				which is 2;
+			;;
+			ptr<SvgNode> mark: s.marks:which;
+			if mark is 0
+				continue;
+			;;
+			if mark.tag is not SvgTag.MARKER or mark.busy or left:0 is 0
+				continue;
+			;;
+			ptr<f64> k: spot + j * 48;
+			# halfway between the two ways
+			f64 l1: (Float.Sqrt: k:2 * k:2 + k:3 * k:3);
+			f64 l2: (Float.Sqrt: k:4 * k:4 + k:5 * k:5);
+			f64 dx: 0.0;
+			f64 dy: 0.0;
+			if l1 > 0.0
+				dx is k:2 / l1;
+				dy is k:3 / l1;
+			;;
+			if l2 > 0.0
+				dx is dx + k:4 / l2;
+				dy is dy + k:5 / l2;
+			;;
+			call Marker: mark s m k:0 k:1 (Vg.Atan2: dy dx) which is 0;
+		;;
+		free spot;
+	[end]
+
+	[Marker: ptr<SvgNode> mark: 0; ptr<SvgStyle> s: 0; VgMatrix place; f64 x: 0.0; f64 y: 0.0; f64 way: 0.0; bln first: false;]
+		if deep >= SvgInk.MOST_DEEP return;
+		VgMatrix m;
+		call m.Copy: place;
+		call m.Translate: x y;
+		ptr<u8> t: (mark.Get: SvgName.ORIENT);
+		if t is not 0
+			if t:0 is 'a'
+				if first and (SvgName.Same: t 'auto-start-reverse')
+					way is way + Vg.PI;
+				;;
+				call m.Rotate: way;
+			;;
+			else
+				call m.Rotate: (Vg.Radians: (SvgVal.Number: t 0.0));
+			;;
+		;;
+		t is (mark.Get: SvgName.MARKER_UNITS);
+		bln by_line: true;
+		if t is not 0
+			by_line is not (SvgName.Same: t 'userSpaceOnUse');
+		;;
+		if by_line
+			call m.Scale: s.width s.width;
+		;;
+		f64 bw: (LengthX: mark SvgName.MARKER_WIDTH 3.0);
+		f64 bh: (LengthY: mark SvgName.MARKER_HEIGHT 3.0);
+		if bw <= 0.0 or bh <= 0.0 return;
+		f64 v[4];
+		VgMatrix fit;
+		call fit.Identity;
+		if (SvgVal.Box: (mark.Get: SvgName.VIEW_BOX) v)
+			if not (SvgVal.Fit: v:0 v:1 v:2 v:3 bw bh (mark.Get: SvgName.PRESERVE_ASPECT_RATIO) fit) return;
+		;;
+		f64 rx: (SvgVal.Number: (mark.Get: SvgName.REF_X) 0.0);
+		f64 ry: (SvgVal.Number: (mark.Get: SvgName.REF_Y) 0.0);
+		call m.Translate: 0.0 - (fit.X: rx ry) 0.0 - (fit.Y: rx ry);
+		if (m.Scaling) <= 0.0 return;
+		ptr<SvgLayer> l: layers:top;
+		int cx0: l.c.clip_x0;
+		int cy0: l.c.clip_y0;
+		int cx1: l.c.clip_x1;
+		int cy1: l.c.clip_y1;
+		t is (mark.Get: SvgName.OVERFLOW);
+		bln shut: true;
+		if t is not 0
+			shut is not ((SvgName.Same: t 'visible') or (SvgName.Same: t 'auto'));
+		;;
+		if shut
+			call ClipTo: m 0.0 0.0 bw bh;
+		;;
+		call m.Multiply: fit;
+		deep++;
+		ptr<SvgStyle> own: styles + deep * sizeof SvgStyle;
+		call StyleOf: mark own;
+		mark.busy is true;
+		call Children: mark own m;
+		mark.busy is false;
+		deep--;
+		l.c.clip_x0 is cx0;
+		l.c.clip_y0 is cy0;
+		l.c.clip_x1 is cx1;
+		l.c.clip_y1 is cy1;
+	[end]
+
+	# ---------------------------------------------------------------- pictures
+
+	[Picture: ptr<SvgNode> node: 0; ptr<SvgStyle> s: 0; VgMatrix place;]
+		ptr<u8> t: (node.Get: SvgName.HREF);
+		if t is 0 return;
+		# (only one that's in the file: nothing's fetched, from the disk or anywhere else)
+		if not (t:0 is 'd' and t:1 is 'a' and t:2 is 't' and t:3 is 'a' and t:4 is ':') return;
+		int i: 0;
+		while t:i is not 0 and t:i is not ','
+			i++;
+		;;
+		if t:i is 0 or i < 11 or not (t:(i - 1) is '4' and t:(i - 2) is '6') return;
+		i++;
+		int n: 0;
+		while t:(i + n) is not 0
+			n++;
+		;;
+		call Pay: n as u64;
+		ptr<u8> data: new u8[n * 3 / 4 + 4];
+		if data is 0
+			throw 'out of memory';
+		;;
+		u32 hold: 0;
+		int bits: 0;
+		int put: 0;
+		while int k: 0; k < n; k++;
+			int c: t:(i + k);
+			int v: -1;
+			if c >= 'A' and c <= 'Z'
+				v is c - 'A';
+			;;
+			elif c >= 'a' and c <= 'z'
+				v is c - 'a' + 26;
+			;;
+			elif c >= '0' and c <= '9'
+				v is c - '0' + 52;
+			;;
+			elif c is '+' or c is '-'
+				v is 62;
+			;;
+			elif c is '/' or c is '_'
+				v is 63;
+			;;
+			if v < 0
+				continue;
+			;;
+			hold is ((hold << 6) | v as u32) & 0xFFFFFF;
+			bits++ 6;
+			if bits >= 8
+				bits-- 8;
+				data:put is ((hold >> bits) & 255) as u8;
+				put++;
+			;;
+		;;
+		ptr<ImgImage> image: 0;
+		if (Img.Format: data put as u32) is not Img.SVG
+			image is (Img.Decode: data put as u32);
+		;;
+		free data;
+		if image is 0 return;
+		call Pay: (image.w * image.h) as u64;
+		f64 x: (LengthX: node SvgName.X 0.0 s.size);
+		f64 y: (LengthY: node SvgName.Y 0.0 s.size);
+		f64 bw: (LengthX: node SvgName.WIDTH image.w s.size);
+		f64 bh: (LengthY: node SvgName.HEIGHT image.h s.size);
+		VgMatrix m;
+		call m.Copy: place;
+		call m.Translate: x y;
+		ptr<SvgLayer> l: layers:top;
+		int cx0: l.c.clip_x0;
+		int cy0: l.c.clip_y0;
+		int cx1: l.c.clip_x1;
+		int cy1: l.c.clip_y1;
+		call ClipTo: m 0.0 0.0 bw bh;
+		if (SvgVal.Fit: 0.0 0.0 image.w image.h bw bh (node.Get: SvgName.PRESERVE_ASPECT_RATIO) m)
+			# drawn at less than its size, it's made smaller first, so that nothing's missed
+			f64 k: (m.Scaling);
+			f64 iw: image.w;
+			f64 ih: image.h;
+			if k > 0.0 and k < 0.75
+				ptr<ImgImage> less: (Img.Scale: image (Math.Max: 1 (Whole: iw * k)) (Math.Max: 1 (Whole: ih * k)) Img.BILINEAR);
+				if less is not 0
+					call Img.Free: image;
+					image is less;
+				;;
+			;;
+			call l.c.m.Copy: m;
+			l.c.alpha is 1.0;
+			l.c.box_w is 0;
+			bln drew: (l.c.Picture: image.pixels image.w image.h image.w 0.0 0.0 iw ih true);
+			call Touched;
+		;;
+		l.c.clip_x0 is cx0;
+		l.c.clip_y0 is cy0;
+		l.c.clip_x1 is cx1;
+		l.c.clip_y1 is cy1;
+		call Img.Free: image;
+	[end]
+
+	# ---------------------------------------------------------------- text
+
+	[Text: ptr<SvgNode> node: 0; ptr<SvgStyle> s: 0; VgMatrix m;]
+		if Svg.font is 0 return;
+		letter_n is 0;
+		pen_x is 0.0;
+		pen_y is 0.0;
+		gap is true;
+		starts is true;
+		call Letters: node s 0;
+		# each piece moved as its anchor has it
+		int i: 0;
+		while i < letter_n
+			int stop: i + 1;
+			while stop < letter_n
+				ptr<SvgLetter> next_: letters + stop * sizeof SvgLetter;
+				if next_.starts
+					break;
+				;;
+				stop++;
+			;;
+			ptr<SvgLetter> first: letters + i * sizeof SvgLetter;
+			ptr<SvgLetter> last: letters + (stop - 1) * sizeof SvgLetter;
+			f64 wide: last.x + last.wide - first.x;
+			ptr<SvgStyle> fs: first.style;
+			f64 by: 0.0;
+			if fs.anchor is 1
+				by is wide / 2.0;
+			;;
+			elif fs.anchor is 2
+				by is wide;
+			;;
+			while i < stop
+				ptr<SvgLetter> k: letters + i * sizeof SvgLetter;
+				k.x is k.x - by;
+				i++;
+			;;
+		;;
+		f64 b[4];
+		call Nothing: b;
+		VgMatrix none;
+		call none.Identity;
+		call Grow: node none b path 0;
+		ptr<FntOutline> o: (Fnt.NewOutline);
+		if o is 0
+			throw 'out of memory';
+		;;
+		while int j: 0; j < letter_n and left:0 > 0; j++;
+			ptr<SvgLetter> k: letters + j * sizeof SvgLetter;
+			ptr<SvgStyle> ks: k.style;
+			if ks.hidden
+				continue;
+			;;
+			if not (Fnt.Outline: k.face k.glyph o) or o.points is 0
+				continue;
+			;;
+			call glyph_path.Clear;
+			call Glyph: o ks.size / k.face.units_per_em k.x k.y k.turn;
+			call Shape: glyph_path ks m b;
+		;;
+		call Fnt.FreeOutline: o;
+	[end]
+
+	[Letters: ptr<SvgNode> node: 0; ptr<SvgStyle> s: 0; int down: 0;]
+		if down > 32 return;
+		VgScan x;
+		VgScan y;
+		VgScan dx;
+		VgScan dy;
+		VgScan turn;
+		ptr<u8> none: '';
+		call At: x node SvgName.X none;
+		call At: y node SvgName.Y none;
+		call At: dx node SvgName.DX none;
+		call At: dy node SvgName.DY none;
+		call At: turn node SvgName.ROTATE none;
+		f64 turned: 0.0;
+		# (an element's own first place is for its first letter, whichever element that's in)
+		f64 v: 0.0;
+		bln had_x: (x.Number: addr v);
+		if had_x
+			pen_x is (Unit: x v s vw);
+			starts is true;
+		;;
+		bln had_y: (y.Number: addr v);
+		if had_y
+			pen_y is (Unit: y v s vh);
+			starts is true;
+		;;
+		if (dx.Number: addr v)
+			pen_x is pen_x + (Unit: dx v s vw);
+		;;
+		if (dy.Number: addr v)
+			pen_y is pen_y + (Unit: dy v s vh);
+		;;
+		bln fresh: true;
+		ptr<SvgNode> k: node.first;
+		while k is not 0
+			if k.tag is SvgTag.TEXT_NODE
+				ptr<u8> t: k.text;
+				int i: 0;
+				while t:i is not 0 and letter_n < 100000
+					int code: (Utf8.At: t i);
+					i++ (Math.Max: 1 (Utf8.Size: t i));
+					if code is 9 or code is 10 or code is 13
+						if code is not 9 and not s.keep_space
+							# (a line's end, and what it's indented by, is a space as browsers have it)
+							code is ' ';
+						;;
+						code is ' ';
+					;;
+					if code is ' ' and not s.keep_space
+						if gap
+							continue;
+						;;
+						gap is true;
+					;;
+					else
+						gap is false;
+					;;
+					if not fresh
+						if (x.Number: addr v)
+							pen_x is (Unit: x v s vw);
+							starts is true;
+						;;
+						if (y.Number: addr v)
+							pen_y is (Unit: y v s vh);
+							starts is true;
+						;;
+						if (dx.Number: addr v)
+							pen_x is pen_x + (Unit: dx v s vw);
+						;;
+						if (dy.Number: addr v)
+							pen_y is pen_y + (Unit: dy v s vh);
+						;;
+					;;
+					fresh is false;
+					if (turn.Number: addr v)
+						turned is v;
+					;;
+					ptr<FntFace> face: (Svg.font: s.family s.weight s.slanted code);
+					if face is not 0
+						call Letter: face code s turned;
+					;;
+				;;
+			;;
+			elif k.tag is SvgTag.TSPAN or k.tag is SvgTag.A
+				if (Seen: k)
+					# (kept until it's all drawn, so in the document's own memory)
+					ptr<SvgStyle> own: (doc.Take: sizeof SvgStyle) as ptr<SvgStyle>;
+					call Mem.Copy: own s sizeof SvgStyle;
+					call Inherit: own k;
+					call Letters: k own down + 1;
+					fresh is false;
+				;;
+			;;
+			k is k.next;
+		;;
+	[end]
+
+	[At: VgScan scan; ptr<SvgNode> node: 0; int name: 0; ptr<u8> none: 0;]
+		scan.pos is 0;
+		scan.text is (node.Get: name);
+		if scan.text is 0
+			scan.text is none;
+		;;
+	[end]
+
+	# a number of a list's, with the unit that's after it
+	[Unit: VgScan scan; f64 v: 0.0; ptr<SvgStyle> s: 0; f64 whole: 0.0; : f64]
+		ptr<u8> t: scan.text;
+		int from: scan.pos;
+		while t:(scan.pos) is '%' or (t:(scan.pos) >= 'a' and t:(scan.pos) <= 'z')
+			scan.pos++;
+		;;
+		if scan.pos is from return v;
+		str one: '1';
+		while from < scan.pos and one.len < 5
+			one++ t:from as chr;
+			from++;
+		;;
+	[end: v * (SvgVal.Length: one 1.0 s.size whole)]
+
+	[Letter: ptr<FntFace> face: 0; int code: 0; ptr<SvgStyle> s: 0; f64 turned: 0.0;]
+		if letter_n >= letter_room
+			int room: letter_room * 2 + 256;
+			ptr<SvgLetter> more: new SvgLetter[room];
+			if more is 0
+				throw 'out of memory';
+			;;
+			if letters is not 0
+				call Mem.Copy: more letters letter_n * sizeof SvgLetter;
+				free letters;
+			;;
+			letters is more;
+			letter_room is room;
+		;;
+		ptr<SvgLetter> k: letters + letter_n * sizeof SvgLetter;
+		k.face is face;
+		k.glyph is (Fnt.GlyphOf: face code as u32);
+		k.x is pen_x;
+		k.y is pen_y;
+		k.wide is (Fnt.Advance: face k.glyph) * s.size / face.units_per_em;
+		k.turn is turned;
+		k.style is s;
+		k.starts is starts;
+		starts is false;
+		letter_n++;
+		pen_x is pen_x + k.wide + s.spacing;
+	[end]
+
+	# a letter's outline, k times as big, its left end on the line at (x, y), into glyph_path
+	[Glyph: ptr<FntOutline> o: 0; f64 k: 1.0; f64 x: 0.0; f64 y: 0.0; f64 turned: 0.0;]
+		VgMatrix m;
+		call m.Identity;
+		call m.Translate: x y;
+		if turned is not 0.0
+			call m.Rotate: (Vg.Radians: turned);
+		;;
+		call m.Scale: k 0.0 - k;
+		u32 first: 0;
+		while u32 c: 0; c < o.contours; c++;
+			u32 last: o.ends:c;
+			if last < first or last >= o.points return;
+			u32 n: last - first + 1;
+			# where it starts: a point that's on the curve, or halfway between two that aren't
+			u32 from: 0;
+			while from < n and o.on:(first + from) is not 1
+				from++;
+			;;
+			f64 sx: 0.0;
+			f64 sy: 0.0;
+			if from is n
+				from is 0;
+				sx is (o.x:first + o.x:last) / 2.0;
+				sy is (o.y:first + o.y:last) / 2.0;
+				from is n - 1;
+			;;
+			else
+				sx is o.x:(first + from);
+				sy is o.y:(first + from);
+			;;
+			call glyph_path.MoveTo: (m.X: sx sy) (m.Y: sx sy);
+			f64 qx[2];
+			f64 qy[2];
+			int held: 0;
+			bln cubic: false;
+			while u32 i: 1; i <= n; i++;
+				u32 spot: first + (from + i) % n;
+				f64 px: o.x:spot;
+				f64 py: o.y:spot;
+				int on: o.on:spot;
+				bln back: i is n;
+				if back
+					px is sx;
+					py is sy;
+					if on is not 1 and held is 1 and not cubic
+						# (a closed curve of nothing but bends)
+						on is 1;
+					;;
+					on is 1;
+				;;
+				if on is 1
+					if held is 0
+						if not back
+							call glyph_path.LineTo: (m.X: px py) (m.Y: px py);
+						;;
+					;;
+					elif cubic and held is 2
+						call glyph_path.CubicTo: (m.X: qx:0 qy:0) (m.Y: qx:0 qy:0) (m.X: qx:1 qy:1) (m.Y: qx:1 qy:1) (m.X: px py) (m.Y: px py);
+					;;
+					else
+						call glyph_path.QuadTo: (m.X: qx:0 qy:0) (m.Y: qx:0 qy:0) (m.X: px py) (m.Y: px py);
+					;;
+					held is 0;
+					cubic is false;
+					continue;
+				;;
+				if on is 2
+					cubic is true;
+					if held < 2
+						qx:held is px;
+						qy:held is py;
+						held++;
+					;;
+					continue;
+				;;
+				if held is 1
+					f64 mx: (qx:0 + px) / 2.0;
+					f64 my: (qy:0 + py) / 2.0;
+					call glyph_path.QuadTo: (m.X: qx:0 qy:0) (m.Y: qx:0 qy:0) (m.X: mx my) (m.Y: mx my);
+				;;
+				qx:0 is px;
+				qy:0 is py;
+				held is 1;
+			;;
+			call glyph_path.Close;
+			first is last + 1;
+		;;
+	[end]
+
+	# ---------------------------------------------------------------- filters
+
+	# a filter done to what's on the top layer
+	[Filter: ptr<SvgNode> filter: 0; VgMatrix m; ptr<f64> box: 0; bln boxed: false;]
+		ptr<SvgLayer> l: layers:top;
+		ptr<u8> units: (filter.Get: SvgName.FILTER_UNITS);
+		f64 x: 0.0;
+		f64 y: 0.0;
+		f64 fw: 0.0;
+		f64 fh: 0.0;
+		if units is not 0 and (SvgName.Same: units 'userSpaceOnUse')
+			x is (LengthX: filter SvgName.X vw * -0.1);
+			y is (LengthY: filter SvgName.Y vh * -0.1);
+			fw is (LengthX: filter SvgName.WIDTH vw * 1.2);
+			fh is (LengthY: filter SvgName.HEIGHT vh * 1.2);
+		;;
+		elif boxed
+			x is box:0 + (SvgVal.Length: (filter.Get: SvgName.X) -0.1 16.0 1.0) * (box:2 - box:0);
+			y is box:1 + (SvgVal.Length: (filter.Get: SvgName.Y) -0.1 16.0 1.0) * (box:3 - box:1);
+			fw is (SvgVal.Length: (filter.Get: SvgName.WIDTH) 1.2 16.0 1.0) * (box:2 - box:0);
+			fh is (SvgVal.Length: (filter.Get: SvgName.HEIGHT) 1.2 16.0 1.0) * (box:3 - box:1);
+		;;
+		# the region, in pixels
+		f64 b[4];
+		call Nothing: b;
+		call Reach: b m x y;
+		call Reach: b m x + fw y;
+		call Reach: b m x y + fh;
+		call Reach: b m x + fw y + fh;
+		int rx0: (Math.Max: l.c.clip_x0 (Whole: (Float.Floor: b:0 + 0.01)));
+		int ry0: (Math.Max: l.c.clip_y0 (Whole: (Float.Floor: b:1 + 0.01)));
+		int rx1: (Math.Min: l.c.clip_x1 (Whole: (Float.Ceil: b:2 - 0.01)));
+		int ry1: (Math.Min: l.c.clip_y1 (Whole: (Float.Ceil: b:3 - 0.01)));
+		bln shows: fw > 0.0 and fh > 0.0 and rx1 > rx0 and ry1 > ry0;
+		if shows
+			ptr<SvgFx> fx: new SvgFx;
+			if fx is 0
+				throw 'out of memory';
+			;;
+			call Mem.Fill: fx 0 sizeof SvgFx;
+			fx.left is rx0;
+			fx.top is ry0;
+			fx.w is rx1 - rx0;
+			fx.h is ry1 - ry0;
+			call fx.m.Copy: m;
+			fx.sx is (Float.Sqrt: m.a * m.a + m.b * m.b);
+			fx.sy is (Float.Sqrt: m.c * m.c + m.d * m.d);
+			units is (filter.Get: SvgName.PRIMITIVE_UNITS);
+			if units is not 0 and boxed
+				fx.by_box is (SvgName.Same: units 'objectBoundingBox');
+				fx.bx is box:0;
+				fx.by is box:1;
+				fx.bw is box:2 - box:0;
+				fx.bh is box:3 - box:1;
+			;;
+			ptr<SvgNode> k: filter.first;
+			while k is not 0
+				call Pay: (fx.w * fx.h * 12) as u64;
+				k is k.next;
+			;;
+			if call RunFx: fx filter l addr shows throws err
+				str why: err.text;
+				call fx.Done;
+				free fx;
+				throw why;
+			;;
+			call fx.Done;
+			free fx;
+		;;
+		# nothing's left outside it
+		while int py: l.y0; py < l.y1; py++;
+			while int px: l.x0; px < l.x1; px++;
+				if not shows or py < ry0 or py >= ry1 or px < rx0 or px >= rx1
+					l.px:(py * w + px) is 0;
+				;;
+			;;
+		;;
+		call Clean: l;
+		if shows
+			call Touch: l rx0 ry0 rx1 ry1;
+		;;
+	[end]
+
+	[RunFx: ptr<SvgFx> fx: 0; ptr<SvgNode> filter: 0; ptr<SvgLayer> l: 0; ptr<bln> shows: 0;]
+		if left:0 is 0 return;
+		shows:0 is (fx.Run: filter l.px w);
+	[end]
+}

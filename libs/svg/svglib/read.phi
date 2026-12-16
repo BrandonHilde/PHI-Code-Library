@@ -1,0 +1,1031 @@
+# An SVG file read: its XML as a tree of elements, each with the attributes svglib knows, and its CSS (<style>
+# sheets, and style attributes) put in with them, so what an element has is one list, the strongest first.
+#
+#   - XML as drawing programs write it: prefixes (svg:path, xlink:href) are passed over, entities are read,
+#     a DTD's own too (Illustrator's), and what isn't well formed is made the most of.
+#   - CSS selectors of elements, classes, ids and attributes, inside one another or directly so; a rule with
+#     anything else (:hover, @media) is passed over.
+#
+# Everything made is in blocks of the document's own, given back all at once (Svg.Free).
+
+use memory.mem;
+use svglib.names;
+
+struct.SvgAttr
+{
+	int name;                   # SvgName's
+	ptr<u8> value;
+	ptr<SvgAttr> next;
+}
+
+struct.SvgNode
+{
+	int tag;                    # SvgTag's
+	ptr<u8> tag_name;
+	ptr<SvgNode> parent;
+	ptr<SvgNode> first;
+	ptr<SvgNode> last;
+	ptr<SvgNode> next;
+	ptr<SvgAttr> attrs;         # the strongest first
+	ptr<u8> text;               # TEXT_NODE's
+	ptr<u8> id;
+	ptr<u8> classes;
+	ptr<u8> style;
+	ptr<SvgNode> next_id;       # (in the same list of the ids' table)
+	bln busy;                   # it's being drawn, or asked: what leads back to it stops here
+
+	# the value of a name, or 0
+	[Get: int name: 0; : ptr<u8>]
+		ptr<SvgAttr> a: attrs;
+		while a is not 0
+			if a.name is name return a.value;
+			a is a.next;
+		;;
+	[end: 0]
+}
+
+# a rule's selector: its parts, the last the element itself's
+struct.SvgPart
+{
+	ptr<u8> tag;                # 0: any
+	ptr<u8> id;
+	ptr<u8> classes[4];
+	int class_n;
+	int attr;                   # an attribute it must have (0: none), and its value (0: any)
+	ptr<u8> attr_value;
+	bln direct;                 # it's directly in the part before
+	ptr<SvgPart> before;
+}
+
+struct.SvgRule
+{
+	ptr<SvgPart> part;
+	ptr<u8> body;               # its declarations
+	int weight;                 # how strong: ids, classes, elements
+	ptr<SvgRule> next;
+}
+
+phi.SvgRead:Library
+{
+	const int BLOCK: 65536;              # what's made is made in blocks of so many bytes
+	const int BLOCKS: 16384;             # and at most so many of them
+	const u64 MOST: 1024 * 1024 * 1024;  # and so many bytes in all
+}
+
+struct.SvgDoc
+{
+	ptr<u8> chars;              # the file, with a 0 after it
+	int n;
+	int p;
+	ptr<SvgNode> root;          # the outermost svg
+	ptr<ptr<u8>> blocks;        # what's been made, for Free
+	int block_n;
+	ptr<u8> block;
+	u32 left;                   # (of the last)
+	u64 made;
+	ptr<SvgNode> ids[1024];
+	# a DTD's entities
+	ptr<u8> entity[64];
+	ptr<u8> entity_is[64];
+	int entity_n;
+	ptr<SvgRule> rules;         # the weakest first
+	int nodes;
+	# its size in pixels, as it says or as its viewBox has it
+	f64 w;
+	f64 h;
+
+	# so many bytes, all 0
+	[Take: u32 size: 0; : ptr<u8>]
+		size is (size + 7) & 0xFFFFFFF8;
+		if size > left
+			u32 room: SvgRead.BLOCK;
+			if size > room / 4
+				room is size;
+			;;
+			if made + room > SvgRead.MOST or block_n >= SvgRead.BLOCKS
+				throw 'it needs too much memory';
+			;;
+			ptr<u8> b: new u8[room];
+			if b is 0
+				throw 'out of memory';
+			;;
+			call Mem.Fill: b 0 room;
+			blocks:block_n is b;
+			block_n++;
+			made++ room;
+			if room is size return b;           # (a block of its own; the last still has its room)
+			block is b;
+			left is room;
+		;;
+		ptr<u8> spot: block;
+		block is block + size;
+		left-- size;
+	[end: spot]
+
+	# ---------------------------------------------------------------- XML
+
+	[Read]
+		ptr<SvgNode> here: 0;
+		p is 0;
+		if n >= 3 and chars:0 is 0xEF and chars:1 is 0xBB and chars:2 is 0xBF
+			p is 3;
+		;;
+		if n >= 2 and ((chars:0 is 0xFF and chars:1 is 0xFE) or (chars:0 is 0xFE and chars:1 is 0xFF))
+			throw 'SVG in UTF-16, which svglib doesn't read';
+		;;
+		int deep: 0;
+		while p < n
+			if chars:p is not '<'
+				int from: p;
+				while p < n and chars:p is not '<'
+					p++;
+				;;
+				if here is not 0
+					call AddText: here from p false;
+				;;
+				continue;
+			;;
+			if (Here: '<!--')
+				call Past: '-->';
+				continue;
+			;;
+			if (Here: '<![CDATA[')
+				int from: p + 9;
+				call Past: ']]>';
+				int to: p - 3;
+				if to < from
+					to is n;
+				;;
+				if here is not 0
+					call AddText: here from to true;
+				;;
+				continue;
+			;;
+			if (Here: '<?')
+				call Past: '?>';
+				continue;
+			;;
+			if (Here: '<!')
+				call Dtd;
+				continue;
+			;;
+			if (Here: '</')
+				p++ 2;
+				ptr<u8> name: (Name);
+				call Past: '>';
+				# (to the nearest of that name: one that's missing its end ends with what it's in)
+				ptr<SvgNode> k: here;
+				while k is not 0 and not (SvgName.Same: k.tag_name name)
+					k is k.parent;
+				;;
+				if k is not 0
+					here is k.parent;
+					if here is 0 return;                    # (the whole drawing's end)
+				;;
+				continue;
+			;;
+			p++;
+			if not (Letter: chars:p)
+				continue;
+			;;
+			ptr<SvgNode> node: (Take: sizeof SvgNode) as ptr<SvgNode>;
+			nodes++;
+			node.tag_name is (Name);
+			node.tag is (SvgTag.Of: node.tag_name);
+			node.parent is here;
+			bln closed: (Attributes: node);
+			if root is 0
+				if node.tag is not SvgTag.SVG
+					throw 'not an SVG: its first element is ' node.tag_name;
+				;;
+				root is node;
+			;;
+			elif here is not 0
+				call Add: here node;
+			;;
+			if closed
+				if node is root return;
+				continue;
+			;;
+			here is node;
+			deep is 0;
+			ptr<SvgNode> up: here;
+			while up is not 0
+				deep++;
+				up is up.parent;
+				if deep > 512
+					throw 'elements more than 512 deep';
+				;;
+			;;
+		;;
+		if root is 0
+			throw 'not an SVG: no element in it';
+		;;
+	[end]
+
+	[Add: ptr<SvgNode> to: 0; ptr<SvgNode> node: 0;]
+		if to.last is 0
+			to.first is node;
+		;;
+		else
+			ptr<SvgNode> last: to.last;
+			last.next is node;
+		;;
+		to.last is node;
+	[end]
+
+	[AddText: ptr<SvgNode> to: 0; int from: 0; int stop: 0; bln raw: false;]
+		# (only where it means something)
+		if to.tag is not SvgTag.TEXT and to.tag is not SvgTag.TSPAN and to.tag is not SvgTag.STYLE and to.tag is not SvgTag.A and to.tag is not SvgTag.TEXT_PATH return;
+		ptr<SvgNode> node: (Take: sizeof SvgNode) as ptr<SvgNode>;
+		node.tag is SvgTag.TEXT_NODE;
+		node.parent is to;
+		node.text is (Value: from stop raw);
+		call Add: to node;
+	[end]
+
+	[Here: ptr<u8> text: 0; : bln]
+		int i: 0;
+		while text:i is not 0
+			if p + i >= n or chars:(p + i) is not text:i return false;
+			i++;
+		;;
+	[end: true]
+
+	# on past the next of this, or to the end
+	[Past: ptr<u8> text: 0;]
+		while p < n
+			if (Here: text)
+				while text:0 is not 0
+					p++;
+					text is text + 1;
+				;;
+				return;
+			;;
+			p++;
+		;;
+	[end]
+
+	[Space]
+		while p < n and chars:p <= ' '
+			p++;
+		;;
+	[end]
+
+	[Letter: int c: 0; : bln]
+	[end: (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or c is '_' or c >= 128]
+
+	# a name, without its prefix
+	[Name: : ptr<u8>]
+		int from: p;
+		while p < n and ((Letter: chars:p) or (chars:p >= '0' and chars:p <= '9') or chars:p is '-' or chars:p is '.' or chars:p is ':')
+			if chars:p is ':'
+				from is p + 1;
+			;;
+			p++;
+		;;
+	[end: (Copy: from p)]
+
+	[Copy: int from: 0; int stop: 0; : ptr<u8>]
+		ptr<u8> to: (Take: (stop - from + 1) as u32);
+		if stop > from
+			call Mem.Copy: to chars + from stop - from;
+		;;
+	[end: to]
+
+	# an element's attributes: true if it ends with them
+	[Attributes: ptr<SvgNode> node: 0; : bln]
+		ptr<SvgAttr> last: 0;
+		while true
+			call Space;
+			if p >= n return true;
+			if chars:p is '>'
+				p++;
+				return false;
+			;;
+			if chars:p is '/' and p + 1 < n and chars:(p + 1) is '>'
+				p++ 2;
+				return true;
+			;;
+			if not (Letter: chars:p)
+				p++;
+				continue;
+			;;
+			bln spaced: chars:p is 'x' and chars:(p + 1) is 'm' and chars:(p + 2) is 'l' and chars:(p + 3) is 'n';
+			ptr<u8> name: (Name);
+			call Space;
+			if p >= n or chars:p is not '='
+				continue;
+			;;
+			p++;
+			call Space;
+			if p >= n return true;
+			int quote: chars:p;
+			int from: p + 1;
+			if quote is '"' or quote is 39
+				p++;
+				while p < n and chars:p is not quote
+					p++;
+				;;
+			;;
+			else
+				from is p;
+				while p < n and chars:p > ' ' and chars:p is not '>'
+					p++;
+				;;
+			;;
+			int stop: p;
+			if quote is '"' or quote is 39
+				p++;
+			;;
+			if spaced
+				continue;                               # (a namespace)
+			;;
+			if (SvgName.Same: name 'id')
+				node.id is (Value: from stop false);
+				continue;
+			;;
+			if (SvgName.Same: name 'class')
+				node.classes is (Value: from stop false);
+				continue;
+			;;
+			if (SvgName.Same: name 'style')
+				node.style is (Value: from stop false);
+				continue;
+			;;
+			int which: (SvgName.Of: name);
+			if which is SvgName.OTHER
+				continue;
+			;;
+			ptr<SvgAttr> a: (Take: sizeof SvgAttr) as ptr<SvgAttr>;
+			a.name is which;
+			a.value is (Value: from stop false);
+			if last is 0
+				node.attrs is a;
+			;;
+			else
+				last.next is a;
+			;;
+			last is a;
+		;;
+	[end: true]
+
+	# text with its entities read (unless it's raw)
+	[Value: int from: 0; int stop: 0; bln raw: false; : ptr<u8>]
+		int size: stop - from;
+		bln any: false;
+		while int i: from; i < stop and not raw; i++;
+			if chars:i is '&'
+				any is true;
+				if entity_n > 0
+					int e: (EntityAt: i + 1 stop);
+					if e >= 0
+						int k: 0;
+						ptr<u8> text: entity_is:e;
+						while text:k is not 0
+							k++;
+						;;
+						size++ k;
+					;;
+				;;
+			;;
+		;;
+		if not any return (Copy: from stop);
+		if size > 64 * 1024 * 1024
+			throw 'entities that come to too much';
+		;;
+		ptr<u8> to: (Take: (size + 1) as u32);
+		int put: 0;
+		int i: from;
+		while i < stop
+			if chars:i is not '&'
+				to:put is chars:i;
+				put++;
+				i++;
+				continue;
+			;;
+			int close: i + 1;
+			while close < stop and chars:close is not ';' and close - i < 64
+				close++;
+			;;
+			if close >= stop or chars:close is not ';'
+				to:put is '&';
+				put++;
+				i++;
+				continue;
+			;;
+			int code: 0;
+			int c1: chars:(i + 1);
+			if c1 is '#'
+				int k: i + 2;
+				if k < close and (chars:k is 'x' or chars:k is 'X')
+					k++;
+					while k < close and code < 0x110000
+						int v: (Hex: chars:k);
+						if v < 0
+							break;
+						;;
+						code is code * 16 + v;
+						k++;
+					;;
+				;;
+				else
+					while k < close and chars:k >= '0' and chars:k <= '9' and code < 0x110000
+						code is code * 10 + (chars:k - '0');
+						k++;
+					;;
+				;;
+			;;
+			elif (Is: i + 1 close 'lt')
+				code is '<';
+			;;
+			elif (Is: i + 1 close 'gt')
+				code is '>';
+			;;
+			elif (Is: i + 1 close 'amp')
+				code is '&';
+			;;
+			elif (Is: i + 1 close 'quot')
+				code is '"';
+			;;
+			elif (Is: i + 1 close 'apos')
+				code is 39;
+			;;
+			elif (Is: i + 1 close 'nbsp')
+				code is 160;
+			;;
+			else
+				int e: (EntityAt: i + 1 stop);
+				if e >= 0
+					ptr<u8> text: entity_is:e;
+					while text:0 is not 0
+						to:put is text:0;
+						put++;
+						text is text + 1;
+					;;
+				;;
+			;;
+			# (a number's never longer as UTF-8 than it's written)
+			if code > 0 and code < 0x110000
+				if code < 0x80
+					to:put is code as u8;
+					put++;
+				;;
+				elif code < 0x800
+					to:put is (0xC0 | (code >> 6)) as u8;
+					to:(put + 1) is (0x80 | (code & 63)) as u8;
+					put++ 2;
+				;;
+				elif code < 0x10000
+					to:put is (0xE0 | (code >> 12)) as u8;
+					to:(put + 1) is (0x80 | ((code >> 6) & 63)) as u8;
+					to:(put + 2) is (0x80 | (code & 63)) as u8;
+					put++ 3;
+				;;
+				else
+					to:put is (0xF0 | (code >> 18)) as u8;
+					to:(put + 1) is (0x80 | ((code >> 12) & 63)) as u8;
+					to:(put + 2) is (0x80 | ((code >> 6) & 63)) as u8;
+					to:(put + 3) is (0x80 | (code & 63)) as u8;
+					put++ 4;
+				;;
+			;;
+			i is close + 1;
+		;;
+	[end: to]
+
+	[Is: int from: 0; int stop: 0; ptr<u8> text: 0; : bln]
+		int i: 0;
+		while from + i < stop
+			if text:i is not chars:(from + i) return false;
+			i++;
+		;;
+	[end: text:i is 0]
+
+	[Hex: int c: 0; : int]
+		if c >= '0' and c <= '9' return c - '0';
+		if c >= 'a' and c <= 'f' return c - 'a' + 10;
+		if c >= 'A' and c <= 'F' return c - 'A' + 10;
+	[end: -1]
+
+	# which of the DTD's entities begins at i, or -1
+	[EntityAt: int i: 0; int stop: 0; : int]
+		while int e: 0; e < entity_n; e++;
+			ptr<u8> name: entity:e;
+			int k: 0;
+			while name:k is not 0 and i + k < stop and chars:(i + k) is name:k
+				k++;
+			;;
+			if name:k is 0 and i + k < stop and chars:(i + k) is ';' return e;
+		;;
+	[end: -1]
+
+	# <!DOCTYPE ... [ <!ENTITY name "value"> ... ]>
+	[Dtd]
+		bln inside: false;
+		while p < n
+			int c: chars:p;
+			if c is '['
+				inside is true;
+			;;
+			if c is ']'
+				inside is false;
+			;;
+			if c is '>' and not inside
+				p++;
+				return;
+			;;
+			if c is '"' or c is 39
+				p++;
+				while p < n and chars:p is not c
+					p++;
+				;;
+			;;
+			if inside and (Here: '<!--')
+				call Past: '-->';
+				continue;
+			;;
+			if inside and (Here: '<!ENTITY')
+				p++ 8;
+				call Space;
+				if p < n and (Letter: chars:p)
+					ptr<u8> name: (Name);
+					call Space;
+					if p < n and (chars:p is '"' or chars:p is 39)
+						int quote: chars:p;
+						int from: p + 1;
+						p++;
+						while p < n and chars:p is not quote
+							p++;
+						;;
+						if entity_n < 64 and name:0 is not 0
+							entity:entity_n is name;
+							entity_is:entity_n is (Copy: from p);
+							entity_n++;
+						;;
+					;;
+				;;
+			;;
+			p++;
+		;;
+	[end]
+
+	# ---------------------------------------------------------------- ids
+
+	[Index: ptr<SvgNode> node: 0;]
+		while node is not 0
+			if node.id is not 0
+				# (of two with one id, the first has it)
+				if (Find: node.id (-1)) is 0
+					int k: (Hash: node.id (-1));
+					node.next_id is ids:k;
+					ids:k is node;
+				;;
+			;;
+			if node.first is not 0
+				call Index: node.first;
+			;;
+			node is node.next;
+		;;
+	[end]
+
+	[Hash: ptr<u8> id: 0; int n: -1; : int]
+		u32 v: 5381;
+		int i: 0;
+		while id:i is not 0 and i is not n
+			v is v * 33 + id:i;
+			i++;
+		;;
+	[end: (v & 1023) as int]
+
+	# the element with an id (its first n letters, or all), or 0
+	[Find: ptr<u8> id: 0; int n: -1; : ptr<SvgNode>]
+		ptr<SvgNode> k: ids:(Hash: id n);
+		while k is not 0
+			ptr<u8> t: k.id;
+			int i: 0;
+			while i is not n and t:i is not 0 and t:i is id:i
+				i++;
+			;;
+			if t:i is 0 and (i is n or (n < 0 and id:i is 0)) return k;
+			k is k.next_id;
+		;;
+	[end: 0]
+
+	# what '#id' or 'url(#id)' names, or 0
+	[Named: ptr<u8> text: 0; : ptr<SvgNode>]
+		if text is 0 return 0;
+		int i: 0;
+		while text:i is ' '
+			i++;
+		;;
+		bln url: text:i is 'u' and text:(i + 1) is 'r' and text:(i + 2) is 'l' and text:(i + 3) is '(';
+		if url
+			i++ 4;
+			while text:i is ' ' or text:i is '"' or text:i is 39
+				i++;
+			;;
+		;;
+		if text:i is not '#' return 0;
+		i++;
+		int len: 0;
+		while text:(i + len) is not 0 and not (url and (text:(i + len) is ')' or text:(i + len) is '"' or text:(i + len) is 39))
+			len++;
+		;;
+	[end: (Find: text + i len)]
+
+	# ---------------------------------------------------------------- CSS
+
+	[Styles]
+		call Sheets: root;
+		call Apply: root;
+	[end]
+
+	[Sheets: ptr<SvgNode> node: 0;]
+		while node is not 0
+			if node.tag is SvgTag.STYLE
+				ptr<SvgNode> t: node.first;
+				while t is not 0
+					if t.text is not 0
+						call Sheet: t.text;
+					;;
+					t is t.next;
+				;;
+			;;
+			elif node.first is not 0
+				call Sheets: node.first;
+			;;
+			node is node.next;
+		;;
+	[end]
+
+	# i, past spaces and comments
+	[CssSpace: ptr<u8> t: 0; int i: 0; : int]
+		while true
+			if t:i is not 0 and t:i <= ' '
+				i++;
+				continue;
+			;;
+			if t:i is '/' and t:(i + 1) is '*'
+				i++ 2;
+				while t:i is not 0 and not (t:i is '*' and t:(i + 1) is '/')
+					i++;
+				;;
+				if t:i is not 0
+					i++ 2;
+				;;
+				continue;
+			;;
+			if t:i is '<' and t:(i + 1) is '!' and t:(i + 2) is '-' and t:(i + 3) is '-'
+				i++ 4;
+				continue;
+			;;
+			if t:i is '-' and t:(i + 1) is '-' and t:(i + 2) is '>'
+				i++ 3;
+				continue;
+			;;
+			return i;
+		;;
+	[end: i]
+
+	[Sheet: ptr<u8> t: 0;]
+		int i: 0;
+		while true
+			i is (CssSpace: t i);
+			if t:i is 0 return;
+			if t:i is '}'
+				i++;
+				continue;
+			;;
+			if t:i is '@'
+				# (passed over: to its ; or the end of its block)
+				int deep: 0;
+				while t:i is not 0
+					if t:i is ';' and deep is 0
+						i++;
+						break;
+					;;
+					if t:i is '{'
+						deep++;
+					;;
+					if t:i is '}'
+						deep--;
+						if deep <= 0
+							i++;
+							break;
+						;;
+					;;
+					i++;
+				;;
+				continue;
+			;;
+			int from: i;
+			while t:i is not 0 and t:i is not '{'
+				i++;
+			;;
+			if t:i is 0 return;
+			int brace: i;
+			i++;
+			int body: i;
+			while t:i is not 0 and t:i is not '}'
+				i++;
+			;;
+			ptr<u8> text: (Take: (i - body + 1) as u32);
+			if i > body
+				call Mem.Copy: text t + body i - body;
+			;;
+			if t:i is not 0
+				i++;
+			;;
+			# each selector, between commas
+			while from < brace
+				int stop: from;
+				while stop < brace and t:stop is not ','
+					stop++;
+				;;
+				call Selector: t from stop text;
+				from is stop + 1;
+			;;
+		;;
+	[end]
+
+	[CssName: ptr<u8> t: 0; int i: 0; int stop: 0; : int]
+		while i < stop and ((Letter: t:i) or (t:i >= '0' and t:i <= '9') or t:i is '-' or t:i is 92)
+			i++;
+		;;
+	[end: i]
+
+	[CssCopy: ptr<u8> t: 0; int from: 0; int stop: 0; : ptr<u8>]
+		ptr<u8> to: (Take: (stop - from + 1) as u32);
+		int put: 0;
+		while from < stop
+			if t:from is not 92
+				to:put is t:from;
+				put++;
+			;;
+			from++;
+		;;
+	[end: to]
+
+	[Selector: ptr<u8> t: 0; int i: 0; int stop: 0; ptr<u8> body: 0;]
+		ptr<SvgPart> part: 0;
+		int weight: 0;
+		bln direct: false;
+		while true
+			i is (CssSpace: t i);
+			if i >= stop
+				break;
+			;;
+			if t:i is '>'
+				if part is 0 return;
+				direct is true;
+				i++;
+				continue;
+			;;
+			ptr<SvgPart> k: (Take: sizeof SvgPart) as ptr<SvgPart>;
+			k.before is part;
+			k.direct is direct;
+			direct is false;
+			bln some: false;
+			while i < stop and t:i > ' ' and t:i is not '>'
+				some is true;
+				int c: t:i;
+				if c is '*'
+					i++;
+				;;
+				elif c is '.' or c is '#'
+					int e: (CssName: t i + 1 stop);
+					if e is i + 1 return;
+					ptr<u8> name: (CssCopy: t i + 1 e);
+					if c is '#'
+						k.id is name;
+						weight++ 10000;
+					;;
+					else
+						if k.class_n >= 4 return;
+						k.classes:(k.class_n) is name;
+						k.class_n++;
+						weight++ 100;
+					;;
+					i is e;
+				;;
+				elif c is '['
+					int e: (CssName: t i + 1 stop);
+					k.attr is (SvgName.Of: (CssCopy: t i + 1 e));
+					if k.attr is 0 return;
+					if t:e is '='
+						e++;
+						int quote: t:e;
+						if quote is not '"' and quote is not 39 return;
+						int from: e + 1;
+						e++;
+						while e < stop and t:e is not quote
+							e++;
+						;;
+						k.attr_value is (CssCopy: t from e);
+						e++;
+					;;
+					if e >= stop or t:e is not ']' return;
+					weight++ 100;
+					i is e + 1;
+				;;
+				elif (Letter: c)
+					int e: (CssName: t i stop);
+					k.tag is (CssCopy: t i e);
+					weight++;
+					i is e;
+					if t:i is '|' return;
+				;;
+				elif c is ':' and t:(i + 1) is 'r' and t:(i + 2) is 'o' and t:(i + 3) is 'o' and t:(i + 4) is 't'
+					k.tag is 'svg';
+					weight++ 100;
+					i++ 5;
+				;;
+				else
+					return;                             # (something svglib doesn't know)
+				;;
+			;;
+			if not some return;
+			part is k;
+		;;
+		if part is 0 return;
+		ptr<SvgRule> rule: (Take: sizeof SvgRule) as ptr<SvgRule>;
+		rule.part is part;
+		rule.body is body;
+		rule.weight is weight;
+		# after all that are no stronger
+		if rules is 0 or rules.weight > weight
+			rule.next is rules;
+			rules is rule;
+			return;
+		;;
+		ptr<SvgRule> spot: rules;
+		while spot.next is not 0
+			ptr<SvgRule> next_: spot.next;
+			if next_.weight > weight
+				break;
+			;;
+			spot is next_;
+		;;
+		rule.next is spot.next;
+		spot.next is rule;
+	[end]
+
+	# every element's declarations put before its attributes
+	[Apply: ptr<SvgNode> node: 0;]
+		while node is not 0
+			if node.tag is not SvgTag.TEXT_NODE
+				bln urgent: false;
+				ptr<SvgRule> r: rules;
+				while r is not 0
+					if (Fits: r.part node)
+						if (Declare: node r.body false)
+							urgent is true;
+						;;
+					;;
+					r is r.next;
+				;;
+				if node.style is not 0
+					bln own: (Declare: node node.style false);
+				;;
+				if urgent
+					# (what's !important is put in again, over the rest)
+					r is rules;
+					while r is not 0
+						if (Fits: r.part node)
+							bln again: (Declare: node r.body true);
+						;;
+						r is r.next;
+					;;
+				;;
+				if node.first is not 0
+					call Apply: node.first;
+				;;
+			;;
+			node is node.next;
+		;;
+	[end]
+
+	[Fits: ptr<SvgPart> part: 0; ptr<SvgNode> node: 0; : bln]
+		if not (FitsOne: part node) return false;
+		ptr<SvgPart> k: part.before;
+		if k is 0 return true;
+		ptr<SvgNode> up: node.parent;
+		while up is not 0
+			if (Fits: k up) return true;
+			if part.direct return false;
+			up is up.parent;
+		;;
+	[end: false]
+
+	[FitsOne: ptr<SvgPart> part: 0; ptr<SvgNode> node: 0; : bln]
+		if part.tag is not 0 and not (SvgName.Same: part.tag node.tag_name) return false;
+		if part.id is not 0
+			if node.id is 0 return false;
+			if not (SvgName.Same: part.id node.id) return false;
+		;;
+		while int i: 0; i < part.class_n; i++;
+			if not (HasClass: node.classes part.classes:i) return false;
+		;;
+		if part.attr is not 0
+			ptr<u8> v: (node.Get: part.attr);
+			if v is 0 return false;
+			if part.attr_value is not 0 and not (SvgName.Same: v part.attr_value) return false;
+		;;
+	[end: true]
+
+	[HasClass: ptr<u8> all: 0; ptr<u8> one: 0; : bln]
+		if all is 0 return false;
+		int i: 0;
+		while all:i is not 0
+			while all:i is not 0 and all:i <= ' '
+				i++;
+			;;
+			int k: 0;
+			while one:k is not 0 and all:(i + k) is one:k
+				k++;
+			;;
+			if one:k is 0 and all:(i + k) <= ' ' return true;
+			while all:i > ' '
+				i++;
+			;;
+		;;
+	[end: false]
+
+	# 'name: value; ...' into an element's list, before what's there; only what's !important if that's asked for.
+	# True if anything in it is.
+	[Declare: ptr<SvgNode> node: 0; ptr<u8> t: 0; bln only_urgent: false; : bln]
+		bln any: false;
+		int i: 0;
+		while true
+			i is (CssSpace: t i);
+			if t:i is 0 return any;
+			if t:i is ';'
+				i++;
+				continue;
+			;;
+			int from: i;
+			while t:i is not 0 and t:i is not ':' and t:i is not ';'
+				i++;
+			;;
+			if t:i is not ':'
+				continue;
+			;;
+			int stop: i;
+			while stop > from and t:(stop - 1) <= ' '
+				stop--;
+			;;
+			int which: (SvgName.Of: (CssCopy: t from stop));
+			i is (CssSpace: t i + 1);
+			from is i;
+			int quote: 0;
+			int deep: 0;
+			while t:i is not 0 and (t:i is not ';' or quote is not 0 or deep > 0)
+				if quote is not 0
+					if t:i is quote
+						quote is 0;
+					;;
+				;;
+				elif t:i is '"' or t:i is 39
+					quote is t:i;
+				;;
+				elif t:i is '('
+					deep++;
+				;;
+				elif t:i is ')'
+					deep--;
+				;;
+				i++;
+			;;
+			stop is i;
+			while stop > from and t:(stop - 1) <= ' '
+				stop--;
+			;;
+			bln urgent: false;
+			int bang: stop - 1;
+			while bang > from and t:bang is not '!'
+				bang--;
+			;;
+			if bang > from and stop - bang >= 10
+				int w: (CssSpace: t bang + 1);
+				if t:w is 'i' and t:(w + 1) is 'm' and t:(w + 2) is 'p'
+					urgent is true;
+					any is true;
+					stop is bang;
+					while stop > from and t:(stop - 1) <= ' '
+						stop--;
+					;;
+				;;
+			;;
+			if which is SvgName.OTHER or stop <= from or (only_urgent and not urgent)
+				continue;
+			;;
+			ptr<SvgAttr> a: (Take: sizeof SvgAttr) as ptr<SvgAttr>;
+			a.name is which;
+			a.value is (Take: (stop - from + 1) as u32);
+			call Mem.Copy: a.value t + from stop - from;
+			a.next is node.attrs;
+			node.attrs is a;
+		;;
+	[end: any]
+}

@@ -1,0 +1,342 @@
+# What SVG's attributes say: numbers and lengths, colors, transforms.
+
+use user.math;
+use vectorlib;
+use svglib.names;
+
+phi.SvgVal:Library
+{
+	# a number from the start of text, and where it ends (past, if it's asked for): other if there's none
+	[Number: ptr<u8> text: 0; f64 other: 0.0; ptr<int> past: 0; : f64]
+		if text is 0 return other;
+		VgScan s;
+		s.text is text;
+		s.pos is 0;
+		f64 v: 0.0;
+		if not (s.Number: addr v) return other;
+		if past is not 0
+			past:0 is s.pos;
+		;;
+	[end: v]
+
+	# 0 to 1, or a percentage of it
+	[Part: ptr<u8> text: 0; f64 other: 1.0; : f64]
+		int i: 0;
+		f64 v: (Number: text other addr i);
+		if text is not 0 and i > 0 and text:i is '%'
+			v is v / 100.0;
+		;;
+		if v < 0.0 return 0.0;
+		if v > 1.0 return 1.0;
+	[end: v]
+
+	# a length in pixels: font is the font's size, and whole what a percentage is of
+	[Length: ptr<u8> text: 0; f64 other: 0.0; f64 font: 16.0; f64 whole: 0.0; : f64]
+		int i: 0;
+		f64 v: (Number: text other addr i);
+		if text is 0 or i is 0 return v;
+		int a: text:i;
+		if a is 0 return v;
+		int b: text:(i + 1);
+		if a is '%' return v * whole / 100.0;
+		if a is 'p' and b is 't' return v * 4.0 / 3.0;
+		if a is 'p' and b is 'c' return v * 16.0;
+		if a is 'm' and b is 'm' return v * 96.0 / 25.4;
+		if a is 'c' and b is 'm' return v * 96.0 / 2.54;
+		if a is 'i' and b is 'n' return v * 96.0;
+		if a is 'e' and b is 'm' return v * font;
+		if a is 'e' and b is 'x' return v * font * 0.5;
+		if a is 'r' and b is 'e' return v * 16.0;
+	[end: v]
+
+	[Hex: int c: 0; : int]
+		if c >= '0' and c <= '9' return c - '0';
+		if c >= 'a' and c <= 'f' return c - 'a' + 10;
+		if c >= 'A' and c <= 'F' return c - 'A' + 10;
+	[end: -1]
+
+	[Byte: f64 v: 0.0; : u32]
+		if v <= 0.0 return 0;
+		if v >= 255.0 return 255;
+	[end: (v + 0.5) as u32]
+
+	# a color into result: false if it isn't one
+	[Color: ptr<u8> t: 0; ptr<u32> result: 0; : bln]
+		if t is 0 return false;
+		while t:0 is not 0 and t:0 <= ' '
+			t is t + 1;
+		;;
+		if t:0 is '#'
+			int v[8];
+			int n: 0;
+			while n < 8 and (Hex: t:(n + 1)) >= 0
+				v:n is (Hex: t:(n + 1));
+				n++;
+			;;
+			u32 c: 0;
+			if n is 3 or n is 4
+				c is 0xFF000000 | ((v:0 * 17) << 16) as u32 | ((v:1 * 17) << 8) as u32 | (v:2 * 17) as u32;
+				if n is 4
+					c is (c & 0xFFFFFF) | ((v:3 * 17) as u32 << 24);
+				;;
+			;;
+			elif n >= 6
+				c is 0xFF000000 | ((v:0 * 16 + v:1) << 16) as u32 | ((v:2 * 16 + v:3) << 8) as u32 | (v:4 * 16 + v:5) as u32;
+				if n is 8
+					c is (c & 0xFFFFFF) | ((v:6 * 16 + v:7) as u32 << 24);
+				;;
+			;;
+			else
+				return false;
+			;;
+			result:0 is c;
+			return true;
+		;;
+		u32 l0: t:0 | 32;
+		if (l0 is 'r' and (t:1 | 32) is 'g' and (t:2 | 32) is 'b') or (l0 is 'h' and (t:1 | 32) is 's' and (t:2 | 32) is 'l')
+			int i: 3;
+			if (t:i | 32) is 'a'
+				i++;
+			;;
+			while t:i is ' '
+				i++;
+			;;
+			if t:i is not '(' return false;
+			i++;
+			f64 v[4];
+			bln hundred[4];
+			v:3 is 1.0;
+			int n: 0;
+			while n < 4
+				while t:i is ' ' or t:i is ',' or t:i is '/' or t:i is 9 or t:i is 10
+					i++;
+				;;
+				int e: 0;
+				v:n is (Number: t + i 0.0 addr e);
+				if e is 0
+					if n < 3 return false;
+					v:3 is 1.0;
+					break;
+				;;
+				i++ e;
+				hundred:n is (t:i is '%');
+				if hundred:n
+					i++;
+				;;
+				if t:i is 'd' and t:(i + 1) is 'e' and t:(i + 2) is 'g'
+					i++ 3;
+				;;
+				n++;
+			;;
+			if n is 4 and hundred:3
+				v:3 is v:3 / 100.0;
+			;;
+			u32 c: (Byte: v:3 * 255.0) << 24;
+			if l0 is 'r'
+				while int k: 0; k < 3; k++;
+					if hundred:k
+						v:k is v:k * 2.55;
+					;;
+					c is c | ((Byte: v:k) << ((2 - k) * 8));
+				;;
+			;;
+			else
+				f64 hue: v:0 - 360.0 * (Float.Floor: v:0 / 360.0);
+				f64 sat: (Vg.Max: 0.0 (Vg.Min: 1.0 v:1 / 100.0));
+				f64 light: (Vg.Max: 0.0 (Vg.Min: 1.0 v:2 / 100.0));
+				f64 reach: sat * (Vg.Min: light 1.0 - light);
+				while int k: 0; k < 3; k++;
+					# (CSS Color 4's: f(0), f(8) and f(4))
+					f64 spot: hue / 30.0;
+					if k is 1
+						spot++ 8.0;
+					;;
+					if k is 2
+						spot++ 4.0;
+					;;
+					spot is spot - 12.0 * (Float.Floor: spot / 12.0);
+					f64 d: (Vg.Max: -1.0 (Vg.Min: 1.0 (Vg.Min: spot - 3.0 9.0 - spot)));
+					c is c | ((Byte: (light - reach * d) * 255.0) << ((2 - k) * 8));
+				;;
+			;;
+			result:0 is c;
+			return true;
+		;;
+		str word: '';
+		int i: 0;
+		while t:i > ' ' and i < 24
+			u8 c: t:i;
+			if c >= 'A' and c <= 'Z'
+				c is (c + 32) as u8;
+			;;
+			word++ c as chr;
+			i++;
+		;;
+		if word is 'transparent'
+			result:0 is 0;
+			return true;
+		;;
+		while int k: 0; k < SvgName.colors.len; k++;
+			if SvgName.colors:k:0 is word:0 and (SvgName.Same: word SvgName.colors:k)
+				result:0 is SvgName.color_values:k;
+				return true;
+			;;
+		;;
+	[end: false]
+
+	# 'translate(1 2) rotate(45)...' after what m has; false if something in it isn't right
+	[Transform: ptr<u8> t: 0; VgMatrix m; : bln]
+		if t is 0 return true;
+		VgScan s;
+		s.text is t;
+		s.pos is 0;
+		while true
+			call s.Space;
+			int c: t:(s.pos);
+			if c is 0 or c is ';' return true;
+			int name: s.pos;
+			while t:(s.pos) is not 0 and t:(s.pos) is not '('
+				s.pos++;
+			;;
+			if t:(s.pos) is 0 return (SvgName.Same: t + name 'none');
+			s.pos++;
+			f64 v[6];
+			int n: 0;
+			while int k: 0; k < 6; k++;
+				v:k is 0.0;
+			;;
+			while n < 6
+				if not (s.Number: addr v:n)
+					break;
+				;;
+				# (CSS's units)
+				int u: t:(s.pos);
+				if u is 'p' or u is 'd'
+					while t:(s.pos) >= 'a' and t:(s.pos) <= 'z'
+						s.pos++;
+					;;
+				;;
+				n++;
+			;;
+			call s.Space;
+			if t:(s.pos) is not ')' or n is 0 return false;
+			s.pos++;
+			VgMatrix one;
+			call one.Identity;
+			int a: t:name;
+			int b: t:(name + 1);
+			if a is 'm'
+				if n is not 6 return false;
+				call one.Set: v:0 v:1 v:2 v:3 v:4 v:5;
+			;;
+			elif a is 't'
+				# (translate, translateX, translateY)
+				if t:(name + 9) is 'Y'
+					v:1 is v:0;
+					v:0 is 0.0;
+				;;
+				call one.Translate: v:0 v:1;
+			;;
+			elif a is 's' and b is 'c'
+				if n is 1
+					v:1 is v:0;
+				;;
+				if t:(name + 5) is 'X'
+					v:1 is 1.0;
+				;;
+				if t:(name + 5) is 'Y'
+					v:0 is 1.0;
+				;;
+				call one.Scale: v:0 v:1;
+			;;
+			elif a is 'r'
+				if n >= 3
+					call one.Translate: v:1 v:2;
+				;;
+				call one.Rotate: (Vg.Radians: v:0);
+				if n >= 3
+					call one.Translate: 0.0 - v:1 0.0 - v:2;
+				;;
+			;;
+			elif a is 's' and b is 'k'
+				if t:(name + 4) is 'X'
+					call one.Set: 1.0 0.0 (Vg.Tan: (Vg.Radians: v:0)) 1.0 0.0 0.0;
+				;;
+				else
+					call one.Set: 1.0 (Vg.Tan: (Vg.Radians: v:0)) 0.0 1.0 0.0 0.0;
+				;;
+			;;
+			else
+				return false;
+			;;
+			call m.Multiply: one;
+		;;
+	[end: true]
+
+	# How a viewBox goes in a box w by h, as preserveAspectRatio has it: after what m has. False if it's of no size.
+	[Fit: f64 vx: 0.0; f64 vy: 0.0; f64 vw: 0.0; f64 vh: 0.0; f64 w: 0.0; f64 h: 0.0; ptr<u8> how: 0; VgMatrix m; : bln]
+		if vw <= 0.0 or vh <= 0.0 or w <= 0.0 or h <= 0.0 return false;
+		f64 sx: w / vw;
+		f64 sy: h / vh;
+		int ax: 1;
+		int ay: 1;
+		bln slice: false;
+		bln none: false;
+		if how is not 0
+			while how:0 is ' '
+				how is how + 1;
+			;;
+			if how:0 is 'd'
+				# ('defer')
+				how is how + 6;
+			;;
+			if how:0 is 'n'
+				none is true;
+			;;
+			elif how:0 is 'x' and how:1 is 'M' and how:2 is not 0 and how:3 is not 0 and how:4 is 'Y' and how:5 is 'M'
+				# (xMin, xMid or xMax, then the same of Y)
+				if how:2 is 'a'
+					ax is 2;
+				;;
+				elif how:3 is 'n'
+					ax is 0;
+				;;
+				if how:6 is 'a'
+					ay is 2;
+				;;
+				elif how:6 is 'i' and how:7 is 'n'
+					ay is 0;
+				;;
+				if how:8 is ' ' and how:9 is 's'
+					slice is true;
+				;;
+			;;
+		;;
+		f64 dx: 0.0;
+		f64 dy: 0.0;
+		if not none
+			f64 k: (Vg.Min: sx sy);
+			if slice
+				k is (Vg.Max: sx sy);
+			;;
+			dx is (w - vw * k) * ax / 2.0;
+			dy is (h - vh * k) * ay / 2.0;
+			sx is k;
+			sy is k;
+		;;
+		call m.Translate: dx dy;
+		call m.Scale: sx sy;
+		call m.Translate: 0.0 - vx 0.0 - vy;
+	[end: true]
+
+	# a viewBox's four numbers: false if there aren't
+	[Box: ptr<u8> text: 0; ptr<f64> v: 0; : bln]
+		if text is 0 return false;
+		VgScan s;
+		s.text is text;
+		s.pos is 0;
+		while int i: 0; i < 4; i++;
+			if not (s.Number: addr v:i) return false;
+		;;
+	[end: v:2 > 0.0 and v:3 > 0.0]
+}

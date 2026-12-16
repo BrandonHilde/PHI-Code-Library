@@ -1,0 +1,208 @@
+# svglib: SVG pictures drawn onto pixels, at any size.
+#
+#   ptr<SvgDoc> d: (Svg.Open: bytes length);        # 0 if it can't be read, with the reason in Svg.error
+#   ... d.w by d.h is its own size in pixels ...
+#   if (Svg.Draw: d pixels w h stride) ...          # over what's there, 0xAARRGGBB, fitted to w by h
+#   call Svg.Free: d;
+#
+#   Img.svg is addr Svg.ForImg;                     # or: imagelib reads SVG files too
+#   Svg.least is 2048;                              # (their longer side at least so many pixels)
+#
+# Text needs fonts, which the program finds: Svg.font is asked, for each letter, for the face of a font-family (0 if none's
+# named), a weight, whether it slants, and the letter, so it can answer with another font for one the first hasn't;
+# it answers with a face fontlib has loaded, or 0 for nothing to be drawn. README.md says what's drawn and what isn't.
+
+use corelib;
+use memory.mem;
+use user.math;
+use vectorlib;
+use fontlib;
+use imagelib;
+use svglib.names;
+use svglib.read;
+use svglib.values;
+use svglib.filter;
+use svglib.draw;
+
+phi.Svg:Library
+{
+	str error: [200];
+	method<ptr<u8> int bln int: ptr<FntFace>> font: 0;
+	int least: 0;
+	# how much an SVG may take to draw, in the pixels gone over, for each of the picture's (and 100 million besides)
+	const int MOST_OVER: 2000;
+
+	[Open: ptr<u8> data: 0; u32 length: 0; : ptr<SvgDoc>]
+		error is '';
+		if data is 0 or length < 5 or length > 0x10000000
+			error is 'too short for an SVG, or more than 256 MB';
+			return 0;
+		;;
+		ptr<u8> bytes: 0;
+		u32 n: length;
+		if data:0 is 0x1F and data:1 is 0x8B
+			bytes is (CoreInflate.Gzip: data length 256 * 1024 * 1024 addr n);
+			if bytes is 0
+				error is 'its gzip: ' CoreInflate.error;
+				return 0;
+			;;
+		;;
+		ptr<SvgDoc> d: new SvgDoc;
+		if d is 0
+			error is 'out of memory';
+			return 0;
+		;;
+		call Mem.Fill: d 0 sizeof SvgDoc;
+		bln good: true;
+		if call Make: d data n bytes throws err
+			call Failed: err.kind err.text err.message;
+			good is false;
+		;;
+		if bytes is not 0
+			free bytes;
+		;;
+		if good return d;
+		call Free: d;
+	[end: 0]
+
+	[Make: ptr<SvgDoc> d: 0; ptr<u8> data: 0; u32 n: 0; ptr<u8> unpacked: 0;]
+		if unpacked is not 0
+			data is unpacked;
+		;;
+		d.blocks is new ptr<u8>[SvgRead.BLOCKS];
+		d.chars is new u8[n + 16];
+		if d.chars is 0 or d.blocks is 0
+			throw 'out of memory';
+		;;
+		call Mem.Copy: d.chars data n;
+		call Mem.Fill: d.chars + n 0 16;
+		d.n is n as int;
+		call d.Read;
+		call d.Index: d.root;
+		call d.Styles;
+		# its size: what it says, or its viewBox's, or CSS's for what says nothing
+		ptr<SvgNode> root: d.root;
+		f64 v[4];
+		bln boxed: (SvgVal.Box: (root.Get: SvgName.VIEW_BOX) v);
+		f64 w: (Side: (root.Get: SvgName.WIDTH));
+		f64 h: (Side: (root.Get: SvgName.HEIGHT));
+		if boxed
+			if w <= 0.0 and h <= 0.0
+				w is v:2;
+				h is v:3;
+			;;
+			if w <= 0.0
+				w is h * v:2 / v:3;
+			;;
+			if h <= 0.0
+				h is w * v:3 / v:2;
+			;;
+		;;
+		if w <= 0.0
+			w is 300.0;
+		;;
+		if h <= 0.0
+			h is 150.0;
+		;;
+		d.w is w;
+		d.h is h;
+	[end]
+
+	# a width or height in pixels, or 0 if it's for whoever shows it to say
+	[Side: ptr<u8> t: 0; : f64]
+		if t is 0 return 0.0;
+		int i: 0;
+		while t:i is not 0
+			if t:i is '%' return 0.0;
+			i++;
+		;;
+	[end: (SvgVal.Length: t 0.0)]
+
+	[Free: ptr<SvgDoc> d: 0;]
+		if d is 0 return;
+		if d.blocks is not 0
+			while int i: 0; i < d.block_n; i++;
+				free d.blocks:i;
+			;;
+			free d.blocks;
+		;;
+		if d.chars is not 0
+			free d.chars;
+		;;
+		free d;
+	[end]
+
+	# the drawing, fitted to w by h, over what's in pixels (stride of them a row): false with the reason in error
+	[Draw: ptr<SvgDoc> d: 0; ptr<u32> pixels: 0; int w: 0; int h: 0; int stride: 0; : bln]
+		error is '';
+		if d is 0 or pixels is 0 or w <= 0 or h <= 0 or w > 32767 or h > 32767 or (w as i64) * h > 500000000
+			error is 'no drawing, or a size that can't be';
+			return false;
+		;;
+		if stride <= 0
+			stride is w;
+		;;
+		ptr<SvgPen> pen: new SvgPen;
+		if pen is 0
+			error is 'out of memory';
+			return false;
+		;;
+		call Mem.Fill: pen 0 sizeof SvgPen;
+		u64 budget: (w as u64) * (h as u64) * MOST_OVER + 100000000;
+		bln good: true;
+		if call Through: pen d pixels w h stride addr budget throws err
+			call Failed: err.kind err.text err.message;
+			good is false;
+		;;
+		call pen.Done;
+		free pen;
+	[end: good]
+
+	[Through: ptr<SvgPen> pen: 0; ptr<SvgDoc> d: 0; ptr<u32> pixels: 0; int w: 0; int h: 0; int stride: 0; ptr<u64> budget: 0;]
+		call pen.Start: d pixels w h stride budget;
+		call pen.All;
+	[end]
+
+	[Failed: ErrorKind kind; str text; str message;]
+		if kind is ErrorKind.THROWN
+			error is text;
+		;;
+		else
+			error is message;
+		;;
+	[end]
+
+	# for imagelib's Img.svg: a file's pixels (no more than most), and its size where it's asked; 0 if it can't be
+	# read, with the reason in error
+	[ForImg: ptr<u8> data: 0; u32 length: 0; u32 most: 0; ptr<int> size: 0; : ptr<u32>]
+		ptr<SvgDoc> d: (Open: data length);
+		if d is 0 return 0;
+		f64 k: 1.0;
+		f64 long_: (Vg.Max: d.w d.h);
+		if long_ < least
+			k is least / long_;
+		;;
+		f64 all: d.w * d.h * k * k;
+		f64 room: (Math.Min: most as int 100000000);
+		if all > room
+			k is k * (Float.Sqrt: room / all);
+		;;
+		int w: (Math.Max: 1 (Math.Min: 32767 ((Float.Floor: d.w * k + 0.5) as int)));
+		int h: (Math.Max: 1 (Math.Min: 32767 ((Float.Floor: d.h * k + 0.5) as int)));
+		ptr<u32> pixels: new u32[w * h];
+		if pixels is 0
+			error is 'out of memory';
+			call Free: d;
+			return 0;
+		;;
+		call Mem.Fill: pixels as ptr<u8> 0 (w * h * 4) as u32;
+		bln good: (Draw: d pixels w h w);
+		call Free: d;
+		if not good
+			free pixels;
+			return 0;
+		;;
+		size:0 is w;
+		size:1 is h;
+	[end: pixels]
+}

@@ -1,0 +1,116 @@
+# svglib, every day: a drawing for each thing it draws (svgcases.phi, checked against librsvg), its own size and a
+# sum of its pixels at 128 across; then each damaged 20 ways, which is to do no more than not be drawn; and a
+# drawing read through imagelib.
+use svglib;
+use imagelib;
+use corelib;
+use svgcases;
+
+phi.TestSvg:Library
+{
+	u32 px[16384];
+	u32 seed: 1;
+
+	[SuiteMain]
+		int drawn: 0;
+		while int i: 0; i < SvgCases.names.len; i++;
+			ptr<u8> t: SvgCases.files:i;
+			ptr<SvgDoc> d: (Svg.Open: t (Length: t) as u32);
+			if d is 0
+				log SvgCases.names:i ': refused, ' Svg.error '\n';
+				continue;
+			;;
+			f64 long_: d.w;
+			if d.h > long_
+				long_ is d.h;
+			;;
+			int w: (d.w * 128.0 / long_ + 0.5) as int;
+			int h: (d.h * 128.0 / long_ + 0.5) as int;
+			call Clear;
+			bln good: (Svg.Draw: d px w h w);
+			log SvgCases.names:i ': ' (d.w + 0.5) as int ' by ' (d.h + 0.5) as int ', ' good ' ' (Sum: w * h) '\n';
+			call Svg.Free: d;
+			drawn++;
+		;;
+		log drawn ' of ' SvgCases.names.len ' drawn\n';
+		# damaged
+		int shown: 0;
+		int refused: 0;
+		ptr<u8> copy: new u8[8192];
+		while int i: 0; i < SvgCases.names.len; i++;
+			ptr<u8> t: SvgCases.files:i;
+			int n: (Length: t);
+			if n < 2 or n > 8000
+				continue;
+			;;
+			while int k: 0; k < 20; k++;
+				while int j: 0; j < n; j++;
+					copy:j is t:j;
+				;;
+				int m: n;
+				if k % 4 is 0
+					m is (Random: n);
+				;;
+				else
+					while int j: 0; j < 1 + k / 2; j++;
+						copy:(Random: n) is (Random: 256) as u8;
+					;;
+				;;
+				ptr<SvgDoc> d: (Svg.Open: copy m as u32);
+				if d is 0
+					refused++;
+					continue;
+				;;
+				if (Svg.Draw: d px 64 64 64)
+					shown++;
+				;;
+				else
+					refused++;
+				;;
+				call Svg.Free: d;
+			;;
+		;;
+		free copy;
+		log 'damaged: ' shown ' drawn, ' refused ' refused\n';
+		# as imagelib's
+		ptr<u8> t: SvgCases.files:0;
+		u32 n: (Length: t) as u32;
+		log 'imagelib: ' ((Img.Format: t n) is Img.SVG) ', ';
+		ptr<ImgImage> image: (Img.Decode: t n);
+		log image is 0 ' (' Img.error '), ';
+		Img.svg is addr Svg.ForImg;
+		Svg.least is 100;
+		image is (Img.Decode: t n);
+		if image is 0
+			log Img.error '\n';
+			return;
+		;;
+		log image.w ' by ' image.h '\n';
+		call Img.Free: image;
+	[end]
+
+	[Length: ptr<u8> t: 0; : int]
+		int n: 0;
+		while t:n is not 0
+			n++;
+		;;
+	[end: n]
+
+	[Clear]
+		while int i: 0; i < 16384; i++;
+			px:i is 0;
+		;;
+	[end]
+
+	# a sum of the first n pixels, which any one of them changes
+	[Sum: int n: 0; : u32]
+		u32 sum: 0;
+		while int i: 0; i < n; i++;
+			sum is sum * 31 + px:i;
+		;;
+	[end: sum]
+
+	[Random: int n: 1; : int]
+		seed is seed * 1103515245 + 12345;
+	[end: ((seed >> 8) % (n as u32)) as int]
+}
