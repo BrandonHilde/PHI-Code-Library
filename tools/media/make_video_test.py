@@ -27,15 +27,25 @@ FILES = [
     ('h264.mov', flower('0.5', '128:72', *X264, '-c:a', 'pcm_alaw', '-ar', '16000', '-ac', '1')),
     ('h264.mkv', flower('0.5', '128:72', *X264, '-c:a', 'aac', '-b:a', '64k')),
 ]
+# (compared with ffmpeg's pictures themselves, NAME.yuv: see video_check.py's closeness)
+M2 = ['-c:v', 'mpeg2video', '-q:v', '5', '-g', '6', '-bf', '2']
+NEAR = [
+    ('mpeg2.mpg', flower('0.4', '128:80', *M2, '-c:a', 'mp2', '-b:a', '64k', '-f', 'vob')),
+    ('mpeg2.mkv', flower('0.4', '128:96', *M2, '-flags', '+ilme+ildct', '-top', '1', '-alternate_scan', '1', '-intra_vlc', '1',
+                         '-non_linear_quant', '1', '-qmax', '28', '-pix_fmt', 'yuv422p', '-an')),
+    ('mpeg1.m1v', flower('0.4', '128:80', '-c:v', 'mpeg1video', '-q:v', '5', '-g', '6', '-bf', '2', '-an')),
+]
 
 
 def main():
-    for name, args in FILES:
+    for name, args in FILES + NEAR:
         if sys.argv[1:] and name not in sys.argv[1:]:
             continue
         path = os.path.join(here, name)
         vc.ff(*args, *EXACT, path)
         ref = vc.reference(path)
+        if (name, args) in NEAR:
+            vc.ff('-idct', 'faani', '-i', path, '-map', '0:v:0', '-fps_mode', 'passthrough', '-pix_fmt', 'yuv420p', '-f', 'rawvideo', path + '.yuv')
         with open(path + '.crcs', 'w') as f:
             for us, w, h, y, uv in ref:
                 f.write('%d %dx%d %d/%d\n' % ((us - ref[0][0] + 500) // 1000, w, h, y, uv))

@@ -167,6 +167,8 @@ struct.MdEs
 		int untimed: 0;
 		i64 low: -1;
 		i64 high: -1;
+		MdEs.half_open is 0;
+		MdEs.rate_n is 0;
 		# where the picture being gathered starts, and whether it has its own data yet
 		u32 from: 0;
 		bln have: false;
@@ -252,13 +254,36 @@ struct.MdEs
 		m.vcodec is codec;
 		m.v_priv is 0;
 		m.v_priv_len is 0;
-		if untimed > 0 and m.vcount > 1 and high > low
-			# (a program stream's pictures needn't all have times: they're taken as evenly spaced, from
-			# the earliest there is, in the order they're shown)
+		if mark_n is 0
+			# (a stream by itself: no times but its own rate)
 			m.v_in_order is true;
 			while u32 i: 0; i < m.vcount; i++;
 				ptr<MdPacket> p: m.vpackets + i * sizeof MdPacket;
-				p.us is low + (high - low) * i as i64 / (m.vcount - 1) as i64;
+				p.us is i as i64 * each_us;
+				if MdEs.rate_n > 0
+					p.us is i as i64 * MdEs.rate_d as i64 * 1000000 / MdEs.rate_n as i64;
+				;;
+			;;
+		;;
+		elif untimed > 0 and m.vcount > 1 and high > low
+			# (a program stream's pictures needn't all have times: they're taken as evenly spaced, from
+			# the earliest there is, in the order they're shown)
+			m.v_in_order is true;
+			# (by the stream's own rate, if that comes out where the times do: the last of them is some
+			# way before the last picture. Film on a DVD doesn't, as its rate's the television's.)
+			bln steady: false;
+			if MdEs.rate_n > 0
+				i64 end_: low + (m.vcount - 1) as i64 * MdEs.rate_d as i64 * 1000000 / MdEs.rate_n as i64;
+				steady is (end_ + 100000 >= high and end_ <= high + 1000000);
+			;;
+			while u32 i: 0; i < m.vcount; i++;
+				ptr<MdPacket> p: m.vpackets + i * sizeof MdPacket;
+				if steady
+					p.us is low + i as i64 * MdEs.rate_d as i64 * 1000000 / MdEs.rate_n as i64;
+				;;
+				else
+					p.us is low + (high - low) * i as i64 / (m.vcount - 1) as i64;
+				;;
 			;;
 		;;
 		call MdEs.Size: m;
@@ -327,6 +352,12 @@ phi.MdEs:Library
 		;;
 	[end: false]
 
+	int half_open: 0;           # (MPEG-2) the first field of a frame whose second hasn't come
+	int rate_n: 0;              # its pictures a second, by its header: rate_n / rate_d, or 0
+	int rate_d: 1;
+	int rates_n: 0 24000 24 25 30000 30 50 60000 60;
+	int rates_d: 1 1001 1 1 1001 1 1 1001 1;
+
 	# what a video start code's unit is: 0, of no matter to where a picture begins; 1, a header that
 	# can only come before one; 2, a picture's first data; 3, more of the same picture's
 	[UnitOf: int codec: 0; ptr<u8> p: 0; u32 n: 0; : int]
@@ -340,6 +371,39 @@ phi.MdEs:Library
 			if type >= 2 and type <= 4 return 3;
 			if type is 6 or type is 7 or type is 8 or type is 9 return 1;
 			return 0;
+		;;
+		if codec is MdMedia.CODEC_MPEG2
+			if p:0 is 0xB3
+				if n >= 8 and rate_n is 0
+					int f: (p:4 & 15) as int;
+					if f >= 1 and f <= 8
+						rate_n is rates_n:f;
+						rate_d is rates_d:f;
+					;;
+				;;
+				return 1;
+			;;
+			if p:0 is 0xB8 return 1;
+			if p:0 >= 1 and p:0 <= 0xAF return 3;
+			if p:0 is not 0 return 0;
+			# a picture: whole, or a frame's first or second field, as its extension says
+			int s: 3;
+			u32 q: 4;
+			while q + 8 < n and q < 40
+				if p:q is 0 and p:(q + 1) is 0 and p:(q + 2) is 1
+					if p:(q + 3) is 0xB5 and (p:(q + 4) >> 4) is 8
+						s is (p:(q + 6) & 3) as int;
+					;;
+					break;
+				;;
+				q++;
+			;;
+			if (s is 1 or s is 2) and half_open is 3 - s
+				half_open is 0;
+				return 3;
+			;;
+			half_open is s % 3;
+			return 2;
 		;;
 	[end: 0]
 
@@ -361,6 +425,14 @@ phi.MdEs:Library
 			return false;
 		;;
 		if codec is MdMedia.CODEC_VP8 return n > 0 and (p:0 & 1) is 0;
+		if codec is MdMedia.CODEC_MPEG2
+			u32 q: 0;
+			while q + 6 <= n
+				if p:q is 0 and p:(q + 1) is 0 and p:(q + 2) is 1 and p:(q + 3) is 0 return (p:(q + 5) >> 3) & 7 is 1;
+				q++;
+			;;
+			return false;
+		;;
 	[end: true]
 
 	# a video's width and height, from its own headers
@@ -395,6 +467,24 @@ phi.MdEs:Library
 			;;
 			call MdH264.Free: h;
 		;;
+		if m.vcodec is MdMedia.CODEC_MPEG2
+			# (a broadcast can start anywhere: the first header there is)
+			u32 q: 0;
+			u32 most: m.length;
+			if m.own is not 0
+				ptr<MdPacket> z: m.vpackets + (m.vcount - 1) * sizeof MdPacket;
+				most is z.pos + z.size;
+			;;
+			while q + 8 < most
+				ptr<u8> p: m.data + q;
+				if p:0 is 0 and p:1 is 0 and p:2 is 1 and p:3 is 0xB3
+					m.width is ((p:4 as int) << 4) | (p:5 >> 4) as int;
+					m.height is (((p:5 & 15) as int) << 8) | p:6 as int;
+					break;
+				;;
+				q++;
+			;;
+		;;
 	[end]
 
 	# a four-letter code's codec (AVI's video, Matroska's V_MS/VFW/FOURCC)
@@ -408,6 +498,12 @@ phi.MdEs:Library
 		;;
 		ptr<u8> s: addr c;
 		if (MdMedia.Is: s 'H264') or (MdMedia.Is: s 'X264') or (MdMedia.Is: s 'AVC1') or (MdMedia.Is: s 'DAVC') return MdMedia.CODEC_H264;
+		if (MdMedia.Is: s 'MPG1') or (MdMedia.Is: s 'MPG2') or (MdMedia.Is: s 'MPEG') or (MdMedia.Is: s 'PIM1') or (MdMedia.Is: s 'PIM2') or (MdMedia.Is: s 'MMES') return MdMedia.CODEC_MPEG2;
+		if (MdMedia.Is: s 'M2V1') or (MdMedia.Is: s 'MP2V') or (MdMedia.Is: s 'M1V1') or (MdMedia.Is: s 'MP1V') or (MdMedia.Is: s 'M2V ') or (MdMedia.Is: s 'HDV ') return MdMedia.CODEC_MPEG2;
+		# (QuickTime's for HDV, XDCAM and IMX: HDV1, XDV7, XD5B, MX5P)
+		if (c:0 is 'H' or c:0 is 'X') and c:1 is 'D' and c:2 is 'V' return MdMedia.CODEC_MPEG2;
+		if c:0 is 'X' and c:1 is 'D' and c:2 >= '0' and c:2 <= '9' return MdMedia.CODEC_MPEG2;
+		if c:0 is 'M' and c:1 is 'X' and c:2 >= '3' and c:2 <= '5' return MdMedia.CODEC_MPEG2;
 		if (MdMedia.Is: s 'VP80') return MdMedia.CODEC_VP8;
 		if (MdMedia.Is: s 'VP90') return MdMedia.CODEC_VP9;
 		if (MdMedia.Is: s 'AV01') return MdMedia.CODEC_AV1;
@@ -421,6 +517,33 @@ phi.MdEs:Library
 		if tag is 0x2000 return MdMedia.CODEC_AC3;
 		if tag is 0xFF or tag is 0x706D or tag is 0x1600 or tag is 0x1610 return MdMedia.CODEC_AAC;
 	[end: MdMedia.CODEC_NONE]
+
+	# what a video stream by itself is, from its first start code (zeros may come before it)
+	[VideoStart: ptr<u8> p: 0; u32 n: 0; : int]
+		u32 q: 0;
+		while q < n and q < 64 and p:q is 0
+			q++;
+		;;
+		if q < 2 or q + 8 > n or p:q is not 1 return MdMedia.CODEC_NONE;
+		u32 c: p:(q + 1);
+		if c is 0xB3 return MdMedia.CODEC_MPEG2;
+		# (H.264: a sequence parameter set, perhaps after an access unit delimiter or a note)
+		if c is 0x67 or c is 0x27 or c is 9 or c is 6 return MdMedia.CODEC_H264;
+	[end: MdMedia.CODEC_NONE]
+
+	# a file that's one video stream, as its codec made it
+	[OpenVideo: ptr<MdMedia> m: 0; int codec: 0; : bln]
+		MdEs s;
+		call s.Start: codec;
+		call s.Add: m.data m.length (-1);
+		bln ok: (s.CutVideo: m 40000);
+		call s.Free;
+		m.format is MdMedia.STREAM;
+		if ok
+			ptr<MdPacket> p: m.vpackets + (m.vcount - 1) * sizeof MdPacket;
+			m.duration_us is p.us;
+		;;
+	[end: ok]
 
 	# a packet's: for AAC, the channel layout its header gives, and 1
 	[Flags: int codec: 0; : u32]

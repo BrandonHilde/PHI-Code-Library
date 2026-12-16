@@ -1,4 +1,4 @@
-# One video decoder, whatever the codec (VP8, H.264): packets in the order they're stored, pictures
+# One video decoder, whatever the codec (VP8, H.264, AV1, MPEG-1 and MPEG-2): packets in the order they're stored, pictures
 # out in the order they're shown, each with its time. A picture taken is good until the next Decode.
 #
 #   ptr<MdVideo> v: (MdVideo.Open: m);       # 0 if medialib can't decode m's video (MdMedia.error)
@@ -24,6 +24,7 @@ use medialib.media;
 use medialib.vp8;
 use medialib.h264;
 use medialib.av1;
+use medialib.mpeg2;
 
 struct.MdVideo
 {
@@ -32,6 +33,7 @@ struct.MdVideo
 	ptr<MdVp8> vp8;
 	ptr<MdH264> h264;
 	ptr<MdAv1> av1;
+	ptr<MdMpeg2> mpeg2;
 	bln vp8_ready;              # VP8: a picture from the last packet, not taken
 	i64 vp8_us;
 	i64 ahead_us;               # (Peek) when the next picture ready is shown
@@ -45,6 +47,8 @@ struct.MdVideo
 	int h;
 	i64 us;
 	int bit_depth;              # 8: u8 samples; 10: u16 samples
+	int aspect_w;               # the shape it's to be shown in, width to height; 0 if its samples are square
+	int aspect_h;               # (or the stream doesn't say: so far only MPEG-1's and MPEG-2's are told)
 	# YUV to RGB, by the stream's colours: Y's part, and Cb's and Cr's (16.16)
 	int ty[256];
 	int trv[256];
@@ -99,6 +103,17 @@ struct.MdVideo
 			;;
 			return got;
 		;;
+		if codec is MdMedia.CODEC_MPEG2
+			int got: (mpeg2.Decode: data pk.size pk.us);
+			if got < 0
+				MdMedia.error is MdMpeg2.error;
+				if m.v_in_order and in_order_n > 0
+					# (one that can't be shown, as after a seek: the time it would have had goes too)
+					call Waited;
+				;;
+			;;
+			return got;
+		;;
 		int n: (h264.Decode: data pk.size pk.us);
 		if n < 0
 			MdMedia.error is MdH264.error;
@@ -130,6 +145,11 @@ struct.MdVideo
 		if codec is MdMedia.CODEC_AV1
 			if av1.shown_n is 0 return false;
 			ahead_us is av1.shown:0.us;
+			return true;
+		;;
+		if codec is MdMedia.CODEC_MPEG2
+			if mpeg2.ready_n is 0 return false;
+			ahead_us is (mpeg2.Ahead);
 			return true;
 		;;
 		if h264.ready_n is 0 return false;
@@ -172,6 +192,21 @@ struct.MdVideo
 			us is av1.out_us;
 			return true;
 		;;
+		if codec is MdMedia.CODEC_MPEG2
+			if not (mpeg2.Take) return false;
+			out_y is mpeg2.out_y;
+			out_u is mpeg2.out_u;
+			out_v is mpeg2.out_v;
+			ys is mpeg2.ys;
+			uvs is mpeg2.uvs;
+			bit_depth is 8;
+			w is mpeg2.w;
+			h is mpeg2.h;
+			us is mpeg2.out_us;
+			aspect_w is mpeg2.aspect_w;
+			aspect_h is mpeg2.aspect_h;
+			return true;
+		;;
 		if not (h264.Take) return false;
 		out_y is h264.out_y;
 		out_u is h264.out_u;
@@ -187,6 +222,9 @@ struct.MdVideo
 	[Flush]
 		if codec is MdMedia.CODEC_H264
 			call h264.Flush;
+		;;
+		if codec is MdMedia.CODEC_MPEG2
+			call mpeg2.Flush;
 		;;
 	[end]
 
@@ -219,6 +257,9 @@ struct.MdVideo
 		if codec is MdMedia.CODEC_H264
 			call h264.Reset;
 		;;
+		if codec is MdMedia.CODEC_MPEG2
+			call mpeg2.Reset;
+		;;
 	[end]
 
 	# the picture taken, w by h of 0xAARRGGBB
@@ -241,6 +282,9 @@ struct.MdVideo
 		if codec is MdMedia.CODEC_AV1
 			matrix is av1.matrix_coefficients;
 			full is (av1.color_range is 1);
+		;;
+		elif codec is MdMedia.CODEC_MPEG2
+			matrix is mpeg2.matrix;
 		;;
 		else
 			matrix is h264.sps.matrix;
@@ -416,7 +460,7 @@ phi.MdVideo:Library
 
 	[Open: ptr<MdMedia> m: 0;]
 		if m is 0 or not m.has_video return 0 as ptr<MdVideo>;
-		if m.vcodec is not MdMedia.CODEC_VP8 and m.vcodec is not MdMedia.CODEC_H264 and m.vcodec is not MdMedia.CODEC_AV1
+		if m.vcodec is not MdMedia.CODEC_VP8 and m.vcodec is not MdMedia.CODEC_H264 and m.vcodec is not MdMedia.CODEC_AV1 and m.vcodec is not MdMedia.CODEC_MPEG2
 			MdMedia.error is 'a video codec medialib doesn't decode';
 			return 0 as ptr<MdVideo>;
 		;;
@@ -446,6 +490,18 @@ phi.MdVideo:Library
 			;;
 			return v;
 		;;
+		if v.codec is MdMedia.CODEC_MPEG2
+			v.mpeg2 is (MdMpeg2.New);
+			if v.mpeg2 is 0
+				free v;
+				return 0 as ptr<MdVideo>;
+			;;
+			if m.v_priv_len > 4
+				# (Matroska keeps the sequence header apart; the stream mostly has it too)
+				int none: (v.mpeg2.Decode: m.v_priv m.v_priv_len 0);
+			;;
+			return v;
+		;;
 		v.h264 is (MdH264.New);
 		if v.h264 is 0
 			free v;
@@ -468,6 +524,9 @@ phi.MdVideo:Library
 		;;
 		if v.av1 is not 0
 			call MdAv1Dec.Free: v.av1;
+		;;
+		if v.mpeg2 is not 0
+			call MdMpeg2.Free: v.mpeg2;
 		;;
 		free v;
 	[end]

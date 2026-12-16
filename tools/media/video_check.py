@@ -2,11 +2,12 @@
 """Check medialib's video decoders and containers against ffmpeg's, over files made here:
 
     python3 tools/media/video_check.py [SET ...] [--keep]         (every set without any named)
-    python3 tools/media/video_check.py --files FILE ...           (files there are already)
+    python3 tools/media/video_check.py --files [--near] FILE ...  (files there are already)
 
 It builds tools/media/mdvideo.phi against this repo's medialib, makes each set's files with ffmpeg's
 encoders from flower.mp4 and ffmpeg's test patterns, and compares every picture (CRCs of its planes) and when it's
-shown with ffmpeg's decoding. Then a seek to the middle must give what the whole file has from there.
+shown with ffmpeg's decoding. (MPEG-2's and MPEG-4's inverse DCTs may differ by a step between decoders: theirs
+are compared sample by sample, with ffmpeg's floating point DCT, and must be close.) Then a seek to the middle must give what the whole file has from there.
 Its exit code is how many files are wrong. Needs ffmpeg; nothing it makes is kept (--keep: in
 build/video).
 """
@@ -76,7 +77,24 @@ def ours(prog, path, *args):
     return out, rest
 
 
-def check(prog, path, name, seek=True, times=True):
+def closeness(prog, path, n):
+    """how near ours are to ffmpeg's pictures: the worst one's signal to noise, and the largest difference"""
+    import numpy as np
+    ours_, ref = os.path.join(tmp, 'our.yuv'), os.path.join(tmp, 'near.yuv')
+    subprocess.run([prog, path, '0', 'all', ours_], capture_output=True)
+    subprocess.run(['ffmpeg', '-v', 'error', '-nostdin', '-y', '-idct', 'faani', '-i', path, '-map', '0:v:0', '-noautoscale', '-fps_mode',
+                    'passthrough', '-vf', 'extractplanes=y', '-pix_fmt', 'gray', '-f', 'rawvideo', ref], capture_output=True)
+    a, b = np.fromfile(ours_, np.uint8), np.fromfile(ref, np.uint8)
+    size = len(b) // n
+    a = a.reshape(n, -1)[:, :size].astype(np.int32)
+    d = a - b.reshape(n, size)
+    worst = [10 * np.log10(65025 / max((x * x).mean(), 1e-9)) for x in d]
+    os.remove(ours_)
+    os.remove(ref)
+    return min(worst), int(np.abs(d).max()), int(np.argmin(worst))
+
+
+def check(prog, path, name, seek=True, times=True, near=False):
     """one file: a line about it, and whether it's right"""
     ref = reference(path)
     got, said = ours(prog, path)
@@ -89,6 +107,13 @@ def check(prog, path, name, seek=True, times=True):
     good = sum(a[1:] == b[1:] for a, b in zip(ref, got))
     off = max([abs(a[0] - b[0] - (ref[0][0] - got[0][0])) for a, b in zip(ref, got)] or [0])
     start = got[0][0] - ref[0][0] if got and ref else 0
+    if near and ref and len(ref) == len(got) and [g[1:3] for g in got] == [r[1:3] for r in ref]:
+        snr, most, which = closeness(prog, path, len(ref))
+        if snr > 40:
+            good = len(ref)
+            said.insert(1, 'the worst %.1f dB, by at most %d' % (snr, most))
+        else:
+            said.insert(1, 'picture %d: %.1f dB, by %d' % (which, snr, most))
     ok = len(ref) == len(got) == good and (off < 2500 or not times)
     took = re.search(r'took (\d+)', said[-1]) if said else None
     text = '%d of %d pictures right' % (good, len(ref))
@@ -110,8 +135,11 @@ def check(prog, path, name, seek=True, times=True):
         want = [g for g in got if g[0] >= (at // 1000 + 1) * 1000]
         if part != want:
             right = sum(a == b for a, b in zip(reversed(part), reversed(want)))
-            text += ', SEEK: %d of %d right' % (right, len(want))
-            ok = False
+            # (a file whose times are only in order can't say that a key picture is shown after the B pictures
+            # stored after it, which can't be decoded from there)
+            if not (near and not times and len(part) == right >= len(want) - 3):
+                text += ', SEEK: %d of %d right' % (right, len(want))
+                ok = False
     print('%-34s %s%s' % (name, text, '' if ok else '   <-- WRONG'), flush=True)
     return ok
 
@@ -133,7 +161,23 @@ def containers():
         ('mp2.mpg', ['-f', 'vob', '-c:a', 'mp2']))]
 
 
-SETS = {'containers': containers}
+def mpeg2():
+    """MPEG-2 and MPEG-1: kinds of prediction and block, field pictures aside (ffmpeg's encoder has none)"""
+    v = FLOWER + ['-t', '1.5', '-an', '-vf', 'scale=352:288', '-c:v']
+    two, one = v + ['mpeg2video', '-q:v', '4'], v + ['mpeg1video', '-q:v', '4']
+    ilace = ['-flags', '+ilme+ildct', '-top', '1']
+    out = [('plain.mpg', two), ('b.m2v', two + ['-bf', '2']), ('b.ts', two + ['-bf', '2', '-c:a', 'mp2']), ('b.mkv', two + ['-bf', '2']),
+           ('b.avi', two + ['-bf', '2']), ('b.mp4', two + ['-bf', '2']), ('b.mov', two + ['-bf', '2']), ('b.mpg', two + ['-bf', '2', '-f', 'vob']),
+           ('ilace.mkv', two + ['-bf', '2'] + ilace), ('alt.mkv', two + ['-bf', '2', '-alternate_scan', '1'] + ilace),
+           ('vlc.mkv', two + ['-intra_vlc', '1']), ('steps.mkv', two + ['-non_linear_quant', '1', '-qmax', '28', '-b:v', '300k']),
+           ('dc10.mkv', two + ['-dc', '10']), ('422.mkv', two + ['-pix_fmt', 'yuv422p', '-bf', '2']),
+           ('422i.mkv', two + ['-pix_fmt', 'yuv422p', '-bf', '2'] + ilace), ('low.mkv', v + ['mpeg2video', '-b:v', '100k', '-bf', '2']),
+           ('fine.mkv', v + ['mpeg2video', '-q:v', '1', '-bf', '2']), ('size.mkv', [x.replace('352:288', '334:250') for x in two] + ['-bf', '1']),
+           ('one.mpg', one + ['-bf', '2']), ('one.mkv', one + ['-bf', '2']), ('onefine.mkv', v + ['mpeg1video', '-q:v', '1'])]
+    return out
+
+
+SETS = {'containers': containers, 'mpeg2': mpeg2}
 
 
 def main():
@@ -145,7 +189,7 @@ def main():
             if os.path.lexists(link):
                 os.remove(link)
             os.symlink(os.path.realpath(path), link)
-            check(prog, link, os.path.basename(path)[:60])
+            check(prog, link, os.path.basename(path)[:60], near='--near' in sys.argv)
         return
     bad = 0
     for s in names or SETS:
@@ -160,7 +204,7 @@ def main():
                         os.remove(path)
                     continue
             # (a program stream gives few of its pictures times, and ffmpeg guesses the rest its own way)
-            bad += not check(prog, path, s + ' ' + name, times=not name.endswith('.mpg'))
+            bad += not check(prog, path, s + ' ' + name, times=not name.endswith(('.mpg', '.m2v', '.avi') if s == 'mpeg2' else '.mpg'), near=s in ('mpeg2',))
     print('%d wrong' % bad)
     if not keep:
         shutil.rmtree(tmp)

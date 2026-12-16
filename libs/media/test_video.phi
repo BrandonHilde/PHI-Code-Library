@@ -19,15 +19,27 @@ phi.TestVideo:Library
 	int shown_h[64];
 	u32 crc_y[64];
 	u32 crc_uv[64];
+	ptr<u8> near: 0;            # ffmpeg's pictures themselves, for a codec whose inverse DCT may round its own way
+	u32 near_n: 0;
+	u32 near_at: 0;
+	i64 worst: 0;               # a picture's squared differences, a million times their mean
+	int most: 0;                # the largest difference
 
 	[SuiteMain]
 		call MediaLib.Start;
 		str names: 'h264.ts' 'h264.avi' 'h264.mov' 'h264.mkv';
+		str close: 'mpeg2.mpg' 'mpeg2.mkv' 'mpeg1.m1v';
 		while int i: 0; i < names.len; i++;
-			call One: names:i;
+			call One: names:i false;
+		;;
+		while int i: 0; i < close.len; i++;
+			call One: close:i true;
 		;;
 		while int i: 0; i < names.len; i++;
 			call Damaged: names:i;
+		;;
+		while int i: 0; i < close.len; i++;
+			call Damaged: close:i;
 		;;
 	[end]
 
@@ -86,6 +98,7 @@ phi.TestVideo:Library
 				while int y: 0; y < ch; y++;
 					call b is Crc32.Add: b v.out_v + y * v.uvs (cw * bps) as u32;
 				;;
+				call Compare: v;
 				crc_y:shown is a;
 				crc_uv:shown is b;
 				shown++;
@@ -94,7 +107,46 @@ phi.TestVideo:Library
 		call MdVideo.Free: v;
 	[end]
 
-	[One: str name: '';]
+	# the picture against the next of near's
+	[Compare: ptr<MdVideo> v: 0;]
+		u32 size: (v.w * v.h + ((v.w + 1) >> 1) * ((v.h + 1) >> 1) * 2) as u32;
+		if near is 0 or near_at + size > near_n return;
+		i64 sum: 0;
+		while int p: 0; p < 3; p++;
+			ptr<u8> s: v.out_y;
+			int step: v.ys;
+			int w: v.w;
+			int h: v.h;
+			if p > 0
+				w is (w + 1) >> 1;
+				h is (h + 1) >> 1;
+				step is v.uvs;
+				s is v.out_u;
+				if p is 2
+					s is v.out_v;
+				;;
+			;;
+			while int y: 0; y < h; y++;
+				while int x: 0; x < w; x++;
+					int d: s:(y * step + x) as int - near:near_at as int;
+					near_at++;
+					if d < 0
+						d is 0 - d;
+					;;
+					if d > most
+						most is d;
+					;;
+					sum++ (d * d) as i64;
+				;;
+			;;
+		;;
+		sum is sum * 1000000 / size as i64;
+		if sum > worst
+			worst is sum;
+		;;
+	[end]
+
+	[One: str name: ''; bln close: false;]
 		u32 len: 0;
 		ptr<u8> data: (Load: ('tests/media/video/' name) addr len);
 		u32 rlen: 0;
@@ -104,7 +156,18 @@ phi.TestVideo:Library
 			log name ': ' MdMedia.error '\n';
 			return;
 		;;
+		near_at is 0;
+		worst is 0;
+		most is 0;
+		if close
+			near is (Load: ('tests/media/video/' name '.yuv') addr near_n);
+		;;
 		call Play: m 0 -1000000;
+		if close
+			log name ': ' shown ' pictures, ' near_at ' bytes of the reference\'s ' near_n ' compared: the largest difference ' most ', and the worst picture\'s mean square ' (worst / 1000) ' thousandths\n';
+			free near;
+			near is 0;
+		;;
 		# each against its line: MS WxH Y/UV
 		u32 at_: 0;
 		int lines: 0;
@@ -146,7 +209,12 @@ phi.TestVideo:Library
 				sound++ m.frames;
 			;;
 		;;
-		log name ': ' m.vcount ' packets, ' shown ' pictures shown; of the reference\'s ' lines ', ' right ' the same and ' on_time ' on time; ' sound ' frames of sound at ' m.rate ' Hz\n';
+		if not close
+			log name ': ' m.vcount ' packets, ' shown ' pictures shown; of the reference\'s ' lines ', ' right ' the same and ' on_time ' on time; ' sound ' frames of sound at ' m.rate ' Hz\n';
+		;;
+		else
+			log '  ' m.vcount ' packets, ' on_time ' of ' lines ' on time; ' sound ' frames of sound\n';
+		;;
 		# from the key frame before the middle picture
 		if shown > 2
 			int mid: shown / 2;

@@ -1,0 +1,1626 @@
+# MPEG-1 and MPEG-2 video (ISO/IEC 11172-2; ITU-T H.262 | ISO/IEC 13818-2): DVDs, digital television,
+# old video files. A picture's start code to the next picture's goes in; pictures come out in the
+# order they're shown.
+#
+#   ptr<MdMpeg2> d: (MdMpeg2.New);
+#   int n: (d.Decode: bytes length us);     # how many are ready, or -1 (MdMpeg2.error)
+#   while (d.Take) ...                      # out_y, out_u, out_v, w by h, out_us
+#   call d.Flush;                           # after the last: the one that's waited
+#
+# A picture is slices of macroblocks, 16 by 16. Each is predicted from the pictures before and after
+# (or isn't), by whole frames, by fields, or by both at once (dual prime), to half a sample, and the
+# difference, or all of it, is in 8 by 8 blocks of the DCT's coefficients. A frame can be coded whole or
+# as two field pictures, one after the other.
+#
+# 4:2:0 and 4:2:2; 4:2:2's colours are given out as 4:2:0's (each two rows' average). Not here: 4:4:4,
+# the scalable profiles' further layers, and MPEG-1's D pictures. A damaged or missing part shows the
+# picture before's.
+
+use memory.mem;
+use medialib.mpeg2tables;
+
+phi.MdMpeg2:Library
+{
+	str error: [80];
+
+	[New]
+		ptr<MdMpeg2> d: new MdMpeg2;
+		if d is 0 return 0 as ptr<MdMpeg2>;
+		call Mem.Fill: d as ptr<u8> 0 sizeof MdMpeg2;
+		call d.Start;
+	[end: d]
+
+	[Free: ptr<MdMpeg2> d: 0;]
+		if d is 0 return;
+		while int i: 0; i < 6; i++;
+			ptr<MdMpeg2Pic> p: (d.Pic: i);
+			if p.y is not 0
+				free p.y;
+			;;
+		;;
+		if d.done is not 0
+			free d.done;
+		;;
+		if d.half_u is not 0
+			free d.half_u;
+		;;
+		free d;
+	[end]
+}
+
+struct.MdMpeg2Pic
+{
+	ptr<u8> y;                  # (the three planes are one block)
+	ptr<u8> u;
+	ptr<u8> v;
+	int ys;
+	int uvs;
+	int rows;                   # of macroblocks' rows of samples
+	int chroma;                 # 1: 4:2:0, 2: 4:2:2
+	int w;
+	int h;
+	i64 us;
+	bln held;                   # another picture may be predicted from it, or it's being made
+	bln queued;                 # it's to be taken
+}
+
+struct.MdMpeg2
+{
+	# the sequence
+	bln have_seq;
+	bln two;                    # MPEG-2, not MPEG-1
+	int seq_w;
+	int seq_h;
+	int seq_aspect;
+	bln seq_progressive;
+	int chroma;
+	bln low_delay;
+	int matrix;                 # its colours', as H.264's numbers: 2 is it doesn't say
+	int mb_w;
+	int mb_h;
+	u8 w_intra[64];             # the matrices, by place in the block (they come in the zigzag's order)
+	u8 w_inter[64];
+	u8 w_intra_c[64];           # (4:2:2's colours may have their own)
+	u8 w_inter_c[64];
+	# the picture
+	int type;                   # 1 I, 2 P, 3 B
+	int structure;              # 1 the top field, 2 the bottom, 3 the frame
+	int f_code[4];              # [forward, backward][across, down]
+	bln full_pel[2];            # (MPEG-1's)
+	int dc_precision;
+	bln top_first;
+	bln frame_only;             # frame prediction and frame DCT for all of it
+	bln conceal;                # intra macroblocks have vectors
+	bln steps_set;              # the other quantiser_scale table
+	bln vlc_one;                # intra blocks' other codes
+	bln alternate;
+	bln header;                 # a picture's header came, not its first slice
+	bln open_;                  # cur is being decoded
+	bln second;                 # its second field is
+	int fields;                 # which fields of it there are (1 and 2)
+	i64 now_us;
+	MdMpeg2Pic pics[6];
+	int cur;                    # (numbers in pics; -1 none)
+	int old;                    # the two it's predicted from: shown before it, or (B) around it
+	int new_;
+	int wait_;                  # decoded, to be shown once the next I or P comes
+	int last_taken;
+	int queue[8];
+	int ready_n;
+	ptr<u8> done;               # which macroblocks of the picture are there
+	int done_n;
+	ptr<u8> half_u;             # (4:2:2's colours halved, for out_u and out_v)
+	int half_n;
+	# what it's decoding into and from: a field picture's rows are every other one
+	ptr<u8> dst[3];
+	int dst_ys;
+	int dst_uvs;
+	int rows_mb;                # macroblock rows in this picture
+	# the bits
+	ptr<u8> data;
+	int at_;
+	int stop;
+	u64 cache;
+	int cached;
+	bln over;
+	# the slice
+	int mb_x;
+	int mb_y;
+	int scale;
+	int dc[3];
+	int pmv[8];                 # [first, second][forward, backward][across, down]
+	int mv[8];                  # the same, this macroblock's
+	int select[4];              # [first, second][forward, backward]: which field it's from
+	int dmv[2];
+	int motion;                 # 1 field, 2 frame (or a field picture's 16 by 8), 3 dual prime
+	int ways;                   # forward 1, backward 2 (the last macroblock's, for a skipped one in B)
+	int block[64];
+	# the picture taken
+	ptr<u8> out_y;
+	ptr<u8> out_u;
+	ptr<u8> out_v;
+	int ys;
+	int uvs;
+	int w;
+	int h;
+	i64 out_us;
+	int aspect_w;               # how it's to be shown: its whole width to its height, or 0 (square samples)
+	int aspect_h;
+
+	[Start]
+		cur is -1;
+		old is -1;
+		new_ is -1;
+		wait_ is -1;
+		last_taken is -1;
+		ready_n is 0;
+		open_ is false;
+		header is false;
+		matrix is 2;
+	[end]
+
+	[Pic: int i: 0; : ptr<MdMpeg2Pic>]
+	[end: (addr pics) as ptr<MdMpeg2Pic> + i * sizeof MdMpeg2Pic]
+
+	# before a seek: goes on from an I picture
+	[Reset]
+		while int i: 0; i < 6; i++;
+			ptr<MdMpeg2Pic> p: (Pic: i);
+			p.held is false;
+			p.queued is false;
+		;;
+		call Start;
+	[end]
+
+	# ---- pictures in the order they're shown
+
+	[Queue: int i: 0;]
+		if i < 0 or ready_n >= 8 return;
+		ptr<MdMpeg2Pic> p: (Pic: i);
+		p.queued is true;
+		queue:ready_n is i;
+		ready_n++;
+	[end]
+
+	[Ahead: : i64]
+		ptr<MdMpeg2Pic> p: (Pic: queue:0);
+	[end: p.us]
+
+	[Take: : bln]
+		if ready_n is 0 return false;
+		if last_taken >= 0
+			ptr<MdMpeg2Pic> b: (Pic: last_taken);
+			b.queued is false;
+		;;
+		int i: queue:0;
+		ready_n--;
+		while int k: 0; k < ready_n; k++;
+			queue:k is queue:(k + 1);
+		;;
+		last_taken is i;
+		ptr<MdMpeg2Pic> p: (Pic: i);
+		out_y is p.y;
+		out_u is p.u;
+		out_v is p.v;
+		ys is p.ys;
+		uvs is p.uvs;
+		w is p.w;
+		h is p.h;
+		out_us is p.us;
+		if p.chroma is 2
+			call Halve: p;
+		;;
+		# (what the header's number means: MPEG-2's is the shape of the picture, MPEG-1's of a sample)
+		aspect_w is 0;
+		aspect_h is 0;
+		if two
+			if seq_aspect is 2
+				aspect_w is 4;
+				aspect_h is 3;
+			;;
+			elif seq_aspect is 3
+				aspect_w is 16;
+				aspect_h is 9;
+			;;
+			elif seq_aspect is 4
+				aspect_w is 221;
+				aspect_h is 100;
+			;;
+		;;
+		elif seq_aspect is 8
+			aspect_w is 4;
+			aspect_h is 3;
+		;;
+		elif seq_aspect is 12
+			aspect_w is 4;
+			aspect_h is 3;
+		;;
+		elif seq_aspect is 3 or seq_aspect is 6
+			aspect_w is 16;
+			aspect_h is 9;
+		;;
+	[end: true]
+
+	# 4:2:2's colours as 4:2:0's
+	[Halve: ptr<MdMpeg2Pic> p: 0;]
+		int rows: p.rows / 2;
+		int n: p.uvs * rows * 2;
+		if half_n < n
+			if half_u is not 0
+				free half_u;
+			;;
+			half_u is new u8[n];
+			half_n is n;
+			if half_u is 0
+				half_n is 0;
+				return;
+			;;
+		;;
+		unsafe
+			while int c: 0; c < 2; c++;
+				ptr<u8> s: p.u;
+				ptr<u8> o: half_u;
+				if c is 1
+					s is p.v;
+					o is half_u + p.uvs * rows;
+				;;
+				while int y: 0; y < rows; y++;
+					ptr<u8> a: s + y * 2 * p.uvs;
+					ptr<u8> b: a + p.uvs;
+					ptr<u8> t: o + y * p.uvs;
+					while int x: 0; x < p.uvs; x++;
+						t:x is ((a:x + b:x + 1) >> 1) as u8;
+					;;
+				;;
+			;;
+		;;
+		out_u is half_u;
+		out_v is half_u + p.uvs * rows;
+	[end]
+
+	[Flush]
+		call Finish;
+		call Queue: wait_;
+		wait_ is -1;
+	[end]
+
+	# ---- headers
+
+	[Decode: ptr<u8> bytes: 0; u32 n: 0; i64 us: 0;]
+		if last_taken >= 0
+			ptr<MdMpeg2Pic> b: (Pic: last_taken);
+			b.queued is false;
+			last_taken is -1;
+		;;
+		now_us is us;
+		bln good: true;
+		if n > 0x7FFFFFF0
+			MdMpeg2.error is 'an MPEG-2 picture too big';
+			return -1;
+		;;
+		if call good is Units: bytes n as int throws err
+			MdMpeg2.error is err.text;
+			good is false;
+		;;
+		if open_ and (structure is 3 or fields is 3)
+			call Finish;
+		;;
+		if not good and ready_n is 0 return -1;
+	[end: ready_n]
+
+	[Units: ptr<u8> d: 0; int n: 0; : bln]
+		data is d;
+		int q: (NextCode: 0 n);
+		while q + 4 <= n
+			int code: d:(q + 3);
+			int next_: (NextCode: q + 4 n);
+			call Bytes: q + 4 next_;
+			if code is 0xB3
+				call Sequence;
+			;;
+			elif code is 0xB5
+				call Extension;
+			;;
+			elif code is 0
+				call Picture;
+			;;
+			elif code >= 1 and code <= 0xAF
+				if header
+					call Begin;
+				;;
+				if open_
+					# (a damaged one doesn't take the others with it)
+					bln whole_: false;
+					if call whole_ is Slice: code throws err
+						MdMpeg2.error is err.text;
+					;;
+				;;
+			;;
+			q is next_;
+		;;
+	[end: true]
+
+	# where the next start code is (00 00 01), or n
+	[NextCode: int q: 0; int n: 0; : int]
+		ptr<u8> d: data;
+		unsafe
+			while q + 4 <= n
+				int c: d:(q + 2);
+				if c > 1
+					q++ 3;
+				;;
+				elif c is 1
+					if d:q is 0 and d:(q + 1) is 0 return q;
+					q++ 3;
+				;;
+				else
+					q++;
+				;;
+			;;
+		;;
+	[end: n]
+
+	[Sequence]
+		int nw: (Get: 12);
+		int nh: (Get: 12);
+		int aspect: (Get: 4);
+		int rate: (Get: 4);
+		call Skip: 18 + 1 + 10 + 1;
+		if (Get: 1) is 1
+			call Weights: addr w_intra;
+		;;
+		else
+			while int i: 0; i < 64; i++;
+				w_intra:i is MdMpeg2Tables.intra:i;
+			;;
+		;;
+		if (Get: 1) is 1
+			call Weights: addr w_inter;
+		;;
+		else
+			call Mem.Fill: addr w_inter as ptr<u8> 16 64;
+		;;
+		if over or nw is 0 or nh is 0
+			throw 'a damaged MPEG-2 sequence header';
+		;;
+		call Mem.Copy: addr w_intra_c as ptr<u8> addr w_intra as ptr<u8> 64;
+		call Mem.Copy: addr w_inter_c as ptr<u8> addr w_inter as ptr<u8> 64;
+		seq_w is nw;
+		seq_h is nh;
+		seq_aspect is aspect;
+		# (MPEG-1, until the extension says it's MPEG-2)
+		two is false;
+		seq_progressive is true;
+		chroma is 1;
+		low_delay is false;
+		have_seq is true;
+	[end]
+
+	[Weights: ptr<u8> m: 0;]
+		while int i: 0; i < 64; i++;
+			u8 v: (Get: 8) as u8;
+			if v is 0
+				v is 1;
+			;;
+			m:(MdMpeg2Tables.zigzag:i) is v;
+		;;
+	[end]
+
+	[Extension]
+		int id: (Get: 4);
+		if id is 1
+			call Skip: 8;
+			seq_progressive is ((Get: 1) is 1);
+			chroma is (Get: 2);
+			seq_w is (seq_w & 0xFFF) | ((Get: 2) << 12);
+			seq_h is (seq_h & 0xFFF) | ((Get: 2) << 12);
+			call Skip: 12 + 1 + 8;
+			low_delay is ((Get: 1) is 1);
+			two is true;
+			if chroma is not 1 and chroma is not 2
+				have_seq is false;
+				throw 'MPEG-2 video that isn't 4:2:0 or 4:2:2';
+			;;
+		;;
+		elif id is 2
+			call Skip: 3;
+			if (Get: 1) is 1
+				call Skip: 16;
+				matrix is (Get: 8);
+				if matrix is not 1
+					matrix is 5;
+				;;
+			;;
+		;;
+		elif id is 3
+			if (Get: 1) is 1
+				call Weights: addr w_intra;
+				call Mem.Copy: addr w_intra_c as ptr<u8> addr w_intra as ptr<u8> 64;
+			;;
+			if (Get: 1) is 1
+				call Weights: addr w_inter;
+				call Mem.Copy: addr w_inter_c as ptr<u8> addr w_inter as ptr<u8> 64;
+			;;
+			if (Get: 1) is 1
+				call Weights: addr w_intra_c;
+			;;
+			if (Get: 1) is 1
+				call Weights: addr w_inter_c;
+			;;
+		;;
+		elif id is 8 and header
+			while int i: 0; i < 4; i++;
+				f_code:i is (Get: 4);
+			;;
+			dc_precision is (Get: 2);
+			structure is (Get: 2);
+			top_first is ((Get: 1) is 1);
+			frame_only is ((Get: 1) is 1);
+			conceal is ((Get: 1) is 1);
+			steps_set is ((Get: 1) is 1);
+			vlc_one is ((Get: 1) is 1);
+			alternate is ((Get: 1) is 1);
+			if structure is 0
+				header is false;
+				throw 'a damaged MPEG-2 picture header';
+			;;
+		;;
+	[end]
+
+	[Picture]
+		header is false;
+		if open_ and (structure is 3 or fields is 3)
+			call Finish;
+		;;
+		if not have_seq
+			throw 'MPEG-2 video without its sequence header';
+		;;
+		call Skip: 10;
+		type is (Get: 3);
+		call Skip: 16;
+		while int i: 0; i < 4; i++;
+			f_code:i is 15;
+		;;
+		full_pel:0 is false;
+		full_pel:1 is false;
+		if type is 2 or type is 3
+			full_pel:0 is ((Get: 1) is 1);
+			f_code:0 is (Get: 3);
+			f_code:1 is f_code:0;
+		;;
+		if type is 3
+			full_pel:1 is ((Get: 1) is 1);
+			f_code:2 is (Get: 3);
+			f_code:3 is f_code:2;
+		;;
+		if two
+			full_pel:0 is false;
+			full_pel:1 is false;
+		;;
+		if over or type < 1 or type > 3
+			throw 'an MPEG-2 picture of a kind medialib doesn't decode';
+		;;
+		dc_precision is 0;
+		structure is 3;
+		top_first is true;
+		frame_only is true;
+		conceal is false;
+		steps_set is false;
+		vlc_one is false;
+		alternate is false;
+		header is true;
+	[end]
+
+	# the picture its headers were for: its frame, and what it's predicted from
+	[Begin]
+		header is false;
+		bln pair: open_ and structure is not 3 and fields is not 3 and (fields & structure) is 0;
+		if open_ and not pair
+			call Finish;
+		;;
+		if pair
+			second is true;
+			fields is 3;
+		;;
+		else
+			second is false;
+			open_ is false;
+			if type is 2 and new_ < 0
+				throw 'an MPEG-2 picture whose reference isn't there';
+			;;
+			if type is 3 and (new_ < 0 or old < 0)
+				throw 'an MPEG-2 picture whose reference isn't there';
+			;;
+			mb_w is (seq_w + 15) >> 4;
+			mb_h is (seq_h + 15) >> 4;
+			if two and not seq_progressive
+				mb_h is ((seq_h + 31) >> 5) * 2;
+			;;
+			cur is (Frame);
+			ptr<MdMpeg2Pic> p: (Pic: cur);
+			p.held is true;
+			p.us is now_us;
+			fields is structure;
+			open_ is true;
+			if done_n < mb_w * mb_h
+				if done is not 0
+					free done;
+				;;
+				done_n is mb_w * mb_h;
+				done is new u8[done_n];
+				if done is 0
+					done_n is 0;
+					open_ is false;
+					throw 'out of memory';
+				;;
+			;;
+			call Mem.Fill: done 0 (mb_w * mb_h) as u32;
+		;;
+		ptr<MdMpeg2Pic> p: (Pic: cur);
+		rows_mb is mb_h;
+		dst:0 is p.y;
+		dst:1 is p.u;
+		dst:2 is p.v;
+		dst_ys is p.ys;
+		dst_uvs is p.uvs;
+		if structure is not 3
+			rows_mb is mb_h / 2;
+			if structure is 2
+				dst:0 is dst:0 + p.ys;
+				dst:1 is dst:1 + p.uvs;
+				dst:2 is dst:2 + p.uvs;
+			;;
+			dst_ys is p.ys * 2;
+			dst_uvs is p.uvs * 2;
+		;;
+	[end]
+
+	# a frame nobody needs, of this size
+	[Frame: : int]
+		int i: 0;
+		while i < 6
+			ptr<MdMpeg2Pic> t: (Pic: i);
+			if not t.held and not t.queued
+				break;
+			;;
+			i++;
+		;;
+		if i is 6
+			throw 'too many MPEG-2 pictures at once';
+		;;
+		ptr<MdMpeg2Pic> p: (Pic: i);
+		int stride: mb_w * 16;
+		int c_rows: mb_h * 8 * chroma;
+		if p.y is 0 or p.ys is not stride or p.rows is not c_rows or p.chroma is not chroma
+			if p.y is not 0
+				free p.y;
+				p.y is 0;
+			;;
+			u32 size: (stride * mb_h * 16 + stride * c_rows) as u32;
+			p.y is new u8[size];
+			if p.y is 0
+				throw 'out of memory';
+			;;
+			call Mem.Fill: p.y 128 size;
+			p.u is p.y + stride * mb_h * 16;
+			p.v is p.u + (stride / 2) * c_rows;
+			p.ys is stride;
+			p.uvs is stride / 2;
+			p.rows is c_rows;
+			p.chroma is chroma;
+		;;
+		p.w is seq_w;
+		p.h is seq_h;
+	[end: i]
+
+	# the picture's over: what's missing of it filled in, and what can be shown now queued
+	[Finish]
+		if not open_ return;
+		open_ is false;
+		call Missing;
+		ptr<MdMpeg2Pic> p: (Pic: cur);
+		if type is 3
+			p.held is false;
+			call Queue: cur;
+		;;
+		else
+			if old >= 0
+				ptr<MdMpeg2Pic> o: (Pic: old);
+				o.held is false;
+			;;
+			old is new_;
+			new_ is cur;
+			if low_delay
+				call Queue: cur;
+			;;
+			else
+				call Queue: wait_;
+				wait_ is cur;
+			;;
+		;;
+		cur is -1;
+	[end]
+
+	# a picture to stand in for what's lost: the last one before, if it's alike
+	[Missing]
+		ptr<MdMpeg2Pic> p: (Pic: cur);
+		int from: new_;
+		if type is 3
+			from is old;
+		;;
+		u8 all: 3;
+		while int i: 0; i < mb_w * mb_h; i++;
+			if done:i is all
+				continue;
+			;;
+			int x: i % mb_w;
+			int y: i / mb_w;
+			int ch: 8 * chroma;
+			ptr<u8> y0: p.y + (y * 16 * p.ys + x * 16);
+			if from < 0 or not (Alike: p from)
+				if done:i is 0
+					while int r: 0; r < 16; r++;
+						call Mem.Fill: y0 + r * p.ys 16 16;
+					;;
+					while int r: 0; r < ch; r++;
+						call Mem.Fill: p.u + ((y * ch + r) * p.uvs + x * 8) 128 8;
+						call Mem.Fill: p.v + ((y * ch + r) * p.uvs + x * 8) 128 8;
+					;;
+				;;
+				continue;
+			;;
+			ptr<MdMpeg2Pic> f: (Pic: from);
+			while int r: 0; r < 16; r++;
+				if (done:i & (1 << (r & 1))) is 0
+					call Mem.Copy: y0 + r * p.ys f.y + ((y * 16 + r) * p.ys + x * 16) 16;
+				;;
+			;;
+			while int r: 0; r < ch; r++;
+				if (done:i & (1 << (r & 1))) is 0
+					int at_c: (y * ch + r) * p.uvs + x * 8;
+					call Mem.Copy: p.u + at_c f.u + at_c 8;
+					call Mem.Copy: p.v + at_c f.v + at_c 8;
+				;;
+			;;
+		;;
+	[end]
+
+	[Alike: ptr<MdMpeg2Pic> p: 0; int i: 0; : bln]
+		ptr<MdMpeg2Pic> q: (Pic: i);
+	[end: q.y is not 0 and q.ys is p.ys and q.rows is p.rows and q.chroma is p.chroma]
+
+	# ---- bits
+
+	[Bytes: int from: 0; int to_: 0;]
+		at_ is from;
+		stop is to_;
+		cache is 0;
+		cached is 0;
+		over is false;
+	[end]
+
+	# at least 32 bits into the cache (zeros past the end)
+	[Fill]
+		unsafe
+			if at_ + 4 <= stop
+				ptr<u8> d: data + at_;
+				u32 v: ((d:0 as u32) << 24) | ((d:1 as u32) << 16) | ((d:2 as u32) << 8) | d:3 as u32;
+				cache is cache | ((v as u64) << (32 - cached));
+				cached++ 32;
+				at_++ 4;
+				return;
+			;;
+			while cached <= 32
+				if at_ < stop
+					cache is cache | ((data:at_ as u64) << (56 - cached));
+				;;
+				elif at_ > stop + 8
+					over is true;
+				;;
+				at_++;
+				cached++ 8;
+			;;
+		;;
+	[end]
+
+	[Get: int n: 0; : int]
+		if n is 0 return 0;
+		if cached < 32
+			call Fill;
+		;;
+		int v: (cache >> (64 - n)) as int;
+		cache is cache << n;
+		cached-- n;
+	[end: v]
+
+	[Peek: int n: 0; : int]
+		if cached < 32
+			call Fill;
+		;;
+	[end: (cache >> (64 - n)) as int]
+
+	[Skip: int n: 0;]
+		while n > 24
+			int gone: (Get: 24);
+			n-- 24;
+		;;
+		int rest: (Get: n);
+	[end]
+
+	# a code from one of the tables that give value << 4 | length, up to n bits long
+	[Code: ptr<u16> t: 0; int n: 0; : int]
+		int e: t:(Peek: n);
+		if e is 0
+			throw 'damaged MPEG-2 data';
+		;;
+		cache is cache << (e & 15);
+		cached-- e & 15;
+	[end: e >> 4]
+
+	# ---- a slice
+
+	[Slice: int code: 0; : bln]
+		int row: code - 1;
+		if two and seq_h > 2800
+			row is row + ((Get: 3) << 7);
+		;;
+		if row >= rows_mb
+			throw 'an MPEG-2 slice outside its picture';
+		;;
+		call Scale;
+		while (Get: 1) is 1
+			call Skip: 8;
+			if over return false;
+		;;
+		call NoDc;
+		call NoVectors;
+		ways is 0;
+		motion is 2;
+		mb_y is row;
+		mb_x is -1;
+		bln first: true;
+		while true
+			# how far to the next macroblock that's here
+			int step: 0;
+			while true
+				int v: (Peek: 11);
+				if v is 8
+					step++ 33;
+					call Skip: 11;
+					if over return false;
+					continue;
+				;;
+				if v is 15 and not two
+					call Skip: 11;          # (stuffing)
+					if over return false;
+					continue;
+				;;
+				break;
+			;;
+			step++ (Code: addr MdMpeg2Tables.increment 11);
+			if first
+				mb_x is step - 1;
+				while mb_x >= mb_w and not two
+					# (MPEG-1's slices may begin further on than their row)
+					mb_x-- mb_w;
+					mb_y++;
+				;;
+				first is false;
+			;;
+			else
+				while step > 1
+					call Next;
+					call Skipped;
+					step--;
+				;;
+				call Next;
+			;;
+			if mb_x >= mb_w or mb_y >= rows_mb
+				throw 'an MPEG-2 slice longer than its row';
+			;;
+			call Macroblock;
+			if over
+				throw 'an MPEG-2 slice cut short';
+			;;
+			call Mark;
+			# (23 zeros, the next start code, or nothing left)
+			if (Peek: 23) is 0 or at_ - (cached >> 3) >= stop
+				break;
+			;;
+		;;
+	[end: true]
+
+	[Next]
+		mb_x++;
+		if mb_x >= mb_w
+			if two
+				throw 'an MPEG-2 slice longer than its row';
+			;;
+			mb_x is 0;
+			mb_y++;
+		;;
+		if mb_y >= rows_mb
+			throw 'an MPEG-2 slice outside its picture';
+		;;
+	[end]
+
+	[Mark]
+		if structure is 3
+			done:(mb_y * mb_w + mb_x) is 3;
+			return;
+		;;
+		# (a field's macroblock is half each of the two below one another in the frame)
+		int a: (mb_y & ~1) * mb_w + mb_x;
+		int i: mb_y * 2 * mb_w + mb_x;
+		done:i is (done:i | structure) as u8;
+		i++ mb_w;
+		done:i is (done:i | structure) as u8;
+	[end]
+
+	[Scale]
+		int c: (Get: 5);
+		if c is 0
+			c is 1;
+		;;
+		scale is c * 2;
+		if steps_set
+			scale is MdMpeg2Tables.steps:c;
+		;;
+	[end]
+
+	[NoDc]
+		int v: 128 << dc_precision;
+		dc:0 is v;
+		dc:1 is v;
+		dc:2 is v;
+	[end]
+
+	[NoVectors]
+		while int i: 0; i < 8; i++;
+			pmv:i is 0;
+		;;
+	[end]
+
+	[Skipped]
+		call NoDc;
+		if type is 1
+			throw 'an I picture with a macroblock left out';
+		;;
+		if type is 2
+			call NoVectors;
+			call Still;
+		;;
+		else
+			if ways is 0
+				throw 'damaged MPEG-2 data';
+			;;
+			# (as the last one, but by the frame, or by the field that's the same as this)
+			motion is 2;
+			if structure is not 3
+				motion is 1;
+			;;
+			while int s: 0; s < 2; s++;
+				mv:(s * 2) is pmv:(s * 2);
+				mv:(s * 2 + 1) is pmv:(s * 2 + 1);
+				select:s is structure - 1;
+			;;
+			call Predict: ways;
+		;;
+		call Mark;
+	[end]
+
+	# predicted from the same place
+	[Still]
+		motion is 2;
+		if structure is not 3
+			motion is 1;
+		;;
+		mv:0 is 0;
+		mv:1 is 0;
+		select:0 is structure - 1;
+		ways is 1;
+		call Predict: 1;
+	[end]
+
+	[Macroblock]
+		int flags: 0;
+		if type is 1
+			if (Get: 1) is 1
+				flags is 1;
+			;;
+			elif (Get: 1) is 1
+				flags is 17;
+			;;
+			else
+				throw 'damaged MPEG-2 data';
+			;;
+		;;
+		elif type is 2
+			flags is (Code: addr MdMpeg2Tables.type_p 6);
+		;;
+		else
+			flags is (Code: addr MdMpeg2Tables.type_b 6);
+		;;
+		bln intra: ((flags & 1) is not 0);
+		bln by_field: false;            # (its blocks' rows are a field's each)
+		motion is 2;
+		if structure is not 3
+			motion is 1;
+		;;
+		if (flags & 12) is not 0
+			if structure is not 3 or not frame_only
+				motion is (Get: 2);
+				if motion is 0
+					throw 'damaged MPEG-2 data';
+				;;
+			;;
+		;;
+		if structure is 3 and not frame_only and (flags & 3) is not 0
+			by_field is ((Get: 1) is 1);
+		;;
+		if (flags & 16) is not 0
+			call Scale;
+		;;
+		if (flags & 8) is not 0 or (intra and conceal)
+			call Vectors: 0;
+		;;
+		if (flags & 4) is not 0
+			call Vectors: 1;
+		;;
+		if intra
+			if conceal
+				call Skip: 1;
+			;;
+			else
+				call NoVectors;
+			;;
+			ways is 0;
+		;;
+		else
+			call NoDc;
+			ways is ((flags >> 3) & 1) | ((flags >> 1) & 2);
+			if ways is 0
+				if type is 3
+					throw 'damaged MPEG-2 data';
+				;;
+				call NoVectors;
+				call Still;
+			;;
+			else
+				call Predict: ways;
+			;;
+		;;
+		int blocks: 4 + chroma * 2;
+		int pattern: 0;
+		if intra
+			pattern is (1 << blocks) - 1;
+		;;
+		elif (flags & 2) is not 0
+			pattern is (Code: addr MdMpeg2Tables.pattern 9);
+			if chroma is 2
+				pattern is (pattern << 2) | (Get: 2);
+			;;
+			elif pattern is 0
+				throw 'damaged MPEG-2 data';
+			;;
+		;;
+		if pattern is 0 return;
+		ptr<u8> y0: dst:0 + (mb_y * 16 * dst_ys + mb_x * 16);
+		int c0: mb_y * 8 * chroma * dst_uvs + mb_x * 8;
+		int step: dst_ys;
+		int below_: dst_ys * 8;
+		int c_step: dst_uvs;
+		int c_below: dst_uvs * 8;
+		if by_field
+			step is dst_ys * 2;
+			below_ is dst_ys;
+			if chroma is 2
+				c_step is dst_uvs * 2;
+				c_below is dst_uvs;
+			;;
+		;;
+		while int i: 0; i < blocks; i++;
+			if (pattern & (1 << (blocks - 1 - i))) is 0
+				continue;
+			;;
+			int plane: 0;
+			ptr<u8> o: y0;
+			int stride: step;
+			if i < 4
+				o is o + (i & 1) * 8 + (i >> 1) * below_;
+			;;
+			else
+				plane is 1 + (i & 1);
+				stride is c_step;
+				o is dst:plane + c0 + ((i - 4) >> 1) * c_below;
+			;;
+			int last: 0;
+			if intra
+				last is (Intra: plane);
+			;;
+			else
+				last is (Inter: plane);
+			;;
+			call Put: o stride last intra;
+		;;
+	[end]
+
+	# ---- vectors
+
+	[Vectors: int s: 0;]
+		bln by_field: (structure is 3 and motion is not 2) or (structure is not 3);
+		# two of them: a frame's fields, or a field picture's halves
+		bln both: (structure is 3 and motion is 1) or (structure is not 3 and motion is 2);
+		int n: 1;
+		if both
+			n is 2;
+		;;
+		while int r: 0; r < n; r++;
+			if by_field and motion is not 3
+				select:(r * 2 + s) is (Get: 1);
+			;;
+			int k: r * 4 + s * 2;
+			while int t: 0; t < 2; t++;
+				int was: pmv:(k + t);
+				bln halved: (t is 1 and structure is 3 and motion is not 2);
+				if halved
+					was is was >> 1;
+				;;
+				int v: (Vector: was f_code:(s * 2 + t));
+				mv:(k + t) is v;
+				if halved
+					v is v * 2;
+				;;
+				pmv:(k + t) is v;
+				if motion is 3
+					dmv:t is 0;
+					if (Get: 1) is 1
+						dmv:t is 1 - 2 * (Get: 1);
+					;;
+				;;
+			;;
+		;;
+		if n is 1
+			pmv:(4 + s * 2) is pmv:(s * 2);
+			pmv:(5 + s * 2) is pmv:(s * 2 + 1);
+		;;
+		if full_pel:s
+			mv:(s * 2) is mv:(s * 2) * 2;
+			mv:(s * 2 + 1) is mv:(s * 2 + 1) * 2;
+		;;
+	[end]
+
+	[Vector: int was: 0; int code: 0; : int]
+		if (Peek: 1) is 1
+			call Skip: 1;
+			return was;
+		;;
+		int m: (Code: addr MdMpeg2Tables.motion 10);
+		bln minus: ((Get: 1) is 1);
+		int size: code - 1;
+		if size < 0 or size > 8
+			throw 'damaged MPEG-2 data';
+		;;
+		int delta: ((m - 1) << size) + 1;
+		if size > 0
+			delta++ (Get: size);
+		;;
+		if minus
+			delta is 0 - delta;
+		;;
+		int v: was + delta;
+		int top: 16 << size;
+		if v < 0 - top
+			v++ top * 2;
+		;;
+		if v >= top
+			v-- top * 2;
+		;;
+	[end: v]
+
+	# ---- prediction
+
+	[Predict: int from: 0;]
+		bln mixed: false;
+		if (from & 1) is not 0
+			call Way: 0 false;
+			mixed is true;
+		;;
+		if (from & 2) is not 0
+			call Way: 1 mixed;
+		;;
+	[end]
+
+	[Way: int s: 0; bln mix_: false;]
+		int f: new_;
+		if type is 3 and s is 0
+			f is old;
+		;;
+		if structure is 3
+			if motion is 2
+				call Whole: f mv:(s * 2) mv:(s * 2 + 1) mix_;
+				return;
+			;;
+			if motion is 1
+				while int r: 0; r < 2; r++;
+					call Field: f select:(r * 2 + s) r mv:(r * 4 + s * 2) mv:(r * 4 + s * 2 + 1) 0 8 mix_;
+				;;
+				return;
+			;;
+			# dual prime: each field from the same one, and (by the same vector, scaled for how far off
+			# it is, and nudged) from the other
+			while int r: 0; r < 2; r++;
+				int far: 1;
+				if top_first is (r is 1)
+					far is 3;
+				;;
+				call Field: f r r mv:0 mv:1 0 8 false;
+				int vx: (Half: mv:0 * far) + dmv:0;
+				int vy: (Half: mv:1 * far) + dmv:1 - 1 + r * 2;
+				call Field: f 1 - r r vx vy 0 8 true;
+			;;
+			return;
+		;;
+		if motion is 1
+			call Field: (FieldFrom: f select:s) select:s 0 mv:(s * 2) mv:(s * 2 + 1) 0 16 mix_;
+			return;
+		;;
+		if motion is 2
+			while int r: 0; r < 2; r++;
+				int from: select:(r * 2 + s);
+				call Field: (FieldFrom: f from) from 0 mv:(r * 4 + s * 2) mv:(r * 4 + s * 2 + 1) r * 8 8 mix_;
+			;;
+			return;
+		;;
+		int mine: structure - 1;
+		call Field: (FieldFrom: f mine) mine 0 mv:0 mv:1 0 16 false;
+		int vx: (Half: mv:0) + dmv:0;
+		int vy: (Half: mv:1) + dmv:1 - 1 + mine * 2;
+		call Field: (FieldFrom: f 1 - mine) 1 - mine 0 vx vy 0 16 true;
+	[end]
+
+	# half, to the nearest, halves away from 0
+	[Half: int v: 0; : int]
+		if v > 0 return (v + 1) >> 1;
+	[end: v >> 1]
+
+	# a field picture's reference: the second field's may be the frame's own first
+	[FieldFrom: int f: 0; int parity: 0; : int]
+		if second and type is not 3 and parity is not structure - 1 return cur;
+	[end: f]
+
+	[Whole: int f: 0; int vx: 0; int vy: 0; bln mix_: false;]
+		ptr<MdMpeg2Pic> p: (Pic: cur);
+		if not (Alike: p f)
+			throw 'an MPEG-2 picture whose reference isn't there';
+		;;
+		ptr<MdMpeg2Pic> q: (Pic: f);
+		int x: mb_x * 16;
+		int y: mb_y * 16;
+		call Mc: dst:0 + (y * dst_ys + x) dst_ys q.y q.ys mb_w * 16 mb_h * 16 x * 2 + vx y * 2 + vy 16 16 mix_;
+		int cx: vx / 2;
+		int cy: vy;
+		int rows: 8 * chroma;
+		if chroma is 1
+			cy is vy / 2;
+		;;
+		int o: mb_y * rows * dst_uvs + mb_x * 8;
+		call Mc: dst:1 + o dst_uvs q.u q.uvs mb_w * 8 mb_h * rows mb_x * 16 + cx mb_y * rows * 2 + cy 8 rows mix_;
+		call Mc: dst:2 + o dst_uvs q.v q.uvs mb_w * 8 mb_h * rows mb_x * 16 + cx mb_y * rows * 2 + cy 8 rows mix_;
+	[end]
+
+	# rows of the macroblock, from row from of it, predicted from frame f's field parity. In a frame
+	# picture they're its field to_'s rows; in a field picture, its own.
+	[Field: int f: 0; int parity: 0; int to_: 0; int vx: 0; int vy: 0; int from: 0; int rows: 0; bln mix_: false;]
+		ptr<MdMpeg2Pic> p: (Pic: cur);
+		if f < 0
+			throw 'an MPEG-2 picture whose reference isn't there';
+		;;
+		if not (Alike: p f)
+			throw 'an MPEG-2 picture whose reference isn't there';
+		;;
+		ptr<MdMpeg2Pic> q: (Pic: f);
+		int x: mb_x * 16;
+		int y: mb_y * 16 + from;
+		int d_ys: dst_ys;
+		int d_uvs: dst_uvs;
+		int c_rows: rows * chroma / 2;
+		int cy0: mb_y * 8 * chroma + from * chroma / 2;
+		ptr<u8> d0: dst:0 + (y * dst_ys + x);
+		int dc_: cy0 * dst_uvs + mb_x * 8;
+		if structure is 3
+			y is mb_y * 8;
+			cy0 is mb_y * 4 * chroma;
+			d0 is d0 + to_ * dst_ys;
+			dc_ is dc_ + to_ * dst_uvs;
+			d_ys is dst_ys * 2;
+			d_uvs is dst_uvs * 2;
+		;;
+		call Mc: d0 d_ys q.y + parity * q.ys q.ys * 2 mb_w * 16 mb_h * 8 x * 2 + vx y * 2 + vy 16 rows mix_;
+		int cx: vx / 2;
+		int cy: vy;
+		if chroma is 1
+			cy is vy / 2;
+		;;
+		int lines: mb_h * 4 * chroma;
+		call Mc: dst:1 + dc_ d_uvs q.u + parity * q.uvs q.uvs * 2 mb_w * 8 lines mb_x * 16 + cx cy0 * 2 + cy 8 c_rows mix_;
+		call Mc: dst:2 + dc_ d_uvs q.v + parity * q.uvs q.uvs * 2 mb_w * 8 lines mb_x * 16 + cx cy0 * 2 + cy 8 c_rows mix_;
+	[end]
+
+	# n by m samples from (hx, hy), in halves, of a plane pw by ph; averaged with what's there if mix_
+	[Mc: ptr<u8> o: 0; int os: 0; ptr<u8> s: 0; int ss: 0; int pw: 0; int ph: 0; int hx: 0; int hy: 0; int n: 0; int m: 0; bln mix_: false;]
+		int x: hx >> 1;
+		int y: hy >> 1;
+		int fx: hx & 1;
+		int fy: hy & 1;
+		u8 edge[320];
+		if x < 0 or y < 0 or x + n + fx > pw or y + m + fy > ph
+			# (past the edges: the nearest samples. Only a damaged stream's, or a careless encoder's)
+			while int r: 0; r <= m; r++;
+				int yy: y + r;
+				if yy < 0
+					yy is 0;
+				;;
+				if yy >= ph
+					yy is ph - 1;
+				;;
+				while int c: 0; c <= n; c++;
+					int xx: x + c;
+					if xx < 0
+						xx is 0;
+					;;
+					if xx >= pw
+						xx is pw - 1;
+					;;
+					edge:(r * 17 + c) is s:(yy * ss + xx);
+				;;
+			;;
+			s is addr edge;
+			ss is 17;
+		;;
+		else
+			s is s + (y * ss + x);
+		;;
+		unsafe
+			while int r: 0; r < m; r++;
+				ptr<u8> a: s + r * ss;
+				ptr<u8> b: a + ss;
+				ptr<u8> t: o + r * os;
+				if mix_
+					if fx is 0 and fy is 0
+						while int c: 0; c < n; c++;
+							t:c is ((t:c + a:c + 1) >> 1) as u8;
+						;;
+					;;
+					elif fy is 0
+						while int c: 0; c < n; c++;
+							t:c is ((t:c + ((a:c + a:(c + 1) + 1) >> 1) + 1) >> 1) as u8;
+						;;
+					;;
+					elif fx is 0
+						while int c: 0; c < n; c++;
+							t:c is ((t:c + ((a:c + b:c + 1) >> 1) + 1) >> 1) as u8;
+						;;
+					;;
+					else
+						while int c: 0; c < n; c++;
+							t:c is ((t:c + ((a:c + a:(c + 1) + b:c + b:(c + 1) + 2) >> 2) + 1) >> 1) as u8;
+						;;
+					;;
+				;;
+				elif fx is 0 and fy is 0
+					ptr<u64> from: a as ptr<u64>;
+					ptr<u64> to_: t as ptr<u64>;
+					to_:0 is from:0;
+					if n is 16
+						to_:1 is from:1;
+					;;
+				;;
+				elif fy is 0
+					while int c: 0; c < n; c++;
+						t:c is ((a:c + a:(c + 1) + 1) >> 1) as u8;
+					;;
+				;;
+				elif fx is 0
+					while int c: 0; c < n; c++;
+						t:c is ((a:c + b:c + 1) >> 1) as u8;
+					;;
+				;;
+				else
+					while int c: 0; c < n; c++;
+						t:c is ((a:c + a:(c + 1) + b:c + b:(c + 1) + 2) >> 2) as u8;
+					;;
+				;;
+			;;
+		;;
+	[end]
+
+	# ---- coefficients, into block: each gives the last one's place in the scan
+
+	[Intra: int plane: 0; : int]
+		int size: 0;
+		if plane is 0
+			size is (Code: addr MdMpeg2Tables.size_y 9);
+		;;
+		else
+			size is (Code: addr MdMpeg2Tables.size_c 10);
+		;;
+		if size > 0
+			int v: (Get: size);
+			if v < (1 << (size - 1))
+				v is v - (1 << size) + 1;
+			;;
+			dc:plane is dc:plane + v;
+		;;
+		call Mem.Fill: addr block as ptr<u8> 0 256;
+		int first: dc:plane * (8 >> dc_precision);
+		if first < -2048
+			first is -2048;
+		;;
+		if first > 2047
+			first is 2047;
+		;;
+		block:0 is first;
+		ptr<u8> weight: addr w_intra;
+		if plane > 0 and chroma is 2
+			weight is addr w_intra_c;
+		;;
+		ptr<int> table: addr MdMpeg2Tables.coeff0;
+		if vlc_one
+			table is addr MdMpeg2Tables.coeff1;
+		;;
+	[end: (Rest: table weight 0 1 first)]
+
+	[Inter: int plane: 0; : int]
+		call Mem.Fill: addr block as ptr<u8> 0 256;
+		ptr<u8> weight: addr w_inter;
+		if plane > 0 and chroma is 2
+			weight is addr w_inter_c;
+		;;
+		int at0: -1;
+		int sum: 0;
+		# (a first 1 is the code for a level of 1 and no run, here where no block can be over)
+		if (Peek: 1) is 1
+			int v: (3 * weight:0 * scale) >> 5;
+			if not two and (v & 1) is 0 and v > 0
+				v--;
+			;;
+			if (Get: 2) is 3
+				v is 0 - v;
+			;;
+			block:0 is v;
+			sum is v;
+			at0 is 0;
+		;;
+	[end: (Rest: addr MdMpeg2Tables.coeff0 weight at0 0 sum)]
+
+	[Rest: ptr<int> table: 0; ptr<u8> weight: 0; int k: 0; int intra: 0; int sum: 0; : int]
+		ptr<u8> scan: addr MdMpeg2Tables.zigzag;
+		if alternate
+			scan is addr MdMpeg2Tables.alternate;
+		;;
+		ptr<int> b: addr block;
+		int q: scale;
+		int half_: 1 - intra;
+		bln mpeg2: two;
+		unsafe
+			while true
+				if cached < 32
+					call Fill;
+				;;
+				int v: (cache >> 48) as int;
+				int e: 0;
+				if v >= 1024
+					e is table:(v >> 6);
+				;;
+				else
+					e is table:(1024 + v);
+				;;
+				int n: e & 31;
+				int run: e >> 12;
+				int level: (e >> 5) & 127;
+				bln minus: false;
+				if run < 62
+					if n is 0
+						throw 'damaged MPEG-2 data';
+					;;
+					minus is (((v >> (15 - n)) & 1) is 1);
+					if n is 16
+						minus is (((cache >> 47) & 1) is 1);
+					;;
+					cache is cache << (n + 1);
+					cached-- n + 1;
+				;;
+				elif run is 62
+					cache is cache << n;
+					cached-- n;
+					break;
+				;;
+				else
+					# the escape: the run and level themselves
+					run is (cache >> 52) as int & 63;
+					cache is cache << 12;
+					cached-- 12;
+					if mpeg2
+						level is (Get: 12);
+						if level > 2047
+							level is level - 4096;
+						;;
+					;;
+					else
+						level is (Get: 8);
+						if level is 0
+							level is (Get: 8);
+						;;
+						elif level is 128
+							level is (Get: 8) - 256;
+						;;
+						elif level > 128
+							level is level - 256;
+						;;
+					;;
+					if level is 0
+						throw 'damaged MPEG-2 data';
+					;;
+					if level < 0
+						minus is true;
+						level is 0 - level;
+					;;
+				;;
+				k++ run + 1;
+				if k > 63
+					throw 'damaged MPEG-2 data';
+				;;
+				int c: ((level * 2 + half_) * weight:(scan:k) * q) >> 5;
+				if not mpeg2 and (c & 1) is 0 and c > 0
+					c--;
+				;;
+				if minus
+					c is 0 - c;
+					if c < -2048
+						c is -2048;
+					;;
+				;;
+				elif c > 2047
+					c is 2047;
+				;;
+				b:(scan:k) is c;
+				sum is sum + c;
+			;;
+			if mpeg2 and (sum & 1) is 0
+				# (mismatch control: so no sum's even)
+				b:63 is b:63 ^ 1;
+				# (by itself that's under a quarter of a step, so to a block that's flat it matters
+				# only if what it's added to is halfway)
+				if k > 0 or (b:0 & 7) is 4
+					k is 63;
+				;;
+			;;
+		;;
+	[end: k]
+
+	# the inverse DCT of block, to the 8 by 8 samples at o: put there (intra), or added to what is
+	[Put: ptr<u8> o: 0; int stride: 0; int last: 0; bln intra: false;]
+		ptr<int> b: addr block;
+		unsafe
+			if last <= 0
+				# (flat)
+				int v: (b:0 + 4) >> 3;
+				if intra
+					if v < 0
+						v is 0;
+					;;
+					if v > 255
+						v is 255;
+					;;
+					u32 four: (v as u32) * 0x01010101;
+					while int r: 0; r < 8; r++;
+						ptr<u32> t: (o + r * stride) as ptr<u32>;
+						t:0 is four;
+						t:1 is four;
+					;;
+					return;
+				;;
+				if v is 0 return;
+				while int r: 0; r < 8; r++;
+					ptr<u8> t: o + r * stride;
+					while int c: 0; c < 8; c++;
+						int x: t:c + v;
+						if (x & -256) is not 0
+							if x < 0
+								x is 0;
+							;;
+							else
+								x is 255;
+							;;
+						;;
+						t:c is x as u8;
+					;;
+				;;
+				return;
+			;;
+			# (cosines of k pi / 16 times 4096; the rows keep 3 bits more than whole numbers)
+			while int r: 0; r < 8; r++;
+				ptr<int> x: b + r * 32;
+				int x0: x:0;
+				int x1: x:1;
+				int x2: x:2;
+				int x3: x:3;
+				int x4: x:4;
+				int x5: x:5;
+				int x6: x:6;
+				int x7: x:7;
+				if (x1 | x2 | x3 | x4 | x5 | x6 | x7) is 0
+					if x0 is not 0
+						int v: (x0 * 2896 + 512) >> 10;
+						while int c: 0; c < 8; c++;
+							x:c is v;
+						;;
+					;;
+					continue;
+				;;
+				int e0: (x0 + x4) * 2896 + 512;
+				int e1: (x0 - x4) * 2896 + 512;
+				int e2: x2 * 1567 - x6 * 3784;
+				int e3: x2 * 3784 + x6 * 1567;
+				int o0: x1 * 4017 + x3 * 3406 + x5 * 2276 + x7 * 799;
+				int o1: x1 * 3406 - x3 * 799 - x5 * 4017 - x7 * 2276;
+				int o2: x1 * 2276 - x3 * 4017 + x5 * 799 + x7 * 3406;
+				int o3: x1 * 799 - x3 * 2276 + x5 * 3406 - x7 * 4017;
+				x:0 is (e0 + e3 + o0) >> 10;
+				x:7 is (e0 + e3 - o0) >> 10;
+				x:1 is (e1 + e2 + o1) >> 10;
+				x:6 is (e1 + e2 - o1) >> 10;
+				x:2 is (e1 - e2 + o2) >> 10;
+				x:5 is (e1 - e2 - o2) >> 10;
+				x:3 is (e0 - e3 + o3) >> 10;
+				x:4 is (e0 - e3 - o3) >> 10;
+			;;
+			int y[8];
+			while int c: 0; c < 8; c++;
+				ptr<int> x: b + c * 4;
+				int x0: x:0;
+				int x1: x:8;
+				int x2: x:16;
+				int x3: x:24;
+				int x4: x:32;
+				int x5: x:40;
+				int x6: x:48;
+				int x7: x:56;
+				int e0: (x0 + x4) * 2896 + 32768;
+				int e1: (x0 - x4) * 2896 + 32768;
+				int e2: x2 * 1567 - x6 * 3784;
+				int e3: x2 * 3784 + x6 * 1567;
+				int o0: x1 * 4017 + x3 * 3406 + x5 * 2276 + x7 * 799;
+				int o1: x1 * 3406 - x3 * 799 - x5 * 4017 - x7 * 2276;
+				int o2: x1 * 2276 - x3 * 4017 + x5 * 799 + x7 * 3406;
+				int o3: x1 * 799 - x3 * 2276 + x5 * 3406 - x7 * 4017;
+				y:0 is (e0 + e3 + o0) >> 16;
+				y:7 is (e0 + e3 - o0) >> 16;
+				y:1 is (e1 + e2 + o1) >> 16;
+				y:6 is (e1 + e2 - o1) >> 16;
+				y:2 is (e1 - e2 + o2) >> 16;
+				y:5 is (e1 - e2 - o2) >> 16;
+				y:3 is (e0 - e3 + o3) >> 16;
+				y:4 is (e0 - e3 - o3) >> 16;
+				ptr<u8> t: o + c;
+				while int r: 0; r < 8; r++;
+					int v: y:r;
+					if not intra
+						v is v + t:0;
+					;;
+					if (v & -256) is not 0
+						if v < 0
+							v is 0;
+						;;
+						else
+							v is 255;
+						;;
+					;;
+					t:0 is v as u8;
+					t is t + stride;
+				;;
+			;;
+		;;
+	[end]
+}

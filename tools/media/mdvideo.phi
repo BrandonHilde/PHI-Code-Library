@@ -5,6 +5,7 @@
 #   mdvideo FILE                     # every picture
 #   mdvideo FILE SEEK_MS             # from the last key frame at or before that time, as a player seeks
 #   mdvideo FILE SEEK_MS N OUT       # and picture N's samples written to OUT (SEEK_MS 0: from the start)
+#   mdvideo FILE SEEK_MS all OUT     # and every picture's, one after another
 use medialib;
 use data.crc32;
 use user.wholefile;
@@ -65,10 +66,16 @@ phi.MdVideoTool:Program
 	int dump: -1;
 	if words > 3
 		dump is (Number: word:2);
+		if word:2 is 'all'
+			dump is -2;
+		;;
 	;;
 	int shown: 0;
 	int bad: 0;
 	int keys: 0;
+	ptr<u8> every: 0;               # (all of them)
+	int every_n: 0;
+	int every_room: 0;
 	while u32 j: 0; j < m.vcount; j++;
 		ptr<MdPacket> p: m.vpackets + j * sizeof MdPacket;
 		if p.flags is not 0
@@ -99,6 +106,9 @@ phi.MdVideoTool:Program
 			call Picture;
 		;;
 	;;
+	if dump is -2
+		int wrote_: (OS.WriteFile: word:3 every every_n);
+	;;
 	log 'shown ' shown ' bad ' bad ' took ' (OS.GetTicks) - t0 '\n';
 
 	[Picture]
@@ -120,7 +130,7 @@ phi.MdVideoTool:Program
 			call cuv is Crc32.Add: cuv v.out_v + y * v.uvs (cw * bps) as u32;
 		;;
 		log 'frame ' shown ' us ' v.us ' size ' v.w 'x' v.h ' crc ' cy '/' cuv '\n';
-		if shown is dump
+		if shown is dump or dump is -2
 			ptr<u8> pic: new u8[(v.w * v.h + 2 * cw * ch) * bps];
 			int n: 0;
 			while int y: 0; y < v.h; y++;
@@ -135,7 +145,22 @@ phi.MdVideoTool:Program
 				call Mem.Copy: pic + n v.out_v + y * v.uvs (cw * bps) as u32;
 				n++ cw * bps;
 			;;
-			int wrote: (OS.WriteFile: word:3 pic n);
+			if dump is -2
+				if every_n + n > every_room
+					every_room is (every_n + n) * 2;
+					ptr<u8> grown: new u8[every_room];
+					call Mem.Copy: grown every every_n as u32;
+					if every is not 0
+						free every;
+					;;
+					every is grown;
+				;;
+				call Mem.Copy: every + every_n pic n as u32;
+				every_n++ n;
+			;;
+			else
+				int wrote: (OS.WriteFile: word:3 pic n);
+			;;
 			free pic;
 		;;
 		shown++;
