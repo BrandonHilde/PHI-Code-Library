@@ -221,3 +221,6 @@ size sets is made.
   Wikimedia Commons (`philosophy.oga`), an AAC clip made here (`tools/media/make_aac_test.py`), and
   Opus files made here from that recording and made sounds (`tools/media/make_opus_test.py`);
   `sound/`, made sounds in the other sound codecs (`tools/media/make_sound_test.py`).
+  `sound/` and `video/` aren't in the repository: make them with that and
+  `tools/media/make_video_test.py` (they need ffmpeg; another version of it than 7.1's may make them a
+  little differently) before running `test_sound` and `test_video`, which stop without them.
