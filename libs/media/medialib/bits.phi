@@ -1,0 +1,113 @@
+# Bits from bytes, the first bit of each byte its highest: what most codecs' streams are read as.
+# Past the end it gives zeros and sets over, so a reader checks once (a block, a row) rather than at
+# every number, and can't read outside its bytes.
+#
+#   MdBits b;
+#   call b.Init: data length;
+#   int v: (b.Get: 5);                       # the next 5 bits
+#   u32 next: (b.Peek: 16);                  # the next 16, not taken
+#   call b.Skip: 3;
+#   if b.over ...                            # read past the end
+
+struct.MdBits
+{
+	ptr<u8> data;
+	int stop;                   # its bytes
+	int at_;                    # the next byte to go into cache
+	u64 cache;                  # its top bits are the next
+	int cached;                 # how many of them
+	int owed;                   # zeros put in past the end
+	bln over;
+
+	[Init: ptr<u8> p: 0; int n: 0;]
+		data is p;
+		stop is n;
+		at_ is 0;
+		cache is 0;
+		cached is 0;
+		owed is 0;
+		over is false;
+	[end]
+
+	[Fill]
+		unsafe
+			while cached <= 56
+				if at_ < stop
+					cache is cache | ((data:at_ as u64) << (56 - cached));
+					at_++;
+				;;
+				else
+					owed++ 8;
+				;;
+				cached++ 8;
+			;;
+		;;
+	[end]
+
+	# the next n bits (0 to 32)
+	[Get: int n: 0; : u32]
+		if n <= 0 return 0;
+		if cached < n
+			call Fill;
+		;;
+		u32 v: (cache >> (64 - n)) as u32;
+		cache is cache << n;
+		cached-- n;
+		if cached < owed
+			over is true;
+		;;
+	[end: v]
+
+	# the next bit, as a yes or no
+	[Flag: : bln]
+	[end: (Get: 1) is not 0]
+
+	# the next n bits (1 to 32) as a signed number
+	[Signed: int n: 0; : int]
+		int v: (Get: n) as int;
+		int up: 32 - n;
+	[end: (v << up) >> up]
+
+	# the next n bits (1 to 32), not taken
+	[Peek: int n: 0; : u32]
+		if cached < n
+			call Fill;
+		;;
+	[end: (cache >> (64 - n)) as u32]
+
+	[Skip: int n: 0;]
+		while n > 32
+			u32 gone: (Get: 32);
+			n-- 32;
+			if over return;
+		;;
+		u32 rest: (Get: n);
+	[end]
+
+	# how many bits have been taken
+	[Pos: : int]
+	[end: at_ * 8 + owed - cached]
+
+	# on to bit n (from the first)
+	[Seek: int n: 0;]
+		at_ is n >> 3;
+		cache is 0;
+		cached is 0;
+		owed is 0;
+		over is false;
+		if at_ > stop
+			at_ is stop;
+			over is true;
+		;;
+		u32 gone: (Get: n & 7);
+	[end]
+
+	# past what's left of the byte begun
+	[Align]
+		u32 gone: (Get: cached & 7);
+	[end]
+
+	# how many bits are left
+	[Left: : int]
+	[end: (stop - at_) * 8 + cached - owed]
+}

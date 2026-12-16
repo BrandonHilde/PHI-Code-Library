@@ -1,0 +1,485 @@
+# ALAC, Apple Lossless: every sample the encoder's. A packet is a frame of up to frame_length samples
+# (4096 from Apple's and ffmpeg's encoders): elements of one channel or a pair, each with an adaptive
+# linear predictor's coefficients and what it left over, coded with a Golomb code that adapts to it
+# (or the samples as they are), a pair kept as a mix and a difference, and a deep stream's lowest
+# bytes apart. Written from Apple's description and reference decoder (github.com/macosforge/alac,
+# Apache License 2.0).
+#
+#   ptr<MdAlac> d: (MdAlac.New);
+#   bln ok: (d.Setup: cookie length);         # the 24 bytes of ALACSpecificConfig
+#   int n: (d.Decode: packet size);           # d.pcm: n of left, right, 16 bits; or -1 (MdAlac.error)
+#
+# What's given is the top 16 bits of a deeper stream's samples, as they are.
+
+use memory.mem;
+use medialib.bits;
+use medialib.mix;
+
+struct.MdAlac
+{
+	# the cookie's
+	int frame_length;
+	int depth;
+	int pb;                     # the Golomb code's tuning: how fast it adapts,
+	int mb;                     # where it starts,
+	int kb;                     # and its longest low part
+	int channels;
+	int rate;
+	bln ready;
+	MdBits b;
+	ptr<int> work;              # [channel][frame_length], in the order the packet has them
+	ptr<int> left_over;         # frame_length: a predictor's remainder
+	ptr<i16> pcm;
+	int frames;
+	MdMix mix;
+	int coef[64];               # [channel of the element][coefficient]
+
+	[Setup: ptr<u8> p: 0; int n: 0; : bln]
+		ready is false;
+		# (some files keep it in boxes: 'frma' and 'alac' with a version and flags before it)
+		if n >= 12 and (MdMedia.Is: p + 4 'frma')
+			p is p + 12;
+			n-- 12;
+		;;
+		if n >= 12 and (MdMedia.Is: p + 4 'alac')
+			p is p + 12;
+			n-- 12;
+		;;
+		if n < 24
+			MdAlac.error is 'ALAC without its setup';
+			return false;
+		;;
+		frame_length is (MdMedia.U32BE: p) as int;
+		depth is p:5;
+		pb is p:6;
+		mb is p:7;
+		kb is p:8;
+		channels is p:9;
+		rate is (MdMedia.U32BE: p + 20) as int;
+		if frame_length < 1 or frame_length > 65536 or channels < 1 or channels > 8 or rate < 1 or kb > 31 or (depth is not 16 and depth is not 20 and depth is not 24 and depth is not 32)
+			MdAlac.error is 'an ALAC setup I can\'t play';
+			return false;
+		;;
+		call Release;
+		work is new int[channels * frame_length];
+		left_over is new int[frame_length];
+		pcm is new i16[frame_length * 2];
+		if work is 0 or left_over is 0 or pcm is 0
+			MdAlac.error is 'out of memory';
+			call Release;
+			return false;
+		;;
+		call mix.Layout: (MdAlac.Speakers: channels);
+		ready is true;
+	[end: true]
+
+	[Release]
+		call MdAlac.FreeIf: work as ptr<u8>;
+		call MdAlac.FreeIf: left_over as ptr<u8>;
+		call MdAlac.FreeIf: pcm as ptr<u8>;
+		work is 0;
+		left_over is 0;
+		pcm is 0;
+		ready is false;
+	[end]
+
+	[Decode: ptr<u8> p: 0; int length: 0; : int]
+		frames is 0;
+		int n: 0;
+		if call n is DecodeInner: p length throws err
+			MdAlac.error is err.text;
+			return -1;
+		;;
+		frames is n;
+	[end: n]
+
+	[DecodeInner: ptr<u8> p: 0; int length: 0; : int]
+		if not ready
+			throw 'ALAC without its setup';
+		;;
+		call b.Init: p length;
+		call Mem.Fill: work as ptr<u8> 0 (channels * frame_length * 4) as u32;
+		int n: frame_length;
+		int c: 0;
+		bln any: false;
+		while c < channels and not b.over
+			int tag: (b.Get: 3) as int;
+			if tag is 7
+				break;
+			;;
+			if tag is 0 or tag is 3
+				n is (Element: c 1);
+				c++;
+				any is true;
+			;;
+			elif tag is 1
+				if c + 2 > channels
+					throw 'an ALAC packet of more channels than its setup says';
+				;;
+				n is (Element: c 2);
+				c++ 2;
+				any is true;
+			;;
+			elif tag is 4
+				# data for something else: passed over
+				call b.Skip: 4;
+				bln align: (b.Flag);
+				int count: (b.Get: 8) as int;
+				if count is 255
+					count++ (b.Get: 8) as int;
+				;;
+				if align
+					call b.Align;
+				;;
+				call b.Skip: count * 8;
+			;;
+			elif tag is 6
+				int count: (b.Get: 4) as int;
+				if count is 15
+					count++ (b.Get: 8) as int - 1;
+				;;
+				call b.Skip: count * 8;
+			;;
+			else
+				throw 'an ALAC packet with an element I don\'t know';
+			;;
+		;;
+		if b.over or not any
+			throw 'an ALAC packet cut short';
+		;;
+		call Output: n;
+	[end: n]
+
+	# One element: ch channels (1 or 2) into work's, from channel c. How many samples it has.
+	[Element: int c: 0; int ch: 1; : int]
+		call b.Skip: 4;
+		if (b.Get: 12) is not 0
+			throw 'a damaged ALAC packet';
+		;;
+		bln partial: (b.Flag);
+		int shifted: (b.Get: 2) as int * 8;
+		bln raw: (b.Flag);
+		if shifted >= depth
+			throw 'a damaged ALAC packet';
+		;;
+		int n: frame_length;
+		if partial
+			n is (b.Get: 32) as int;
+			if n < 1 or n > frame_length
+				throw 'a damaged ALAC packet';
+			;;
+		;;
+		ptr<int> u: work + c * frame_length * 4;
+		ptr<int> v: u;
+		if ch is 2
+			v is u + frame_length * 4;
+		;;
+		if raw
+			while int i: 0; i < n; i++;
+				u:i is (b.Signed: depth);
+				if ch is 2
+					v:i is (b.Signed: depth);
+				;;
+				if b.over
+					throw 'an ALAC packet cut short';
+				;;
+			;;
+			return n;
+		;;
+		int bits: depth - shifted + ch - 1;
+		int mix_bits: (b.Get: 8) as int;
+		int mix_res: (b.Signed: 8);
+		int modes[2];
+		int dens[2];
+		int factors[2];
+		int orders[2];
+		while int k: 0; k < ch; k++;
+			modes:k is (b.Get: 4) as int;
+			dens:k is (b.Get: 4) as int;
+			factors:k is (b.Get: 3) as int;
+			orders:k is (b.Get: 5) as int;
+			while int i: 0; i < orders:k; i++;
+				coef:(k * 32 + i) is (b.Signed: 16);
+			;;
+		;;
+		# the lowest bytes of each sample, kept apart: read when the rest are done
+		int low_at: (b.Pos);
+		if shifted > 0
+			call b.Seek: low_at + shifted * ch * n;
+		;;
+		while int k: 0; k < ch; k++;
+			call Golomb: n bits (pb * factors:k) / 4;
+			ptr<int> o: u;
+			if k is 1
+				o is v;
+			;;
+			if modes:k is not 0
+				call Predict: left_over left_over n (addr coef) 31 bits 0;
+			;;
+			call Predict: left_over o n (addr coef) + k * 128 orders:k bits dens:k;
+		;;
+		if b.over
+			throw 'an ALAC packet cut short';
+		;;
+		if ch is 2 and mix_res is not 0
+			if mix_bits > 31
+				throw 'a damaged ALAC packet';
+			;;
+			unsafe
+				while int i: 0; i < n; i++;
+					int d: v:i;
+					int l: u:i + d - ((mix_res * d) >> mix_bits);
+					u:i is l;
+					v:i is l - d;
+				;;
+			;;
+		;;
+		if shifted > 0
+			int after: (b.Pos);
+			call b.Seek: low_at;
+			while int i: 0; i < n; i++;
+				u:i is (u:i << shifted) | (b.Get: shifted) as int;
+				if ch is 2
+					v:i is (v:i << shifted) | (b.Get: shifted) as int;
+				;;
+			;;
+			call b.Seek: after;
+		;;
+	[end: n]
+
+	# a channel's remainder: an adaptive Golomb code, runs of zeros where it's been small for a while
+	[Golomb: int n: 0; int bits: 0; int speed: 0;]
+		int mean: mb;
+		int zero: 0;
+		int i: 0;
+		ptr<int> o: left_over;
+		while i < n
+			int m: (mean >> 9) + 3;
+			int k: 0;
+			while m > 1
+				m is m >> 1;
+				k++;
+			;;
+			if k > kb
+				k is kb;
+			;;
+			int x: (Code: k (1 << k) - 1 bits);
+			int d: x + zero;
+			int half: (d + 1) >> 1;
+			if (d & 1) is 1
+				half is 0 - half;
+			;;
+			o:i is half;
+			i++;
+			mean is mean + speed * d - ((speed * mean) >> 9);
+			if x > 0xFFFF
+				mean is 0xFFFF;
+			;;
+			zero is 0;
+			if mean < 128 and i < n
+				# a run of zeros
+				int lead: 0;
+				int t: mean;
+				while t > 0
+					t is t >> 1;
+					lead++;
+				;;
+				k is 8 - lead + ((mean + 16) >> 6);
+				int run: (Code: k ((1 << k) - 1) & ((1 << kb) - 1) 16);
+				if run < 0 or run > n - i
+					throw 'a damaged ALAC packet';
+				;;
+				unsafe
+					while int j: 0; j < run; j++;
+						o:(i + j) is 0;
+					;;
+				;;
+				i++ run;
+				zero is 1;
+				if run >= 65535
+					zero is 0;
+				;;
+				mean is 0;
+			;;
+			if b.over
+				throw 'an ALAC packet cut short';
+			;;
+		;;
+	[end]
+
+	# one number: up to 8 ones and a zero, times m, and the low part in k bits (or one less, when
+	# they're 0 or 1); after 9 ones, the number as it is in whole bits
+	[Code: int k: 0; int m: 0; int whole: 0; : int]
+		u32 next: (b.Peek: 9);
+		int pre: 0;
+		while pre < 9 and ((next >> (8 - pre)) & 1) is 1
+			pre++;
+		;;
+		if pre is 9
+			call b.Skip: 9;
+			return (b.Get: whole) as int;
+		;;
+		call b.Skip: pre + 1;
+		if k <= 1 return pre * m;
+		int v: (b.Peek: k) as int;
+		if v >= 2
+			call b.Skip: k;
+			return pre * m + v - 1;
+		;;
+		call b.Skip: k - 1;
+	[end: pre * m]
+
+	# a predictor's remainder r made samples o (which can be the same place), its coefficients w
+	# moving a step at a time towards what would have done better
+	[Predict: ptr<int> r: 0; ptr<int> o: 0; int n: 0; ptr<int> w: 0; int order: 0; int bits: 0; int den: 0;]
+		int up: 32 - bits;
+		unsafe
+			o:0 is r:0;
+			if order is 0
+				while int i: 1; i < n; i++;
+					o:i is r:i;
+				;;
+				return;
+			;;
+			int first: order + 1;
+			if order is 31 or first > n
+				first is n;
+			;;
+			while int i: 1; i < first; i++;
+				o:i is ((r:i + o:(i - 1)) << up) >> up;
+			;;
+			int half: 0;
+			if den > 0
+				half is 1 << (den - 1);
+			;;
+			while int i: first; i < n; i++;
+				ptr<int> p: o + (i - 1) * 4;       # (p:(0 - k) is the sample k before the last)
+				int top: o:(i - order - 1);
+				int sum: half;
+				while int k: 0; k < order; k++;
+					sum is sum + w:k * (p:(0 - k) - top);
+				;;
+				int e: r:i;
+				o:i is ((e + top + (sum >> den)) << up) >> up;
+				if e > 0
+					int k: order - 1;
+					while k >= 0 and e > 0
+						int d: top - p:(0 - k);
+						if d > 0
+							w:k is ((w:k - 1) << 16) >> 16;
+							e is e - (order - k) * (d >> den);
+						;;
+						elif d < 0
+							w:k is ((w:k + 1) << 16) >> 16;
+							e is e - (order - k) * ((0 - d) >> den);
+						;;
+						k--;
+					;;
+				;;
+				elif e < 0
+					int k: order - 1;
+					while k >= 0 and e < 0
+						int d: top - p:(0 - k);
+						if d > 0
+							w:k is ((w:k + 1) << 16) >> 16;
+							e is e - (order - k) * ((0 - d) >> den);
+						;;
+						elif d < 0
+							w:k is ((w:k - 1) << 16) >> 16;
+							e is e - (order - k) * (d >> den);
+						;;
+						k--;
+					;;
+				;;
+			;;
+		;;
+	[end]
+
+	[Output: int n: 0;]
+		int down: depth - 16;
+		ptr<int> l: work;
+		unsafe
+			if channels <= 2
+				ptr<int> r: l;
+				if channels is 2
+					r is l + frame_length * 4;
+				;;
+				while int i: 0; i < n; i++;
+					pcm:(i * 2) is (l:i >> down) as i16;
+					pcm:(i * 2 + 1) is (r:i >> down) as i16;
+				;;
+				return;
+			;;
+			while int i: 0; i < n; i++;
+				int a: 0;
+				int z: 0;
+				while int c: 0; c < channels; c++;
+					int v: l:(c * frame_length + i) >> down;
+					a is a + v * mix.l:c;
+					z is z + v * mix.r:c;
+				;;
+				pcm:(i * 2) is (a >> 14) as i16;
+				pcm:(i * 2 + 1) is (z >> 14) as i16;
+			;;
+		;;
+	[end]
+}
+
+phi.MdAlac:Library
+{
+	str error: [80];
+
+	[New: : ptr<MdAlac>]
+		ptr<MdAlac> d: new MdAlac;
+		if d is 0 return 0 as ptr<MdAlac>;
+		call Mem.Fill: d as ptr<u8> 0 sizeof MdAlac;
+	[end: d]
+
+	[Free: ptr<MdAlac> d: 0;]
+		if d is 0 return;
+		call d.Release;
+		free d;
+	[end]
+
+	[FreeIf: ptr<u8> p: 0;]
+		if p is not 0
+			free p;
+		;;
+	[end]
+
+	# what each of ch channels is for, in a packet's order (the centre first; 7.1's second pair is
+	# the front's, between the centre and the sides)
+	[Speakers: int ch: 0; : ptr<u8>]
+		if ch is 1 return 'M';
+		if ch is 2 return 'LR';
+		if ch is 3 return 'CLR';
+		if ch is 4 return 'CLRc';
+		if ch is 5 return 'CLRlr';
+		if ch is 6 return 'CLRlrE';
+		if ch is 7 return 'CLRlrcE';
+	[end: 'CLRLRlrE']
+
+	# a container's ALAC, its packets listed: the decoder made, and the packets' times (each but the
+	# last is frame_length samples)
+	[OpenPackets: ptr<MdMedia> m: 0; : bln]
+		m.alac is (New);
+		if m.alac is 0
+			error is 'out of memory';
+			return false;
+		;;
+		ptr<u8> priv: m.a_priv;
+		int n: m.a_priv_len as int;
+		if m.format is MdMedia.MP4 and n >= 4
+			# (its box's version and flags)
+			priv is priv + 4;
+			n-- 4;
+		;;
+		if not (m.alac.Setup: priv n) return false;
+		m.rate is m.alac.rate;
+		m.channels is m.alac.channels;
+		while u32 k: 0; k < m.packet_count; k++;
+			ptr<MdPacket> p: m.packets + k * sizeof MdPacket;
+			p.us is (MdFlac.Us: (k as i64) * m.alac.frame_length m.rate);
+		;;
+	[end: true]
+}

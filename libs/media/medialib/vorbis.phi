@@ -81,6 +81,25 @@ phi.MdVorbis:Library
 		call Mem.Fill: d as ptr<u8> 0 sizeof MdVorbis;
 	[end: d]
 
+	# a file's packets' times, worked out from their block sizes (Ogg says only when some pages end,
+	# and WebM's are rounded to a millisecond)
+	[Times: ptr<MdMedia> m: 0;]
+		if m.rate < 1 return;
+		i64 sample: 0;
+		int before: 0;
+		while u32 k: 0; k < m.packet_count; k++;
+			ptr<MdPacket> p: m.packets + k * sizeof MdPacket;
+			p.us is (MdFlac.Us: sample m.rate);
+			int block: (m.vorbis.BlockOf: m.data + p.pos p.size as int);
+			if block > 0
+				if before > 0
+					sample++ (before / 4 + block / 4) as i64;
+				;;
+				before is block;
+			;;
+		;;
+	[end]
+
 	[Free: ptr<MdVorbis> d: 0;]
 		if d is 0 return;
 		call d.Release;
@@ -857,6 +876,25 @@ struct.MdVorbis
 	[end: s]
 
 	# ---- an audio packet
+
+	# an audio packet's block size, or 0 if it isn't one, without decoding it: a packet gives a quarter
+	# of its own and a quarter of the one before's, in samples
+	[BlockOf: ptr<u8> packet: 0; int length: 0; : int]
+		if headers < 3 or length < 1 return 0;
+		data is packet;
+		len is length;
+		bit is 0;
+		eop is false;
+		if (Bits: 1) is not 0 return 0;
+		int mode: (Bits: (MdVorbis.Ilog: mode_count - 1));
+		if mode >= mode_count return 0;
+		if mode_flag:mode is 1 return bs1;
+	[end: bs0]
+
+	# back to before the first packet (before a seek: the next packet gives nothing, as that did)
+	[Reset]
+		prev_n is 0;
+	[end]
 
 	# Decodes an audio packet: frames of left and right into pcm (the first packet gives none).
 	# Returns them, or -1 if it can't be read.

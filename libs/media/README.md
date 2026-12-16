@@ -36,6 +36,9 @@ call MdMedia.Close: m;
 |---|---|---|---|
 | MP3 (MPEG-1, 2 and 2.5 Layer III) | | Apple's decoder (`afconvert`), `tools/media/check_mp3.py` | MDN's `t-rex-roar.mp3`: every sample within 1 of Apple's (82 dB), the same length, gapless (LAME's delay and padding) |
 | WAV | PCM 8, 16, 24, 32 bits, float | made by the test | as made |
+| FLAC, Ogg, Matroska, MP4 | FLAC: every block size, predictor and channel mode, 4 to 32 bits, any rate, up to 8 channels (mixed to two), files numbered by sample or frame | ffmpeg, and the IETF's conformance files (github.com/ietf-wg-cellar/flac-test-files), `tools/media/sound_check.py` | Every sample the same in 40 made files and all 64 of the conformance set's `subset` (2026-12-15); 24 bits and more given as their top 16, as medialib's sound is. Not followed: a rate or channel count that changes mid-file |
+| MP4, MOV, Matroska | ALAC (Apple Lossless), 16 to 32 bits, up to 8 channels (mixed to two) | ffmpeg, `tools/media/sound_check.py` | Every sample the same in 19 made files (2026-12-15) |
+| MP2, MP1, Matroska, MP4 | MPEG audio Layers II and I (MPEG-1 and MPEG-2's lower rates; stereo, joint, dual and mono) | ffmpeg, `tools/media/sound_check.py` | 25 files by ffmpeg's encoder and 60 made streams (`mpeg_audio_streams.py`: joint stereo and Layer I, which no encoder here makes): every sample within 1 (2026-12-15) |
 | WebM (Matroska) | VP8 video | libvpx, through Brave's WebCodecs, `tools/media/vp8_reference.py` | MDN's `flower.webm` (960x540, 150 frames): every frame's Y, U and V the same to the bit |
 | MP4 | H.264 video (High profile and below: 8-bit 4:2:0 frames, CABAC and CAVLC, I, P and B with B pyramids, direct prediction spatial and temporal, weighted prediction explicit and implicit, 8x8 transforms, scaling matrices, long-term references) | Brave's WebCodecs, `tools/media/h264_reference.py` | MDN's `flower.mp4` (960x540, 150 frames, High 3.1, 8 references): every frame's Y, U and V the same to the bit, in the order shown (2026-11-23) |
 | WebM, MP4 | AV1 video (Main profile: 8- and 10-bit 4:2:0 and monochrome; every tool of the specification's decoding process: all intra modes with palettes, filter intra and chroma from luma; every transform; inter frames with compound, wedge and difference masks, inter-intra, OBMC, warped and global motion, scaled references, reference motion vectors; segmentation; deblocking, CDEF, loop restoration and superres; film grain; tiles; 64x64 and 128x128 superblocks) | dav1d (VideoLAN's), through ffmpeg, `tools/media/av1_reference.py`, which can check libaom (AOM's own) agrees | Streams made by libaom, SVT-AV1 and rav1e from `flower.mp4` (2026-12-14): every picture the same to the bit (`test_av1`'s eleven, and six of 30 to 60 pictures while developing); film grain streams from libaom and SVT-AV1 and libaom's 16 grain test vectors, every picture dav1d's (and libaom's); 10-bit streams from libaom (inter, screen content, monochrome, warped motion and tiles, film grain and its 16 grain test vectors), SVT-AV1 (superres, scaled references) and rav1e, every picture dav1d's; a 3840x2160 YouTube stream (23.976 frames a second, 32 tiles), 79 pictures at two places in it, every one dav1d's |
@@ -45,7 +48,7 @@ call MdMedia.Close: m;
 
 The everyday test (`test_media`) checks VP8 and H.264 to the bit, MP3's length and samples, and
 Vorbis and AAC against those references (`tests/media/*.ref.raw`); `test_opus` checks a file of
-each Opus mode in each container (and 5.1), seeking, damaged files and headers it must refuse.
+each Opus mode in each container (and 5.1); `test_sound` a file of each other sound codec; both seeking, damaged files and headers it must refuse.
 
 Opus is decoded at 200 to 600 times real time on a 64-bit Linux PC (2026-12-14: CELT stereo at
 128 kbit/s about 225 times, hybrid about 200, SILK about 600). A seek decodes from 80 ms before the
@@ -72,7 +75,7 @@ with 15 threads of a Core Ultra 9 185H (2026-12-14: 23.976 frames a second needs
 (decoding alone). A stream of one tile decodes on one thread but for its filters. PHI Media
 plays it in real time so, making each picture BGRA on the same threads (`ArgbRows`).
 
-Not yet: VP9, FLAC; AV1's High and
+Not yet: VP9; AV1's High and
 Professional profiles (12 bits, 4:2:2 and 4:4:4) and its large scale tiles and spatial layers; H.264's interlacing (fields, MBAFF), 4:2:2, 4:4:4 and more than 8 bits,
 and Baseline's slice groups (FMO); HE-AAC's SBR and PS (it plays its core, at half its rate).
 
@@ -159,6 +162,9 @@ size sets is made.
 - MP3's Huffman codes and synthesis window: PDMP3's source (public domain), read by
   `tools/media/mp3_tables.py`, which checks every table is a whole prefix code of the values it
   should hold.
+- MPEG audio's Layers I and II: written from ISO/IEC 11172-3 and 13818-3, sharing MP3's filterbank.
+- FLAC: written from RFC 9639. ALAC: written from Apple's description and reference decoder
+  (github.com/macosforge/alac, Apache License 2.0).
 - VP8: a key frame is imagelib's decoder (`../image/imagelib/vp8.phi`, its shared methods copied in
   `medialib/vp8.phi`); the frames between follow RFC 6386's reference decoder, its tables copied from
   the RFC, and libvpx where the two differ (a loop filter delta that isn't sent keeps its value).
@@ -190,4 +196,5 @@ size sets is made.
 - `tests/media`: MDN's CC0 example files (`flower.webm`, `flower.mp4` and its fragmented
   `flower.video.mp4` and `flower.audio.mp4`, `t-rex-roar.mp3`), a CC0 recording from
   Wikimedia Commons (`philosophy.oga`), an AAC clip made here (`tools/media/make_aac_test.py`), and
-  Opus files made here from that recording and made sounds (`tools/media/make_opus_test.py`).
+  Opus files made here from that recording and made sounds (`tools/media/make_opus_test.py`);
+  `sound/`, made sounds in the other sound codecs (`tools/media/make_sound_test.py`).

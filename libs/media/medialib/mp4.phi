@@ -281,8 +281,13 @@ phi.MdMp4:Library
 				;;
 			;;
 			elif (Is: pos + 4 'hdlr')
-				sound is (Is: b + 8 'soun');
-				video is (Is: b + 8 'vide');
+				# (QuickTime's tracks have a second, of their data: not the track's kind)
+				if (Is: b + 8 'soun')
+					sound is true;
+				;;
+				elif (Is: b + 8 'vide')
+					video is true;
+				;;
 			;;
 			elif (Is: pos + 4 'elst')
 				# the first edit: an empty one (-1) delays, one that starts at a time drops that much
@@ -348,7 +353,7 @@ phi.MdMp4:Library
 			channels is (U16: b + 16) as int;
 			rate is ((U32: b + 24) >> 16) as int;
 			# (an esds after the 28 bytes of a sound sample entry)
-			call Inner: b + 28 e 'esds';
+			call Inner: b + (SoundEntry: b) e 'esds';
 		;;
 		elif (Is: pos + 4 'avc1') or (Is: pos + 4 'avc3')
 			codec is MdMedia.CODEC_H264;
@@ -373,6 +378,18 @@ phi.MdMp4:Library
 			rate is 48000;
 			call Inner: b + 28 e 'dOps';
 		;;
+		elif (Is: pos + 4 'fLaC')
+			codec is MdMedia.CODEC_FLAC;
+			channels is (U16: b + 16) as int;
+			rate is ((U32: b + 24) >> 16) as int;
+			call Inner: b + (SoundEntry: b) e 'dfLa';
+		;;
+		elif (Is: pos + 4 'alac')
+			codec is MdMedia.CODEC_ALAC;
+			channels is (U16: b + 16) as int;
+			rate is ((U32: b + 24) >> 16) as int;
+			call Inner: b + (SoundEntry: b) e 'alac';
+		;;
 		elif (Is: pos + 4 '.mp3')
 			codec is MdMedia.CODEC_MP3;
 			channels is (U16: b + 16) as int;
@@ -380,12 +397,23 @@ phi.MdMp4:Library
 		;;
 	[end]
 
-	# a box of the type within, as the codec's setup: an esds's AudioSpecificConfig is dug out of its
+	# a sound sample entry's own bytes, before the boxes in it: QuickTime's versions 1 and 2 have more
+	[SoundEntry: u32 b: 0; : u32]
+		u32 version: (U16: b + 8);
+		if version is 1 return 44;
+		if version is 2 return 64;
+	[end: 28]
+
+	# a box of the type within (QuickTime keeps it in a 'wave' of its own), as the codec's setup: an esds's AudioSpecificConfig is dug out of its
 	# descriptors (ES, then DecoderConfig, then DecoderSpecificInfo)
 	[Inner: u32 pos: 0; u32 stop: 0; ptr<u8> type: 0;]
 		while (Box: pos stop)
 			u32 b: body_at;
 			u32 e: box_end;
+			if (Is: pos + 4 'wave')
+				call Inner: b e type;
+				if cfg_len > 0 return;
+			;;
 			if (Is: pos + 4 type)
 				if (Is: pos + 4 'esds')
 					call Descriptors: b + 4 e;
@@ -540,6 +568,11 @@ phi.MdMp4:Library
 							ss_next is (U32: stss_at + 8 + ss_i * 4);
 						;;
 					;;
+				;;
+				if audio
+					# (from the first packet, what's dropped from the start and all, as MdMedia's
+					# sound packets' times are; rounded up, so the time back in samples is the same)
+					us is ((pts + edit_start) * 1000000 + timescale as i64 - 1) / timescale as i64;
 				;;
 				if off + size as u64 <= n as u64
 					if audio

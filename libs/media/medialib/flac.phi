@@ -1,0 +1,791 @@
+# FLAC (RFC 9639): lossless sound, every sample the encoder's. A stream is STREAMINFO (its rate,
+# channels, bits and length) and frames, each of a block of samples (16 to 65535): a header with a
+# CRC-8, a subframe a channel (a constant, the samples as they are, or a fixed or linear predictor
+# and what's left over, Rice coded), and a CRC-16 of it all. Two channels can be kept as one and the
+# difference.
+#
+# Files are FLAC's own (frames one after another, with no sizes: they're found by their headers),
+# Ogg (RFC 9639 10.1), WebM or Matroska (10.2) and MP4 (10.3), whose packets are a frame each.
+#
+#   ptr<MdFlac> d: (MdFlac.New);
+#   bln ok: (d.Setup: priv length);           # "fLaC" and metadata blocks, or the blocks alone
+#   int n: (d.Decode: frame size);            # d.pcm: n of left, right, 16 bits; or -1 (MdFlac.error)
+#
+# What's given is 16 bits, as all medialib's sound is: the top 16 of a deeper stream's, as they are.
+
+use memory.mem;
+use medialib.mix;
+
+struct.MdFlac
+{
+	# STREAMINFO's
+	int block_min;
+	int block_max;
+	u32 frame_min;              # the smallest frame's bytes, or 0 if it doesn't say
+	int rate;
+	int channels;
+	int bits;
+	i64 total;                  # samples a channel, or 0 if it doesn't say
+	bln ready;
+	# the frame being read, from its first bit down: cache's top bits are the next, cached of them
+	ptr<u8> data;
+	int stop;
+	int at_;
+	u64 cache;
+	int cached;
+	ptr<i64> work;              # [channel][room]: wide, as the difference of two 32-bit channels is 33 bits
+	int room;                   # samples a channel work and pcm have room for
+	ptr<i16> pcm;               # what Decode gave
+	int frames;
+	MdMix mix;
+	int mixed;                  # how many channels mix is set up for
+	int coef[32];
+
+	# The stream's setup: "fLaC" and its metadata blocks, or the blocks alone (MP4's dfLa, after its
+	# version and flags). False, with the reason in MdFlac.error, if there's no STREAMINFO or it
+	# says what can't be.
+	[Setup: ptr<u8> p: 0; u32 n: 0; : bln]
+		ready is false;
+		u32 pos: 0;
+		if n >= 4 and (MdMedia.Is: p 'fLaC')
+			pos is 4;
+		;;
+		# (STREAMINFO is the first block, and the only one needed)
+		if pos + 38 > n or (p:pos & 127) is not 0
+			MdFlac.error is 'FLAC without its STREAMINFO';
+			return false;
+		;;
+		ptr<u8> s: p + pos + 4;
+		block_min is ((s:0 as int) << 8) | s:1 as int;
+		block_max is ((s:2 as int) << 8) | s:3 as int;
+		frame_min is ((s:4 as u32) << 16) | ((s:5 as u32) << 8) | s:6 as u32;
+		rate is ((s:10 as int) << 12) | ((s:11 as int) << 4) | ((s:12 as int) >> 4);
+		channels is (((s:12 as int) >> 1) & 7) + 1;
+		bits is ((((s:12 as int) & 1) << 4) | ((s:13 as int) >> 4)) + 1;
+		total is (((s:13 & 15) as i64) << 32) | (MdMedia.U32BE: s + 14) as i64;
+		if rate < 1 or bits < 4 or block_max < 16
+			MdFlac.error is 'a FLAC stream whose STREAMINFO is damaged';
+			return false;
+		;;
+		ready is true;
+	[end: true]
+
+	# work and pcm made big enough for n samples of ch channels
+	[Room: int n: 0;]
+		if n <= room return;
+		room is 0;
+		call MdFlac.FreeIf: work as ptr<u8>;
+		call MdFlac.FreeIf: pcm as ptr<u8>;
+		work is new i64[n * 8];
+		pcm is new i16[n * 2];
+		if work is 0 or pcm is 0
+			throw 'out of memory';
+		;;
+		room is n;
+	[end]
+
+	[Fill]
+		unsafe
+			while cached <= 56 and at_ < stop
+				cache is cache | ((data:at_ as u64) << (56 - cached));
+				at_++;
+				cached++ 8;
+			;;
+		;;
+	[end]
+
+	# the next n bits (0 to 32)
+	[Get: int n: 0; : u32]
+		if n is 0 return 0;
+		if cached < n
+			call Fill;
+			if cached < n
+				throw 'a FLAC frame cut short';
+			;;
+		;;
+		u32 v: (cache >> (64 - n)) as u32;
+		cache is cache << n;
+		cached-- n;
+	[end: v]
+
+	# the next n bits (1 to 33) as a signed number
+	[Signed: int n: 0; : i64]
+		i64 v: 0;
+		if n > 32
+			v is (Get: n - 32) as i64;
+			v is (v << 32) | (Get: 32) as i64;
+		;;
+		else
+			v is (Get: n) as i64;
+		;;
+		int up: 64 - n;
+	[end: (v << up) >> up]
+
+	# how many zeros before the next one
+	[Unary: : int]
+		int n: 0;
+		while true
+			if cached is 0
+				call Fill;
+				if cached is 0
+					throw 'a FLAC frame cut short';
+				;;
+			;;
+			if cache is 0
+				n++ cached;
+				cached is 0;
+				continue;
+			;;
+			while (cache >> 63) is 0
+				cache is cache << 1;
+				cached--;
+				n++;
+			;;
+			cache is cache << 1;
+			cached--;
+			return n;
+		;;
+	[end: 0]
+
+	# A frame: how many samples of left and right it gave in pcm, or -1 (MdFlac.error).
+	[Decode: ptr<u8> p: 0; int length: 0; : int]
+		frames is 0;
+		int n: 0;
+		if call n is DecodeInner: p length throws err
+			MdFlac.error is err.text;
+			return -1;
+		;;
+		frames is n;
+	[end: n]
+
+	[DecodeInner: ptr<u8> p: 0; int length: 0; : int]
+		if not ready
+			throw 'FLAC without its setup';
+		;;
+		if length < 6 or not (MdFlac.Header: p length as u32)
+			throw 'not a FLAC frame';
+		;;
+		int n: MdFlac.h_block;
+		int mode: MdFlac.h_mode;
+		int ch: MdFlac.h_channels;
+		int depth: MdFlac.h_bits;
+		if depth is 0
+			depth is bits;
+		;;
+		call Room: n;
+		data is p;
+		stop is length;
+		at_ is MdFlac.h_length as int;
+		cache is 0;
+		cached is 0;
+		while int c: 0; c < ch; c++;
+			# (the difference has a bit more: right in left and side, left in side and right)
+			int b: depth;
+			if (mode is 1 and c is 1) or (mode is 2 and c is 0) or (mode is 3 and c is 1)
+				b++;
+			;;
+			call Subframe: work + c * room * 8 n b;
+		;;
+		# the rest of the last byte, and the CRC-16 of every byte before it
+		int used: at_ - cached / 8;
+		if used + 2 > length
+			throw 'a FLAC frame cut short';
+		;;
+		u32 want: ((p:used as u32) << 8) | p:(used + 1) as u32;
+		if (MdFlac.Crc16: p used) is not want
+			throw 'a damaged FLAC frame';
+		;;
+		call Output: n ch mode depth;
+	[end: n]
+
+	[Subframe: ptr<i64> buf: 0; int n: 0; int depth: 0;]
+		if (Get: 1) is not 0
+			throw 'a damaged FLAC subframe';
+		;;
+		int type: (Get: 6) as int;
+		int wasted: 0;
+		if (Get: 1) is 1
+			wasted is (Unary) + 1;
+			if wasted >= depth
+				throw 'a damaged FLAC subframe';
+			;;
+			depth is depth - wasted;
+		;;
+		if type is 0
+			i64 v: (Signed: depth);
+			unsafe
+				while int i: 0; i < n; i++;
+					buf:i is v;
+				;;
+			;;
+		;;
+		elif type is 1
+			while int i: 0; i < n; i++;
+				buf:i is (Signed: depth);
+			;;
+		;;
+		elif type >= 8 and type <= 12
+			int order: type - 8;
+			if order > n
+				throw 'a damaged FLAC subframe';
+			;;
+			while int i: 0; i < order; i++;
+				buf:i is (Signed: depth);
+			;;
+			call Residual: buf n order;
+			call Fixed: buf n order;
+		;;
+		elif type >= 32
+			int order: type - 31;
+			if order > n
+				throw 'a damaged FLAC subframe';
+			;;
+			while int i: 0; i < order; i++;
+				buf:i is (Signed: depth);
+			;;
+			int precision: (Get: 4) as int + 1;
+			if precision is 16
+				throw 'a damaged FLAC subframe';
+			;;
+			int shift: (Signed: 5) as int;
+			if shift < 0
+				throw 'a damaged FLAC subframe';
+			;;
+			while int i: 0; i < order; i++;
+				coef:i is (Signed: precision) as int;
+			;;
+			call Residual: buf n order;
+			ptr<int> q: addr coef;
+			unsafe
+				while int i: order; i < n; i++;
+					i64 sum: 0;
+					ptr<i64> w: buf + (i - order) * 8;
+					int k: order - 1;
+					while int j: 0; j < order; j++;
+						sum is sum + w:j * q:k;
+						k--;
+					;;
+					buf:i is buf:i + (sum >> shift);
+				;;
+			;;
+		;;
+		else
+			throw 'a FLAC subframe of a reserved type';
+		;;
+		if wasted > 0
+			unsafe
+				while int i: 0; i < n; i++;
+					buf:i is buf:i << wasted;
+				;;
+			;;
+		;;
+	[end]
+
+	# the fixed predictors: a polynomial of each order through the samples before
+	[Fixed: ptr<i64> o: 0; int n: 0; int order: 0;]
+		unsafe
+			if order is 1
+				while int i: 1; i < n; i++;
+					o:i is o:i + o:(i - 1);
+				;;
+			;;
+			elif order is 2
+				while int i: 2; i < n; i++;
+					o:i is o:i + 2 * o:(i - 1) - o:(i - 2);
+				;;
+			;;
+			elif order is 3
+				while int i: 3; i < n; i++;
+					o:i is o:i + 3 * (o:(i - 1) - o:(i - 2)) + o:(i - 3);
+				;;
+			;;
+			elif order is 4
+				while int i: 4; i < n; i++;
+					o:i is o:i + 4 * (o:(i - 1) + o:(i - 3)) - 6 * o:(i - 2) - o:(i - 4);
+				;;
+			;;
+		;;
+	[end]
+
+	# what the predictor left over, from sample order on: partitions, each Rice coded with its own
+	# parameter, or its numbers as they are
+	[Residual: ptr<i64> buf: 0; int n: 0; int order: 0;]
+		int kind: (Get: 2) as int;
+		if kind > 1
+			throw 'a FLAC residual of a reserved kind';
+		;;
+		int param_bits: 4 + kind;
+		int escape: (1 << param_bits) - 1;
+		int po: (Get: 4) as int;
+		int parts: 1 << po;
+		int per: n >> po;
+		if per * parts is not n or per < order
+			throw 'a damaged FLAC residual';
+		;;
+		int i: order;
+		while int part: 0; part < parts; part++;
+			int last: (part + 1) * per;
+			int k: (Get: param_bits) as int;
+			if k is escape
+				int raw: (Get: 5) as int;
+				while i < last
+					if raw is 0
+						buf:i is 0;
+					;;
+					else
+						buf:i is (Signed: raw);
+					;;
+					i++;
+				;;
+				continue;
+			;;
+			while i < last
+				# a Rice code: a count of zeros, a one, then k bits; its lowest bit the sign
+				if cached < 33
+					call Fill;
+				;;
+				u32 v: 0;
+				if cached >= 33 and (cache >> 32) is not 0
+					# (all of the count in hand, the usual)
+					int z: 0;
+					u64 c: cache;
+					unsafe
+						while (c >> 63) is 0
+							c is c << 1;
+							z++;
+						;;
+					;;
+					cache is c << 1;
+					cached-- z + 1;
+					v is z as u32;
+				;;
+				else
+					v is (Unary) as u32;
+				;;
+				if k > 0
+					if cached < k
+						call Fill;
+						if cached < k
+							throw 'a FLAC frame cut short';
+						;;
+					;;
+					v is (v << k) | (cache >> (64 - k)) as u32;
+					cache is cache << k;
+					cached-- k;
+				;;
+				i64 r: (v >> 1) as i64;
+				if (v & 1) is 1
+					r is -1 - r;
+				;;
+				buf:i is r;
+				i++;
+			;;
+		;;
+	[end]
+
+	# a damaged frame's place in time, kept: as many samples of silence as its header says (0 if
+	# it can't be read either)
+	[Silence: ptr<u8> p: 0; u32 n: 0; : int]
+		if not (MdFlac.Header: p n) return 0;
+		if call Room: MdFlac.h_block throws err
+			return 0;
+		;;
+		call Mem.Fill: pcm as ptr<u8> 0 (MdFlac.h_block * 4) as u32;
+	[end: MdFlac.h_block]
+
+	# work's channels, put back from what they were kept as, into pcm: two of 16 bits
+	[Output: int n: 0; int ch: 0; int mode: 0; int depth: 0;]
+		ptr<i64> a: work;
+		ptr<i64> b: work + room * 8;
+		int down: 0;
+		int up: 0;
+		if depth > 16
+			down is depth - 16;
+		;;
+		else
+			up is 16 - depth;
+		;;
+		unsafe
+			if mode is 1
+				while int i: 0; i < n; i++;
+					b:i is a:i - b:i;
+				;;
+			;;
+			elif mode is 2
+				while int i: 0; i < n; i++;
+					a:i is a:i + b:i;
+				;;
+			;;
+			elif mode is 3
+				while int i: 0; i < n; i++;
+					i64 side: b:i;
+					i64 mid: (a:i << 1) | (side & 1);
+					a:i is (mid + side) >> 1;
+					b:i is (mid - side) >> 1;
+				;;
+			;;
+			if ch <= 2
+				if ch is 1
+					b is a;
+				;;
+				while int i: 0; i < n; i++;
+					pcm:(i * 2) is ((a:i >> down) << up) as i16;
+					pcm:(i * 2 + 1) is ((b:i >> down) << up) as i16;
+				;;
+				return;
+			;;
+		;;
+		if mixed is not ch
+			call mix.Layout: (MdFlac.Speakers: ch);
+			mixed is ch;
+		;;
+		unsafe
+			while int i: 0; i < n; i++;
+				i64 l: 0;
+				i64 r: 0;
+				while int c: 0; c < ch; c++;
+					i64 v: (a:(c * room + i) >> down) << up;
+					l is l + v * mix.l:c;
+					r is r + v * mix.r:c;
+				;;
+				pcm:(i * 2) is (l >> 14) as i16;
+				pcm:(i * 2 + 1) is (r >> 14) as i16;
+			;;
+		;;
+	[end]
+}
+
+phi.MdFlac:Library
+{
+	str error: [80];
+
+	# what Header found
+	int h_block: 0;             # samples a channel
+	int h_rate: 0;              # or 0: STREAMINFO's
+	int h_channels: 0;
+	int h_mode: 0;              # 0: each as it is; 1: left and side; 2: side and right; 3: mid and side
+	int h_bits: 0;              # or 0: STREAMINFO's
+	bln h_variable: false;      # number is the first sample's, not the frame's
+	i64 h_number: 0;
+	u32 h_length: 0;
+
+	u8 crc8_table[256];
+	u32 crc16_table[256];
+	bln tables: false;
+
+	[Tables]
+		if tables return;
+		while int i: 0; i < 256; i++;
+			u32 a: i as u32;
+			u32 b: (i as u32) << 8;
+			while int k: 0; k < 8; k++;
+				a is a << 1;
+				if (a & 0x100) is not 0
+					a is (a ^ 0x107) & 0xFF;
+				;;
+				b is b << 1;
+				if (b & 0x10000) is not 0
+					b is (b ^ 0x18005) & 0xFFFF;
+				;;
+			;;
+			crc8_table:i is a as u8;
+			crc16_table:i is b;
+		;;
+		tables is true;
+	[end]
+
+	[Crc16: ptr<u8> p: 0; int n: 0; : u32]
+		u32 c: 0;
+		ptr<u32> t: addr crc16_table;
+		unsafe
+			while int i: 0; i < n; i++;
+				c is ((c << 8) & 0xFFFF) ^ t:((c >> 8) ^ p:i as u32);
+			;;
+		;;
+	[end: c]
+
+	[New: : ptr<MdFlac>]
+		call Tables;
+		ptr<MdFlac> d: new MdFlac;
+		if d is 0 return 0 as ptr<MdFlac>;
+		call Mem.Fill: d as ptr<u8> 0 sizeof MdFlac;
+	[end: d]
+
+	[Free: ptr<MdFlac> d: 0;]
+		if d is 0 return;
+		call FreeIf: d.work as ptr<u8>;
+		call FreeIf: d.pcm as ptr<u8>;
+		free d;
+	[end]
+
+	[FreeIf: ptr<u8> p: 0;]
+		if p is not 0
+			free p;
+		;;
+	[end]
+
+	# what each of ch channels is for (RFC 9639 9.1.3)
+	[Speakers: int ch: 0; : ptr<u8>]
+		if ch is 1 return 'M';
+		if ch is 2 return 'LR';
+		if ch is 3 return 'LRC';
+		if ch is 4 return 'LRlr';
+		if ch is 5 return 'LRClr';
+		if ch is 6 return 'LRCElr';
+		if ch is 7 return 'LRCEclr';
+	[end: 'LRCElrlr']
+
+	# a frame's header at p, with n bytes to read: true, and h_..., if it's one
+	[Header: ptr<u8> p: 0; u32 n: 0; : bln]
+		if n < 6 return false;
+		if p:0 is not 0xFF or (p:1 & 0xFE) is not 0xF8 return false;
+		h_variable is (p:1 & 1) is 1;
+		int bc: (p:2 >> 4) as int;
+		int rc: (p:2 & 15) as int;
+		int cc: (p:3 >> 4) as int;
+		int dc: ((p:3 >> 1) & 7) as int;
+		if bc is 0 or rc is 15 or cc > 10 or dc is 3 or (p:3 & 1) is 1 return false;
+		# the frame's (or sample's) number, as UTF-8 writes one (to 7 bytes)
+		u32 pos: 4;
+		u32 b: p:4;
+		int more: 0;
+		i64 v: b as i64;
+		if b >= 0x80
+			if b < 0xC0 or b is 0xFF return false;
+			u32 bit: 0x40;
+			while (b & bit) is not 0
+				more++;
+				bit is bit >> 1;
+			;;
+			v is (b & (bit - 1)) as i64;
+			if bit is 0
+				v is 0;
+			;;
+		;;
+		pos++;
+		# (what's left: the number's bytes, the sizes after it, the CRC-8)
+		u32 extra: 0;
+		if bc is 6
+			extra++;
+		;;
+		if bc is 7
+			extra++ 2;
+		;;
+		if rc is 12
+			extra++;
+		;;
+		if rc is 13 or rc is 14
+			extra++ 2;
+		;;
+		if pos + more as u32 + extra + 1 > n return false;
+		while int k: 0; k < more; k++;
+			if (p:pos & 0xC0) is not 0x80 return false;
+			v is (v << 6) | (p:pos & 63) as i64;
+			pos++;
+		;;
+		h_number is v;
+		if bc is 1
+			h_block is 192;
+		;;
+		elif bc <= 5
+			h_block is 576 << (bc - 2);
+		;;
+		elif bc is 6
+			h_block is p:pos as int + 1;
+			pos++;
+		;;
+		elif bc is 7
+			h_block is (((p:pos as int) << 8) | p:(pos + 1) as int) + 1;
+			pos++ 2;
+		;;
+		else
+			h_block is 256 << (bc - 8);
+		;;
+		int rates: 0 88200 176400 192000 8000 16000 22050 24000 32000 44100 48000 96000;
+		if rc < 12
+			h_rate is rates:rc;
+		;;
+		elif rc is 12
+			h_rate is p:pos as int * 1000;
+			pos++;
+		;;
+		else
+			h_rate is ((p:pos as int) << 8) | p:(pos + 1) as int;
+			if rc is 14
+				h_rate is h_rate * 10;
+			;;
+			pos++ 2;
+		;;
+		h_mode is 0;
+		h_channels is cc + 1;
+		if cc >= 8
+			h_channels is 2;
+			h_mode is cc - 7;
+		;;
+		int depths: 0 8 12 0 16 20 24 32;
+		h_bits is depths:dc;
+		call Tables;
+		u8 c: 0;
+		while u32 k: 0; k < pos; k++;
+			c is crc8_table:(c ^ p:k);
+		;;
+		if c is not p:pos return false;
+		h_length is pos + 1;
+	[end: true]
+
+	# A FLAC file, its "fLaC" at pos: the metadata blocks passed over, then its frames as packets.
+	# Nothing says where one ends but the next one's header: what looks like a header (its CRC-8
+	# right, its channels and depth the stream's) and has the number that comes next, or one a
+	# little after it, past a damaged frame. (A frame whose CRC-16 is wrong is found when it's
+	# decoded.)
+	[Open: ptr<MdMedia> m: 0; u32 pos: 0; : bln]
+		ptr<u8> d: m.data;
+		u32 n: m.length;
+		ptr<MdFlac> f: (MdFlac.New);
+		if f is 0
+			MdMedia.error is 'out of memory';
+			return false;
+		;;
+		m.flac is f;
+		if not (f.Setup: d + pos n - pos)
+			MdMedia.error is error;
+			return false;
+		;;
+		pos++ 4;
+		bln last: false;
+		while not last and pos + 4 <= n
+			last is (d:pos & 0x80) is not 0;
+			u32 size: ((d:(pos + 1) as u32) << 16) | ((d:(pos + 2) as u32) << 8) | d:(pos + 3) as u32;
+			pos++ 4;
+			if size > n - pos
+				size is n - pos;
+			;;
+			pos++ size;
+		;;
+		# the first frame
+		while pos + 6 <= n and not (Header: d + pos n - pos)
+			pos++;
+		;;
+		if pos + 6 > n
+			MdMedia.error is 'a FLAC file with no frames';
+			return false;
+		;;
+		int fixed: h_block;           # (per frame's samples but the last's, if they aren't numbered by them)
+		bln flag: h_variable;
+		bln variable: flag;
+		int ch: h_channels;
+		int depth: h_bits;
+		u32 least: f.frame_min;
+		if least < 11
+			least is 11;
+		;;
+		i64 sample: 0;
+		while pos < n
+			# (the header at pos is h_...)
+			i64 number: h_number;
+			sample is number;
+			if not variable
+				sample is number * fixed;
+			;;
+			int block: h_block;
+			i64 want: number + 1;
+			if variable
+				want is number + block;
+			;;
+			i64 most: want + 256;
+			if variable
+				most is want + 256 * block;
+			;;
+			u32 q: pos + least;
+			bln found: false;
+			while q + 6 <= n
+				if d:q is 0xFF and (d:(q + 1) & 0xFE) is 0xF8
+					if (Header: d + q n - q)
+						if h_variable is flag and h_bits is depth and h_channels is ch
+							if h_number >= want and h_number < most
+								found is true;
+								break;
+							;;
+							# (encoders before 2007 numbered a file of varying blocks by its samples
+							# without saying so: the second frame's number is the first's samples)
+							if not variable and number is 0 and h_number is block as i64 and f.block_min is not f.block_max
+								variable is true;
+								found is true;
+								break;
+							;;
+						;;
+					;;
+				;;
+				q++;
+			;;
+			if not found
+				q is n;
+			;;
+			call m.AddPacket: pos q - pos (Us: sample f.rate) 0;
+			sample++ block as i64;
+			pos is q;
+		;;
+		m.format is MdMedia.FLAC;
+		m.codec is MdMedia.CODEC_FLAC;
+		m.has_audio is true;
+		call Lengths: m sample;
+	[end: true]
+
+	# when a sample plays, rounded up, so the time back in samples is the same number
+	[Us: i64 sample: 0; int rate: 1; : i64]
+	[end: (sample * 1000000 + rate as i64 - 1) / rate as i64]
+
+	[Lengths: ptr<MdMedia> m: 0; i64 found: 0;]
+		ptr<MdFlac> f: m.flac;
+		m.rate is f.rate;
+		m.channels is f.channels;
+		# (as many as its frames have, whatever STREAMINFO says: a file cut short, or whose count is
+		# wrong, plays what's there)
+		if m.total < 0
+			m.total is found;
+		;;
+		m.duration_us is m.total * 1000000 / m.rate as i64;
+	[end]
+
+	# FLAC from another container, its packets listed: the decoder made from what the container keeps
+	# of the setup, and per packet's time worked buf from the number in it (a container's are rounded)
+	[OpenPackets: ptr<MdMedia> m: 0; : bln]
+		ptr<u8> priv: m.a_priv;
+		u32 n: m.a_priv_len;
+		if m.format is MdMedia.MP4 and n >= 4
+			# (dfLa: a version and flags, then the blocks)
+			priv is priv + 4;
+			n-- 4;
+		;;
+		if m.flac is 0
+			m.flac is (MdFlac.New);
+			if m.flac is 0
+				error is 'out of memory';
+				return false;
+			;;
+		;;
+		if not (m.flac.Setup: priv n) return false;
+		i64 at_: 0;
+		int fixed: 0;
+		while u32 k: 0; k < m.packet_count; k++;
+			ptr<MdPacket> p: m.packets + k * sizeof MdPacket;
+			if (Header: m.data + p.pos p.size)
+				if h_variable
+					at_ is h_number;
+				;;
+				else
+					if fixed is 0
+						fixed is h_block;
+					;;
+					at_ is h_number * fixed;
+				;;
+				p.us is (Us: at_ m.flac.rate);
+				at_++ h_block as i64;
+			;;
+			else
+				p.us is (Us: at_ m.flac.rate);
+			;;
+		;;
+		call Lengths: m at_;
+	[end: true]
+}

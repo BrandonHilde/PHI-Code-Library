@@ -1,7 +1,8 @@
 # MP3: MPEG-1, MPEG-2 and MPEG-2.5 audio Layer III (ISO/IEC 11172-3 and 13818-3), a frame at a time
-# to 16-bit samples.
+# to 16-bit samples; and Layers I and II (MP1, and MP2: broadcast sound, and older video's), which are
+# the same filterbank with each subband's samples coded by themselves (Layer12).
 #
-# A frame is a header, side information (how each granule of 576 frequency lines a channel was
+# A Layer III frame is a header, side information (how each granule of 576 frequency lines a channel was
 # coded) and main data, which may begin in the frames before it (the bit reservoir). Each granule's
 # lines are Huffman-decoded, scaled by their scalefactors (requantized), joined across the channels
 # (mid/side or intensity stereo), smoothed across subbands (aliasing reduction), turned back into
@@ -30,13 +31,18 @@ phi.MdMp3:Library
 	int h_rate: 0;
 	int h_channels: 0;
 	int h_length: 0;            # the frame's bytes, header and all
-	int h_samples: 0;           # a channel's samples: 1152 or 576
+	int h_samples: 0;           # a channel's samples: 1152 or 576 (Layer I: 384)
+	int h_layer: 0;             # 3, 2 or 1
+	int h_kbps: 0;
 
 	u16 rates: 44100 48000 32000;
 	u16 bitrates1: 0 32 40 48 56 64 80 96 112 128 160 192 224 256 320;
-	u16 bitrates2: 0 8 16 24 32 40 48 56 64 80 96 112 128 144 160;
+	u16 bitrates2: 0 8 16 24 32 40 48 56 64 80 96 112 128 144 160;      # (MPEG-2's Layers II and III)
+	u16 layer2_rates: 0 32 48 56 64 80 96 112 128 160 192 224 256 320 384;
+	u16 layer1_rates: 0 32 64 96 128 160 192 224 256 288 320 352 384 416 448;
+	u16 layer1_rates2: 0 32 48 56 64 80 96 112 128 144 160 176 192 224 256;
 
-	# Reads a Layer III frame header (4 bytes): whether it is one, with its fields in h_*. Free
+	# Reads a frame header (4 bytes): whether it is one, with its fields in h_*. Free
 	# format (no bitrate) isn't taken.
 	[Header: ptr<u8> p: 0;]
 		if p:0 is not 0xFF or (p:1 & 0xE0) is not 0xE0 return false;
@@ -44,7 +50,7 @@ phi.MdMp3:Library
 		int layer: (p:1 >> 1) & 3;
 		int br: (p:2 >> 4) & 15;
 		int sr: (p:2 >> 2) & 3;
-		if ver is 1 or layer is not 1 or br is 0 or br is 15 or sr is 3 return false;
+		if ver is 1 or layer is 0 or br is 0 or br is 15 or sr is 3 return false;
 		int pad: (p:2 >> 1) & 1;
 		int rate: rates:sr;
 		if ver is 3
@@ -62,6 +68,26 @@ phi.MdMp3:Library
 			;;
 			h_samples is 576;
 			h_length is 72000 * (bitrates2:br) / h_rate + pad;
+		;;
+		h_layer is 4 - layer;
+		h_kbps is bitrates1:br;
+		if ver is not 3
+			h_kbps is bitrates2:br;
+		;;
+		if layer is 2
+			if ver is 3
+				h_kbps is layer2_rates:br;
+			;;
+			h_samples is 1152;
+			h_length is 144000 * h_kbps / h_rate + pad;
+		;;
+		elif layer is 3
+			h_kbps is layer1_rates2:br;
+			if ver is 3
+				h_kbps is layer1_rates:br;
+			;;
+			h_samples is 384;
+			h_length is (12000 * h_kbps / h_rate + pad) * 4;
 		;;
 		h_channels is 2;
 		if (p:3 >> 6) is 3
@@ -346,6 +372,13 @@ struct.MdMp3
 		if (data:1 & 1) is 0
 			pos_at is 6;                    # (a CRC, not checked)
 		;;
+		if MdMp3.h_layer is not 3
+			bits is data + pos_at;
+			bits_len is flen - pos_at;
+			bit is 0;
+			call Layer12: MdMp3.h_layer sr;
+			return samples;
+		;;
 		int side: 32;
 		if lsf
 			side is 17;
@@ -410,10 +443,169 @@ struct.MdMp3
 				;;
 				call Antialias: g ch;
 				call Hybrid: g ch;
-				call Synthesis: gr ch;
+				call Synthesis: gr ch 18;
 			;;
 		;;
 	[end: samples]
+
+	# Layers I and II: how each subband of each channel is coded (its allocation), its scalefactors, then
+	# the samples: 12 time slots of them (Layer I), or 36 in threes (Layer II), a few bits each, which
+	# a subband's scalefactor and how many levels it has make the value of. Where the two channels
+	# are joined (joint stereo, from a subband up), they share their samples and not their scalefactors.
+	[Layer12: int layer: 0; int sr: 0;]
+		# what each run of subbands' allocation means: (subbands, its bits, where its codes are)
+		ptr<u8> runs: MdMp3Layers.layer1;
+		int bands: 32;
+		if layer is 2
+			runs is MdMp3Layers.mpeg2;
+			bands is 30;
+			if not lsf
+				int kbps: MdMp3.h_kbps;
+				if channels is 2
+					kbps is kbps / 2;
+				;;
+				runs is MdMp3Layers.mpeg1;
+				bands is 27;
+				if kbps < 56
+					runs is MdMp3Layers.mpeg1_low;
+					bands is 8;
+					if sr is 2
+						bands is 12;
+					;;
+				;;
+				elif kbps >= 96 and sr is not 1
+					bands is 30;
+				;;
+			;;
+		;;
+		int joint: bands;
+		if mode is 1 and channels is 2
+			joint is (mode_ext + 1) * 4;
+			if joint > bands
+				joint is bands;
+			;;
+		;;
+		u8 alloc[64];           # [subband][channel]: 0 for nothing, bits a sample, or 17 to 19 for three
+		u8 parts[64];           # samples together, of 3, 5 or 9 levels; which scalefactors are sent
+		i64 gain[192];          # [subband][channel][third of the frame]
+		int down[192];
+		int run: 0;
+		int left: 0;
+		int wide: 0;
+		int codes: 0;
+		while int sb: 0; sb < bands; sb++;
+			if left is 0
+				left is runs:(run * 3);
+				wide is runs:(run * 3 + 1);
+				codes is runs:(run * 3 + 2);
+				run++;
+			;;
+			left--;
+			while int ch: 0; ch < 2; ch++;
+				if ch < channels and (ch is 0 or sb < joint)
+					alloc:(sb * 2 + ch) is MdMp3Layers.codes:(codes + (Bits: wide));
+				;;
+				elif ch < channels
+					alloc:(sb * 2 + 1) is alloc:(sb * 2);
+				;;
+				else
+					alloc:(sb * 2 + 1) is 0;
+				;;
+			;;
+		;;
+		if layer is 2
+			while int i: 0; i < bands * 2; i++;
+				if alloc:i is not 0
+					parts:i is (Bits: 2) as u8;
+				;;
+			;;
+		;;
+		while int i: 0; i < bands * 2; i++;
+			int a: alloc:i;
+			if a is 0
+				continue;
+			;;
+			int levels: (1 << a) - 1;
+			if a >= 17
+				levels is (1 << (a - 16)) + 1;
+			;;
+			int s: 0;
+			while int third: 0; third < 3; third++;
+				# (Layer II's ways to send them: all three, or one for the first two, all, or the last two)
+				bln sent: third is 0;
+				if layer is 2 and third is 1
+					sent is parts:i is 0 or parts:i is 3;
+				;;
+				elif layer is 2 and third is 2
+					sent is parts:i < 2;
+				;;
+				if sent
+					s is (Bits: 6);
+				;;
+				# 2^(1 - s / 3) / levels: Q52, then so many bits down
+				i64 root: 1073741824;
+				if s % 3 is 1
+					root is 852229450;
+				;;
+				elif s % 3 is 2
+					root is 676414963;
+				;;
+				gain:(i * 3 + third) is (root << 23) / levels;
+				down:(i * 3 + third) is 28 + s / 3;
+			;;
+		;;
+		call Mem.Fill: addr sub_out as ptr<u8> 0 1152 * 4;
+		int slots: 12;
+		int step: 1;
+		if layer is 2
+			slots is 36;
+			step is 3;
+		;;
+		int values[3];
+		int slot: 0;
+		while slot < slots
+			int third: slot / 12;
+			int t: slot % 18;
+			while int sb: 0; sb < bands; sb++;
+				while int ch: 0; ch < channels; ch++;
+					int i: sb * 2 + ch;
+					int a: alloc:i;
+					if a is 0
+						continue;
+					;;
+					if ch is 0 or sb < joint
+						if a < 17
+							int top: (1 << a) - 2;
+							while int k: 0; k < step; k++;
+								values:k is 2 * (Bits: a) - top;
+							;;
+						;;
+						else
+							int levels: (1 << (a - 16)) + 1;
+							int c: (Bits: MdMp3Layers.together:(a - 17));
+							while int k: 0; k < 3; k++;
+								values:k is 2 * (c % levels) - levels + 1;
+								c is c / levels;
+							;;
+						;;
+					;;
+					i64 g: gain:(i * 3 + third);
+					int d: down:(i * 3 + third);
+					ptr<int> o: (addr sub_out) + (ch * 576 + sb * 18 + t) * 4;
+					while int k: 0; k < step; k++;
+						o:k is ((g * values:k + ((1 as i64) << (d - 1))) >> d) as int;
+					;;
+				;;
+			;;
+			slot++ step;
+			if slot % 18 is 0 or slot is slots
+				int n: slot - (slot - 1) / 18 * 18;
+				while int ch: 0; ch < channels; ch++;
+					call Synthesis: (slot - 1) / 18 ch n;
+				;;
+			;;
+		;;
+	[end]
 
 	[Silence]
 		call Mem.Fill: addr pcm as ptr<u8> 0 (samples * channels * 2) as u32;
@@ -1175,15 +1367,15 @@ struct.MdMp3
 		;;
 	[end]
 
-	# ---- the polyphase filterbank: 18 time slots of 32 subbands into 576 samples
+	# ---- the polyphase filterbank: slots (to 18) time slots of 32 subbands into 32 samples each
 
-	[Synthesis: int gr: 0; int ch: 0;]
+	[Synthesis: int gr: 0; int ch: 0; int slots: 0;]
 		ptr<int> s: (addr sub_out) + ch * 576 * 4;
 		ptr<int> vv: (addr v) + ch * 1024 * 4;
 		ptr<int> m: MdMp3Math.synth;
 		ptr<int> d: addr MdMp3Tables.window;
 		int base: gr * 576;
-		while int t: 0; t < 18; t++;
+		while int t: 0; t < slots; t++;
 			int off: (v_off:ch - 64) & 1023;
 			v_off:ch is off;
 			while int i: 0; i < 64; i++;
@@ -1212,6 +1404,26 @@ struct.MdMp3
 			;;
 		;;
 	[end]
+}
+
+# Layers I and II: how a subband's allocation is sent (11172-3's tables B.2, 13818-3's B.1)
+phi.MdMp3Layers:Library
+{
+	# runs of subbands: how many, the bits of each one's allocation, and where its codes begin
+	u8 layer1: 32 4 76;
+	u8 mpeg2: 4 4 60 7 3 44 19 2 44;
+	u8 mpeg1: 3 4 0 8 4 16 12 3 32 7 2 40;
+	u8 mpeg1_low: 2 4 44 10 3 44;
+	# what each code is: bits a sample, or 17 to 19 for three together, of 3, 5 or 9 levels each
+	u8 codes:
+		0 17 3 4 5 6 7 8 9 10 11 12 13 14 15 16
+		0 17 18 3 19 4 5 6 7 8 9 10 11 12 13 16
+		0 17 18 3 19 4 5 16
+		0 17 18 16
+		0 17 18 19 4 5 6 7 8 9 10 11 12 13 14 15
+		0 17 18 3 19 4 5 6 7 8 9 10 11 12 13 14
+		0 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16;
+	u8 together: 5 7 10;        # those three's bits
 }
 
 # scalefactor bands and the other small tables, by sample rate (MPEG-1 44100, 48000, 32000;

@@ -1,0 +1,201 @@
+# medialib's sound codecs besides Opus, every day: a short file or two of each (tests/media/sound/, made
+# by tools/media/make_sound_test.py) against ffmpeg's decoding of it, mixed to two as medialib mixes:
+# the lossless ones' length and CRC-32 must be the reference's; the rest are how close (the
+# signal-to-noise ratio and the largest difference). Each is then sought, which must give what the whole file had
+# from where it says it starts; and then damaged at random (a fixed seed): each must be refused with a
+# reason or play to the end. (tools/media/sound_check.py checks many more files, against ffmpeg itself.)
+use medialib;
+use memory.mem;
+use data.crc32;
+use user.wholefile;
+
+phi.TestSound:Library
+{
+	u32 seed: 0x2468ACE;
+	ptr<i16> all: 0;            # a file's sound, all of it
+	int count: 0;
+	int most: 200000;
+
+	[SuiteMain]
+		call MediaLib.Start;
+		all is new i16[most * 2];
+		str exact: 'stereo.flac' 'six.ogg' 'wide.flac' 'alac.m4a' 'alac24.m4a' 'alac6.m4a';
+		str close: 'layer2.mp2' 'joint.mp2' 'layer1.mp1';
+		while int i: 0; i < exact.len; i++;
+			call One: exact:i true;
+		;;
+		while int i: 0; i < close.len; i++;
+			call One: close:i false;
+		;;
+		while int i: 0; i < exact.len; i++;
+			call Damaged: exact:i;
+		;;
+		while int i: 0; i < close.len; i++;
+			call Damaged: close:i;
+		;;
+		free all;
+	[end]
+
+	[Load: str path: ''; ptr<u32> len: 0; : ptr<u8>]
+		int size: (WholeFile.Size: path);
+		if size <= 0
+			log 'no ' path '\n';
+			exit 1;
+		;;
+		ptr<u8> bytes: new u8[size];
+		int got: (OS.ReadFile: path bytes size);
+		len:0 is got as u32;
+	[end: bytes]
+
+	[Play: ptr<MdMedia> m: 0;]
+		count is 0;
+		while (m.ReadAudio) > 0 and count + m.frames <= most
+			call Mem.Copy: (all as ptr<u8>) + count * 4 (addr m.pcm) as ptr<u8> (m.frames * 4) as u32;
+			count++ m.frames;
+		;;
+	[end]
+
+	[One: str name: ''; bln exact: false;]
+		u32 len: 0;
+		ptr<u8> data: (Load: ('tests/media/sound/' name) addr len);
+		ptr<MdMedia> m: (MdMedia.Open: data len);
+		if m is 0 or not m.has_audio
+			log name ': ' MdMedia.error '\n';
+			return;
+		;;
+		call Play: m;
+		log name ': ' m.rate ' Hz, ' m.channels ' channel(s), ' count ' frames, ';
+		if exact
+			call Exact: name;
+		;;
+		else
+			call Close: name;
+		;;
+		# from a seek to its middle: the end of what the whole file gave
+		int whole: count;
+		ptr<i16> before: new i16[whole * 2];
+		call Mem.Copy: before as ptr<u8> all as ptr<u8> (whole * 4) as u32;
+		call m.SeekAudio: (whole as i64) * 500000 / m.rate as i64;
+		bln more: (m.ReadAudio) > 0;
+		int from: ((m.audio_us * m.rate as i64 + 500000) / 1000000) as int;
+		call m.SeekAudio: (whole as i64) * 500000 / m.rate as i64;
+		call Play: m;
+		int start: whole - count;
+		int apart: 0;
+		while int i: 0; i < count * 2 and start >= 0; i++;
+			int d: before:(start * 2 + i) - all:i;
+			if d < 0
+				d is 0 - d;
+			;;
+			if d > apart
+				apart is d;
+			;;
+		;;
+		log '  sought: from frame ' from ', ' start ' by how much is left, the largest difference ' apart '\n';
+		free before;
+		call MdMedia.Close: m;
+		free data;
+	[end]
+
+	# against refs.txt's line: NAME FRAMES CRC
+	[Exact: str name: '';]
+		u32 len: 0;
+		ptr<u8> refs: (Load: 'tests/media/sound/refs.txt' addr len);
+		u32 crc: (Crc32.Add: 0 all as ptr<u8> (count * 4) as u32);
+		str want: (name ' ' count ' ' crc '\n');
+		bln found: false;
+		u32 at_: 0;
+		while at_ < len and not found
+			int k: 0;
+			while want:k is not 0 and at_ + k as u32 < len and refs:(at_ + k as u32) is want:k
+				k++;
+			;;
+			found is (want:k is 0);
+			while at_ < len and refs:at_ is not '\n'
+				at_++;
+			;;
+			at_++;
+		;;
+		if found
+			log 'every sample the reference\'s\n';
+		;;
+		else
+			log 'NOT the reference\'s (' crc ')\n';
+		;;
+		free refs;
+	[end]
+
+	[Close: str name: '';]
+		u32 len: 0;
+		ptr<i16> ref_all: (Load: ('tests/media/sound/' name '.ref.raw') addr len) as ptr<i16>;
+		int n: (len / 4) as int;
+		i64 sig: 0;
+		i64 err: 0;
+		int worst: 0;
+		while int i: 0; i < n * 2 and i < count * 2; i++;
+			int r: ref_all:i;
+			int d: all:i - r;
+			sig++ (r * r) as i64;
+			err++ (d * d) as i64;
+			if d < 0
+				d is 0 - d;
+			;;
+			if d > worst
+				worst is d;
+			;;
+		;;
+		int db: 999;
+		if err > 0 and sig > 0
+			db is (Float.Floor: 10.0 * (Float.Log10: (sig as f64) / (err as f64))) as int;
+		;;
+		log 'the reference ' n ': SNR ' db ' dB, the largest difference ' worst '\n';
+		free ref_all;
+	[end]
+
+	[Next: : u32]
+		seed is seed * 1664525 + 1013904223;
+	[end: seed >> 8]
+
+	# 24 times: bytes changed anywhere, or in the first 256 (its headers), or the file cut short
+	[Damaged: str name: '';]
+		u32 len: 0;
+		ptr<u8> data: (Load: ('tests/media/sound/' name) addr len);
+		ptr<u8> work: new u8[len];
+		int played: 0;
+		int refused: 0;
+		while int round: 0; round < 24; round++;
+			call Mem.Copy: work data len;
+			u32 n: len;
+			if round % 4 is 3
+				n is (Next) % len;
+			;;
+			u32 span: len;
+			if round % 4 is 0 and len > 256
+				span is 256;
+			;;
+			while int k: 0; k < 1 + round % 8; k++;
+				work:((Next) % span) is ((Next) & 255) as u8;
+			;;
+			ptr<MdMedia> m: (MdMedia.Open: work n);
+			if m is 0
+				refused++;
+				continue;
+			;;
+			if m.has_audio
+				int guard: 0;
+				while (m.ReadAudio) > 0 and guard < 100000
+					guard++;
+				;;
+				call m.SeekAudio: 100000;
+				int again: (m.ReadAudio);
+				if guard < 100000
+					played++;
+				;;
+			;;
+			call MdMedia.Close: m;
+		;;
+		log name ' damaged: ' played ' played to the end, ' refused ' refused\n';
+		free work;
+		free data;
+	[end]
+}

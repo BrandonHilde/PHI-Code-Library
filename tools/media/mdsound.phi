@@ -1,0 +1,88 @@
+# A file's sound as medialib decodes it, written as raw 16-bit stereo samples, for checking a format
+# against another decoder (tools/media/sound_check.py builds and runs it).
+#
+#   phi build mdsound.phi            # (with libs/media/medialib.phi and medialib/ beside it)
+#   mdsound FILE OUT.raw             # prints its format, codec, rate, channels, length and samples
+#   mdsound FILE OUT.raw SEEK_MS     # from a seek to that time, after decoding it all once
+use medialib;
+use memory.mem;
+use user.wholefile;
+
+phi.MdSound:Program
+{
+	str args: '';
+	args is (OS.Arguments);
+	str word[3];
+	int n: 0;
+	int i: 0;
+	while n < 3 and args:i is not 0
+		str w: '';
+		while args:i is ' '
+			i++;
+		;;
+		while args:i is not 0 and args:i is not ' '
+			w++ args:i as chr;
+			i++;
+		;;
+		if w.len > 0
+			word:n is w;
+			n++;
+		;;
+	;;
+	if n < 2
+		log 'mdsound FILE OUT.raw [SEEK_MS]\n';
+		exit 2;
+	;;
+	int size: (WholeFile.Size: word:0);
+	if size <= 0
+		log 'no file\n';
+		exit 2;
+	;;
+	ptr<u8> data: new u8[size];
+	int got: (OS.ReadFile: word:0 data size);
+	call MediaLib.Start;
+	ptr<MdMedia> m: (MdMedia.Open: data got as u32);
+	if m is 0 or not m.has_audio
+		log 'refused: ' MdMedia.error '\n';
+		exit 1;
+	;;
+	u32 room: 1048576;
+	u32 count: 0;
+	ptr<i16> all: new i16[room * 2];
+	int pass: 0;
+	int from_ms: 0;
+	int t0: (OS.GetTicks);
+	while pass < 2
+		count is 0;
+		while (m.ReadAudio) > 0
+			if count + m.frames as u32 > room
+				ptr<i16> grown: new i16[room * 4];
+				call Mem.Copy: grown as ptr<u8> all as ptr<u8> count * 4;
+				free all;
+				all is grown;
+				room is room * 2;
+			;;
+			if count is 0
+				from_ms is (m.audio_us / 1000) as int;
+			;;
+			call Mem.Copy: (all as ptr<u8>) + count * 4 (addr m.pcm) as ptr<u8> (m.frames * 4) as u32;
+			count++ m.frames as u32;
+		;;
+		pass++;
+		if n < 3
+			break;
+		;;
+		if pass is 1
+			int ms: 0;
+			int k: 0;
+			while word:2:k is not 0
+				ms is ms * 10 + (word:2:k - '0') as int;
+				k++;
+			;;
+			call m.SeekAudio: (ms as i64) * 1000;
+		;;
+	;;
+	int took: (OS.GetTicks) - t0;
+	int wrote: (OS.WriteFile: word:1 all as ptr<u8> (count * 4) as int);
+	log 'format ' m.format ' codec ' m.codec ' rate ' m.rate ' channels ' m.channels ' ms ' (m.duration_us / 1000) ' frames ' count ' from_ms ' from_ms ' took ' took '\n';
+}
