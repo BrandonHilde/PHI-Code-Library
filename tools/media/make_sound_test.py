@@ -29,6 +29,10 @@ EXACT = [
 ]
 CLOSE = [
     ('layer2.mp2', 48000, 2, 0.3, ['-c:a', 'mp2', '-b:a', '128k']),
+    # (noise at a high rate: nothing is left for a decoder to make noise of itself)
+    ('loud.ac3', 48000, 1, 0.2, ['-filter_complex', 'anoisesrc=r=48000:a=0.2:d=0.2:seed=4', '-c:a', 'ac3', '-b:a', '640k']),
+    ('loud.eac3', 44100, 1, 0.2, ['-filter_complex', 'anoisesrc=r=44100:a=0.2:d=0.2:seed=4', '-c:a', 'eac3', '-b:a', '1024k']),
+    ('six.ac3', 48000, 6, 0.2, ['-c:a', 'ac3', '-b:a', '320k', '-cpl_start_band', '1', '-center_mixlev', '0.707', '-surround_mixlev', '0.707']),
     ('adts.aac', 44100, 2, 0.4, ['-c:a', 'aac', '-b:a', '128k', '-aac_pns', '0']),
 ]
 MADE = [

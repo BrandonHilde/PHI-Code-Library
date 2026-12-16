@@ -1,0 +1,1896 @@
+# AC-3 (Dolby Digital) and E-AC-3 (Dolby Digital Plus), written from ATSC A/52B: a syncframe is up to six
+# blocks of 256 samples for up to five channels and an LFE. Each block's spectrum is exponents (kept
+# for several blocks, coded as differences) and mantissas, how many bits each has worked out from
+# the exponents the way the encoder did (the bit allocation). Above a frequency, channels can share
+# one coupled spectrum, with how loud each is in it. Then an inverse MDCT, and two to overlap.
+#
+# E-AC-3 adds: frames of 1, 2 or 3 blocks; an adaptive hybrid transform (a second transform across a
+# frame's six blocks, its numbers coded with vectors and gains); and spectral extension (high
+# frequencies made from low ones and noise). Not done: enhanced coupling (a frame that uses it is
+# refused: no encoder known does), transient pre-noise processing (a refinement, passed over), and the
+# dependent substreams that take 5.1 to 7.1 (the 5.1 in front of them is whole without them).
+#
+#   ptr<MdAc3> d: (MdAc3.New);
+#   int n: (d.Decode: packet size);           # one syncframe or more: n of left, right in d.pcm; or
+#                                             # -1 (MdAc3.error)
+#
+# More than two channels are mixed to two at the levels the stream says (A/52 7.8: centre and
+# surrounds usually at -3 dB), scaled so nothing at full scale everywhere can clip, the LFE left out;
+# its dynamic range control is followed, as the standard has decoders do.
+#
+# Whole numbers: a coefficient or sample is Q24.
+
+use memory.mem;
+use medialib.bits;
+use medialib.mdct;
+use medialib.ac3tables;
+
+struct.MdAc3
+{
+	MdBits b;
+	i16 pcm[16384];             # what Decode gave (to 8192 frames)
+	int frames;
+	# the frame's
+	bln plus;                   # E-AC-3
+	int mode;                   # acmod: which channels (0: two separate, 1: centre, 2: left right ...)
+	int full;                   # how many full-band channels
+	bln lfe;
+	int rate_code;              # fscod: which hearing threshold
+	int blocks;
+	int mix_l[5];               # each full channel's share of left and right, Q14
+	int mix_r[5];
+	# a block's, which can go on from block to block. Channel 5 is the LFE, 6 the coupling channel
+	bln short_[5];              # two transforms of 128, not one of 256
+	bln dither[5];
+	int gain;                   # the dynamic range word's, Q22 (1.0 is 1 << 22); and the second channel's in mode 0
+	int gain2;
+	bln coupled;                # coupling in use
+	bln in_coupling[5];
+	bln phase_flags;
+	int cpl_first;              # its first subband, and the one after its last
+	int cpl_last;
+	u8 cpl_joined[18];          # subband k goes on from the one before
+	int cpl_gain[90];           # [channel][band]: Q20
+	bln flipped[18];            # (by band, the right channel's)
+	bln matrixed[4];            # left and right are kept as sum and difference
+	int strategy[7];            # this block's exponents: 0 the last block's again, 1 to 3 how they're coded
+	int stop[7];                # the coefficient after the last
+	u8 exps[1792];              # [channel][256]
+	u8 baps[1792];              # (an AHT channel's: hebaps)
+	int coef[1792];             # [channel][256], Q24
+	int slow_decay;
+	int fast_decay;
+	int slow_gain;
+	int db_per_bit;
+	int floor_;
+	int coarse;                 # the SNR offsets
+	int fine[7];
+	int fast_gain[7];
+	int cpl_fast;               # the coupling channel's leaks
+	int cpl_slow;
+	int delta_n[7];             # delta bit allocation: how many segments, and each
+	int delta_at[56];
+	int delta_len[56];
+	int delta_by[56];
+	# mantissas that came in groups, the rest of each group still to be used
+	int group1[2];
+	int group1_n;
+	int group2[2];
+	int group2_n;
+	int group4;
+	int group4_n;
+	u32 noise;
+	# E-AC-3's frame
+	int block_strategy[42];     # [channel][block]
+	bln cpl_new[6];
+	bln cpl_on[6];
+	int offsets_kind;           # snroffststr
+	int frame_coarse;
+	int frame_fine;
+	bln has_switch;
+	bln has_dither;
+	bln has_ba;
+	bln has_fgain;
+	bln has_delta;
+	bln has_skip;
+	int aht[7];                 # 0 not used, 1 to be read, 2 read
+	ptr<int> ahead;             # [channel][block][256]: an AHT channel's mantissas, Q23
+	bln first_spx[5];
+	bln first_cpl[5];
+	bln first_leak;
+	bln spx;                    # spectral extension in use
+	bln in_spx[5];
+	int spx_copy;               # subbands: the first copied, the first made, the one after the last
+	int spx_first;
+	int spx_last;
+	u8 spx_joined[17];
+	int spx_bands;
+	int spx_size[17];
+	int spx_gain[85];           # [channel][band], Q18 (times 32)
+	int spx_noise[85];          # Q15: how much noise, and how much of what's copied
+	int spx_signal[85];
+	int spx_notch[5];           # -1, or which attenuation at the borders
+	# the overlap
+	ptr<int> tail;              # [channel][256]
+	ptr<int> work;              # 512, for the transform
+	ptr<int> side;              # 512
+	ptr<int> out_;              # [channel][256]: a block's samples
+
+	[Decode: ptr<u8> p: 0; int length: 0; : int]
+		frames is 0;
+		int at_byte: 0;
+		bln any: false;
+		MdAc3.error is '';
+		while at_byte + 8 <= length and frames <= 8192 - 1536
+			if not (MdAc3.Header: p + at_byte (length - at_byte) as u32)
+				break;
+			;;
+			int size: MdAc3.h_size as int;
+			if size > length - at_byte
+				break;
+			;;
+			if MdAc3.h_main
+				any is true;
+				int was: frames;
+				int n: MdAc3.h_samples;
+				if call Frame: p + at_byte size throws err
+					MdAc3.error is err.text;
+					# (the rest of it is silence)
+					call Mem.Fill: (addr pcm as ptr<u8>) + frames * 4 0 ((was + n - frames) * 4) as u32;
+					frames is was + n;
+				;;
+			;;
+			at_byte++ size;
+		;;
+		if not any
+			MdAc3.error is 'not an AC-3 frame';
+			return -1;
+		;;
+	[end: frames]
+
+	# back to a clean start, for a seek
+	[Reset]
+		call Mem.Fill: tail as ptr<u8> 0 6 * 256 * 4;
+	[end]
+
+	[Frame: ptr<u8> p: 0; int size: 0;]
+		call b.Init: p size;
+		plus is MdAc3.h_plus;
+		mode is MdAc3.h_mode;
+		lfe is MdAc3.h_lfe;
+		full is MdAc3.fulls:mode;
+		rate_code is MdAc3.h_rate_code;
+		blocks is MdAc3.h_samples / 256;
+		gain is 1 << 22;
+		gain2 is 1 << 22;
+		coupled is false;
+		phase_flags is false;
+		spx is false;
+		offsets_kind is 3;
+		has_switch is true;
+		has_dither is true;
+		has_ba is true;
+		has_fgain is true;
+		has_delta is true;
+		has_skip is true;
+		while int c: 0; c < 7; c++;
+			delta_n:c is 0;
+			aht:c is 0;
+			stop:c is 0;
+		;;
+		while int c: 0; c < 5; c++;
+			in_coupling:c is false;
+			in_spx:c is false;
+			spx_notch:c is -1;
+			first_spx:c is true;
+			first_cpl:c is true;
+		;;
+		while int i: 0; i < 4; i++;
+			matrixed:i is false;
+		;;
+		while int i: 0; i < 18; i++;
+			flipped:i is false;
+			cpl_joined:i is MdAc3.cpl_default:i;
+		;;
+		while int i: 0; i < 17; i++;
+			spx_joined:i is MdAc3.spx_default:i;
+		;;
+		first_leak is true;
+		# (what doesn't come in a block is the one before's, and block 0 must have it: if it doesn't,
+		# these are what's there)
+		coarse is 0;
+		if plus
+			call InfoPlus;
+			call FramePlus;
+		;;
+		else
+			call Info;
+		;;
+		while int blk: 0; blk < blocks; blk++;
+			call Block: blk;
+			if b.over
+				throw 'an AC-3 frame cut short';
+			;;
+			call Output;
+		;;
+	[end]
+
+	# how full channels go into left and right, at these levels of centre and surround (Q14)
+	[Mix: int centre: 0; int around: 0;]
+		int one: 16384;
+		while int c: 0; c < 5; c++;
+			mix_l:c is 0;
+			mix_r:c is 0;
+		;;
+		if mode is 1
+			mix_l:0 is one;
+			mix_r:0 is one;
+			return;
+		;;
+		mix_l:0 is one;
+		int right: 1;
+		bln has_centre: (mode is 3 or mode is 5 or mode is 7);
+		if has_centre
+			right is 2;
+			mix_l:1 is centre;
+			mix_r:1 is centre;
+		;;
+		mix_r:right is one;
+		if mode is 4 or mode is 5
+			# (one surround, 3 dB less in each)
+			int half: (around * 11585) >> 14;
+			mix_l:(right + 1) is half;
+			mix_r:(right + 1) is half;
+		;;
+		elif mode >= 6
+			mix_l:(right + 1) is around;
+			mix_r:(right + 2) is around;
+		;;
+		int sum: 0;
+		while int c: 0; c < 5; c++;
+			sum++ mix_l:c;
+		;;
+		while int c: 0; c < 5; c++;
+			mix_l:c is mix_l:c * one / sum;
+			mix_r:c is mix_r:c * one / sum;
+		;;
+	[end]
+
+	# the bit stream information (5.3.2)
+	[Info]
+		call b.Skip: 16 + 16 + 2 + 6 + 5 + 3 + 3;
+		int centre: 11585;
+		int around: 11585;
+		if (mode & 1) is 1 and mode is not 1
+			centre is MdAc3.centre_levels:(b.Get: 2);
+		;;
+		if (mode & 4) is not 0
+			around is MdAc3.around_levels:(b.Get: 2);
+		;;
+		if mode is 2
+			call b.Skip: 2;
+		;;
+		call Mix: centre around;
+		call b.Skip: 1;
+		int times: 1;
+		if mode is 0
+			times is 2;
+		;;
+		while int i: 0; i < times; i++;
+			call b.Skip: 5;
+			if (b.Flag)
+				call b.Skip: 8;
+			;;
+			if (b.Flag)
+				call b.Skip: 8;
+			;;
+			if (b.Flag)
+				call b.Skip: 7;
+			;;
+		;;
+		call b.Skip: 2;
+		if (b.Flag)
+			call b.Skip: 14;
+		;;
+		if (b.Flag)
+			call b.Skip: 14;
+		;;
+		if (b.Flag)
+			int more: (b.Get: 6) as int;
+			call b.Skip: (more + 1) * 8;
+		;;
+	[end]
+
+	# E-AC-3's (E2.2.2): what isn't needed is read past
+	[InfoPlus]
+		call b.Skip: 16;
+		int stream: (b.Get: 2) as int;
+		call b.Skip: 3 + 11;
+		int count_code: 3;
+		int fs: (b.Get: 2) as int;
+		if fs is 3
+			call b.Skip: 2;
+		;;
+		else
+			count_code is (b.Get: 2) as int;
+		;;
+		call b.Skip: 3 + 1 + 5;
+		int centre: 11585;
+		int around: 11585;
+		int times: 1;
+		if mode is 0
+			times is 2;
+		;;
+		while int i: 0; i < times; i++;
+			call b.Skip: 5;
+			if (b.Flag)
+				call b.Skip: 8;
+			;;
+		;;
+		if (b.Flag)
+			# mixing: the levels for a plain stereo mix (lorocmixlev, lorosurmixlev) are used
+			if mode > 2
+				call b.Skip: 2;
+			;;
+			if (mode & 1) is 1 and mode > 2
+				call b.Skip: 3;
+				centre is MdAc3.plus_levels:(b.Get: 3);
+			;;
+			if (mode & 4) is not 0
+				call b.Skip: 3;
+				int k: (b.Get: 3) as int;
+				if k < 3
+					k is 3;
+				;;
+				around is MdAc3.plus_levels:k;
+			;;
+			if lfe
+				if (b.Flag)
+					call b.Skip: 5;
+				;;
+			;;
+			if stream is 0
+				while int i: 0; i < times + 1; i++;
+					if (b.Flag)
+						call b.Skip: 6;
+					;;
+				;;
+				int kind: (b.Get: 2) as int;
+				if kind is 1
+					call b.Skip: 5;
+				;;
+				elif kind is 2
+					call b.Skip: 12;
+				;;
+				elif kind is 3
+					int n: (b.Get: 5) as int;
+					call b.Skip: 8 * (n + 2);
+				;;
+				if mode < 2
+					while int i: 0; i < times; i++;
+						if (b.Flag)
+							call b.Skip: 14;
+						;;
+					;;
+				;;
+				if (b.Flag)
+					if count_code is 0
+						call b.Skip: 5;
+					;;
+					else
+						while int i: 0; i < blocks; i++;
+							if (b.Flag)
+								call b.Skip: 5;
+							;;
+						;;
+					;;
+				;;
+			;;
+		;;
+		call Mix: centre around;
+		if (b.Flag)
+			# what kind of programme it is
+			call b.Skip: 5;
+			if mode is 2
+				call b.Skip: 4;
+			;;
+			if mode >= 6
+				call b.Skip: 2;
+			;;
+			while int i: 0; i < times; i++;
+				if (b.Flag)
+					call b.Skip: 8;
+				;;
+			;;
+			if fs < 3
+				call b.Skip: 1;
+			;;
+		;;
+		if stream is 0 and count_code is not 3
+			call b.Skip: 1;
+		;;
+		if stream is 2
+			bln id: true;
+			if count_code is not 3
+				id is (b.Flag);
+			;;
+			if id
+				call b.Skip: 6;
+			;;
+		;;
+		if (b.Flag)
+			int more: (b.Get: 6) as int;
+			call b.Skip: (more + 1) * 8;
+		;;
+		convert_info is (stream is 0);
+		count_kind is count_code;
+	[end]
+	bln convert_info;
+	int count_kind;
+
+	# E-AC-3's audio frame (E2.2.3): what's decided once for all its blocks
+	[FramePlus]
+		bln strategies: true;
+		bln hybrid: false;
+		if count_kind is 3
+			strategies is (b.Flag);
+			hybrid is (b.Flag);
+		;;
+		offsets_kind is (b.Get: 2) as int;
+		bln transients: (b.Flag);
+		has_switch is (b.Flag);
+		has_dither is (b.Flag);
+		has_ba is (b.Flag);
+		has_fgain is (b.Flag);
+		has_delta is (b.Flag);
+		has_skip is (b.Flag);
+		bln notches: (b.Flag);
+		int cpl_blocks: 0;
+		while int i: 0; i < blocks; i++;
+			cpl_new:i is false;
+			cpl_on:i is false;
+			if mode > 1
+				cpl_new:i is (i is 0);
+				if i > 0
+					cpl_new:i is (b.Flag);
+					cpl_on:i is cpl_on:(i - 1);
+				;;
+				if cpl_new:i
+					cpl_on:i is (b.Flag);
+				;;
+				if cpl_on:i
+					cpl_blocks++;
+				;;
+			;;
+		;;
+		if strategies
+			while int i: 0; i < blocks; i++;
+				block_strategy:(36 + i) is 0;
+				if cpl_on:i
+					block_strategy:(36 + i) is (b.Get: 2) as int;
+				;;
+				while int c: 0; c < full; c++;
+					block_strategy:(c * 6 + i) is (b.Get: 2) as int;
+				;;
+			;;
+		;;
+		else
+			int from: 0;
+			if cpl_blocks is 0
+				from is 1;
+			;;
+			while int k: from; k <= full; k++;
+				# (the coupling channel's comes first)
+				int c: k - 1;
+				if k is 0
+					c is 6;
+				;;
+				int code: (b.Get: 5) as int;
+				while int i: 0; i < 6; i++;
+					block_strategy:(c * 6 + i) is MdAc3Tables.frame_exps:(code * 6 + i);
+				;;
+			;;
+		;;
+		if lfe
+			while int i: 0; i < blocks; i++;
+				block_strategy:(30 + i) is (b.Get: 1) as int;
+			;;
+		;;
+		if convert_info
+			bln more: true;
+			if count_kind is not 3
+				more is (b.Flag);
+			;;
+			if more
+				call b.Skip: 5 * full;
+			;;
+		;;
+		if hybrid
+			# a channel can be coded so if its exponents are sent once in the frame
+			int sent: 0;
+			while int i: 0; i < 6; i++;
+				if cpl_new:i or block_strategy:(36 + i) is not 0
+					sent++;
+				;;
+			;;
+			if cpl_blocks is 6 and sent is 1
+				aht:6 is (b.Get: 1) as int;
+			;;
+			while int c: 0; c <= 5; c++;
+				if c < full or (c is 5 and lfe)
+					sent is 0;
+					while int i: 0; i < 6; i++;
+						if block_strategy:(c * 6 + i) is not 0
+							sent++;
+						;;
+					;;
+					if sent is 1
+						aht:c is (b.Get: 1) as int;
+					;;
+				;;
+			;;
+			if ahead is 0
+				ahead is new int[7 * 6 * 256];
+				if ahead is 0
+					throw 'out of memory';
+				;;
+			;;
+		;;
+		if offsets_kind is 0
+			frame_coarse is (b.Get: 6) as int;
+			frame_fine is (b.Get: 4) as int;
+		;;
+		if transients
+			while int c: 0; c < full; c++;
+				if (b.Flag)
+					call b.Skip: 18;
+				;;
+			;;
+		;;
+		if notches
+			while int c: 0; c < full; c++;
+				if (b.Flag)
+					spx_notch:c is (b.Get: 5) as int;
+				;;
+			;;
+		;;
+		if count_kind is not 0
+			if (b.Flag)
+				# where each block starts, in bits
+				int words: b.stop / 2;
+				int bits: 0;
+				while (1 << bits) < words
+					bits++;
+				;;
+				call b.Skip: (blocks - 1) * (4 + bits);
+			;;
+		;;
+	[end]
+
+	[Block: int blk: 0;]
+		while int c: 0; c < full; c++;
+			short_:c is false;
+			if has_switch
+				short_:c is (b.Flag);
+			;;
+		;;
+		while int c: 0; c < full; c++;
+			dither:c is true;
+			if has_dither
+				dither:c is (b.Flag);
+			;;
+		;;
+		if (b.Flag)
+			gain is (MdAc3.Range: (b.Get: 8) as int);
+		;;
+		if mode is 0
+			if (b.Flag)
+				gain2 is (MdAc3.Range: (b.Get: 8) as int);
+			;;
+		;;
+		if plus
+			call SpxSetup: blk;
+			call CouplingPlus: blk;
+		;;
+		else
+			call CouplingSetup: blk;
+		;;
+		if coupled
+			call CouplingGains;
+		;;
+		if mode is 2
+			bln told: true;
+			if blk > 0 or not plus
+				told is (b.Flag);
+			;;
+			if told
+				int n: 4;
+				if coupled and cpl_first < 3
+					n is 3;
+					if cpl_first is 0
+						n is 2;
+					;;
+				;;
+				elif plus and spx and not coupled and spx_first <= 3
+					n is 3;
+				;;
+				while int i: 0; i < n; i++;
+					matrixed:i is (b.Flag);
+				;;
+			;;
+		;;
+		call Exponents: blk;
+		call Allocation: blk;
+		if has_skip
+			if (b.Flag)
+				int n: (b.Get: 9) as int;
+				call b.Skip: n * 8;
+			;;
+		;;
+		# the mantissas, the coupling channel's after the first channel that's in it
+		group1_n is 0;
+		group2_n is 0;
+		group4_n is 0;
+		bln got: false;
+		while int c: 0; c < full; c++;
+			call Mantissas: c 0 stop:c blk;
+			if coupled and in_coupling:c and not got
+				got is true;
+				call Mantissas: 6 37 + 12 * cpl_first stop:6 blk;
+			;;
+		;;
+		if lfe
+			call Mantissas: 5 0 7 blk;
+		;;
+		call Dither;
+		if coupled
+			call Uncouple;
+		;;
+		if mode is 2
+			call Unmatrix;
+		;;
+		if spx
+			call Extend;
+		;;
+	[end]
+
+	# ---- coupling
+
+	[CouplingSetup: int blk: 0;]
+		if not (b.Flag)
+			if blk is 0
+				throw 'a damaged AC-3 frame';
+			;;
+			return;
+		;;
+		coupled is (b.Flag);
+		phase_flags is false;
+		if not coupled
+			while int c: 0; c < full; c++;
+				in_coupling:c is false;
+			;;
+			return;
+		;;
+		if mode < 2
+			throw 'a damaged AC-3 frame';
+		;;
+		while int c: 0; c < full; c++;
+			in_coupling:c is (b.Flag);
+		;;
+		if mode is 2
+			phase_flags is (b.Flag);
+		;;
+		cpl_first is (b.Get: 4) as int;
+		cpl_last is (b.Get: 4) as int + 3;
+		if cpl_first >= cpl_last
+			throw 'a damaged AC-3 frame';
+		;;
+		cpl_joined:cpl_first is 0;
+		while int s: cpl_first + 1; s < cpl_last; s++;
+			cpl_joined:s is (b.Get: 1) as u8;
+		;;
+	[end]
+
+	[CouplingPlus: int blk: 0;]
+		if not cpl_new:blk return;
+		coupled is cpl_on:blk;
+		if not coupled
+			while int c: 0; c < full; c++;
+				in_coupling:c is false;
+				first_cpl:c is true;
+			;;
+			first_leak is true;
+			phase_flags is false;
+			return;
+		;;
+		if (b.Flag)
+			throw 'E-AC-3 with enhanced coupling, which medialib doesn\'t play';
+		;;
+		while int c: 0; c < full; c++;
+			in_coupling:c is true;
+			if mode is not 2
+				in_coupling:c is (b.Flag);
+			;;
+		;;
+		phase_flags is false;
+		if mode is 2
+			phase_flags is (b.Flag);
+		;;
+		cpl_first is (b.Get: 4) as int;
+		if spx
+			# (the extension's subbands are numbered from one 12 lower)
+			cpl_last is spx_first - 1;
+		;;
+		else
+			cpl_last is (b.Get: 4) as int + 3;
+		;;
+		if cpl_first >= cpl_last
+			throw 'a damaged E-AC-3 frame';
+		;;
+		if (b.Flag)
+			while int s: cpl_first + 1; s < cpl_last; s++;
+				cpl_joined:s is (b.Get: 1) as u8;
+			;;
+		;;
+	[end]
+
+	# how loud each channel is in each band of the coupling
+	[CouplingGains]
+		bln any: false;
+		while int c: 0; c < full; c++;
+			if not in_coupling:c
+				first_cpl:c is true;
+				continue;
+			;;
+			bln told: plus and first_cpl:c;
+			if not told
+				told is (b.Flag);
+			;;
+			first_cpl:c is false;
+			if not told
+				continue;
+			;;
+			any is true;
+			int master: (b.Get: 2) as int * 3;
+			int band: -1;
+			while int s: cpl_first; s < cpl_last; s++;
+				if s > cpl_first and cpl_joined:s is 1
+					cpl_gain:(c * 18 + s) is cpl_gain:(c * 18 + s - 1);
+					continue;
+				;;
+				int e: (b.Get: 4) as int;
+				int m: (b.Get: 4) as int;
+				# (m / 16, or (m + 16) / 32, then down by the exponents: Q20, and 8 times)
+				if e is 15
+					m is m << 19;
+				;;
+				else
+					m is (m + 16) << 18;
+				;;
+				cpl_gain:(c * 18 + s) is m >> (e + master);
+			;;
+		;;
+		if mode is 2 and phase_flags and any
+			while int s: cpl_first; s < cpl_last; s++;
+				if s > cpl_first and cpl_joined:s is 1
+					flipped:s is flipped:(s - 1);
+				;;
+				else
+					flipped:s is (b.Flag);
+				;;
+			;;
+		;;
+	[end]
+
+	[Uncouple]
+		ptr<int> from: (addr coef) + 6 * 256 * 4;
+		ptr<u8> bap: (addr baps) + 6 * 256;
+		ptr<u8> ex: (addr exps) + 6 * 256;
+		while int c: 0; c < full; c++;
+			if not in_coupling:c
+				continue;
+			;;
+			ptr<int> o: (addr coef) + c * 256 * 4;
+			while int s: cpl_first; s < cpl_last; s++;
+				i64 g: cpl_gain:(c * 18 + s);
+				if c is 1 and mode is 2 and phase_flags and flipped:s
+					g is 0 - g;
+				;;
+				int k: 37 + s * 12;
+				while int i: 0; i < 12; i++;
+					i64 v: from:k;
+					if bap:k is 0 and dither:c and aht:6 is 0
+						# (noise of each channel's own)
+						v is (Noise) >> ex:k;
+					;;
+					o:k is ((v * g) >> 20) as int;
+					k++;
+				;;
+			;;
+		;;
+	[end]
+
+	[Unmatrix]
+		ptr<int> l: addr coef;
+		ptr<int> r: l + 256 * 4;
+		int end_: stop:0;
+		if stop:1 < end_
+			end_ is stop:1;
+		;;
+		int starts: 13 25 37 61 253;
+		while int i: 0; i < 4; i++;
+			if matrixed:i
+				while int k: starts:i; k < starts:(i + 1) and k < end_; k++;
+					int s: l:k;
+					int d: r:k;
+					l:k is s + d;
+					r:k is s - d;
+				;;
+			;;
+		;;
+	[end]
+
+	# ---- exponents
+
+	[Exponents: int blk: 0;]
+		if plus
+			while int c: 0; c < 7; c++;
+				strategy:c is block_strategy:(c * 6 + blk);
+			;;
+			if not coupled
+				strategy:6 is 0;
+			;;
+			if not lfe
+				strategy:5 is 0;
+			;;
+		;;
+		else
+			strategy:6 is 0;
+			strategy:5 is 0;
+			if coupled
+				strategy:6 is (b.Get: 2) as int;
+			;;
+			while int c: 0; c < full; c++;
+				strategy:c is (b.Get: 2) as int;
+			;;
+			if lfe
+				strategy:5 is (b.Get: 1) as int;
+			;;
+		;;
+		while int c: 0; c < full; c++;
+			if strategy:c is 0
+				if stop:c is 0
+					throw 'a damaged AC-3 frame';
+				;;
+				continue;
+			;;
+			if in_coupling:c
+				stop:c is 37 + 12 * cpl_first;
+			;;
+			elif in_spx:c
+				stop:c is 25 + 12 * spx_first;
+			;;
+			else
+				int width: (b.Get: 6) as int;
+				if width > 60
+					throw 'a damaged AC-3 frame';
+				;;
+				stop:c is 37 + 3 * (width + 12);
+			;;
+		;;
+		if coupled
+			if strategy:6 is not 0
+				int from: 37 + 12 * cpl_first;
+				stop:6 is 37 + 12 * cpl_last;
+				int first: (b.Get: 4) as int * 2;
+				int step: 3 << (strategy:6 - 1);
+				call Grouped: 6 from (stop:6 - from) / step first strategy:6;
+			;;
+			elif stop:6 is 0
+				throw 'a damaged AC-3 frame';
+			;;
+		;;
+		while int c: 0; c < full; c++;
+			if strategy:c is not 0
+				int first: (b.Get: 4) as int;
+				exps:(c * 256) is first as u8;
+				int step: 3 << (strategy:c - 1);
+				call Grouped: c 1 (stop:c - 1 + step - 3) / step first strategy:c;
+				call b.Skip: 2;
+			;;
+		;;
+		if lfe
+			stop:5 is 7;
+			if strategy:5 is not 0
+				int first: (b.Get: 4) as int;
+				exps:(5 * 256) is first as u8;
+				call Grouped: 5 1 2 first 1;
+			;;
+		;;
+	[end]
+
+	# groups of three differences, each for one, two or four exponents
+	[Grouped: int c: 0; int at_: 0; int groups: 0; int last: 0; int how: 0;]
+		int many: 1 << (how - 1);
+		ptr<u8> e: (addr exps) + c * 256;
+		while int g: 0; g < groups; g++;
+			int code: (b.Get: 7) as int;
+			if code >= 125
+				throw 'a damaged AC-3 frame';
+			;;
+			int three[3];
+			three:0 is code / 25;
+			three:1 is (code / 5) % 5;
+			three:2 is code % 5;
+			while int k: 0; k < 3; k++;
+				last is last + three:k - 2;
+				if last < 0 or last > 24
+					throw 'a damaged AC-3 frame';
+				;;
+				while int j: 0; j < many; j++;
+					if at_ < 256
+						e:at_ is last as u8;
+					;;
+					at_++;
+				;;
+			;;
+		;;
+	[end]
+
+	# ---- bit allocation (7.2)
+
+	[Allocation: int blk: 0;]
+		bln told: false;
+		if has_ba
+			told is (b.Flag);
+			if told
+				slow_decay is MdAc3Tables.slow_decay:(b.Get: 2);
+				fast_decay is MdAc3Tables.fast_decay:(b.Get: 2);
+				slow_gain is MdAc3Tables.slow_gain:(b.Get: 2);
+				db_per_bit is MdAc3Tables.db_per_bit:(b.Get: 2);
+				floor_ is MdAc3Tables.floors:(b.Get: 3);
+			;;
+		;;
+		else
+			slow_decay is MdAc3Tables.slow_decay:2;
+			fast_decay is MdAc3Tables.fast_decay:1;
+			slow_gain is MdAc3Tables.slow_gain:1;
+			db_per_bit is MdAc3Tables.db_per_bit:2;
+			floor_ is MdAc3Tables.floors:7;
+		;;
+		if plus
+			if offsets_kind is 0
+				coarse is frame_coarse;
+				while int c: 0; c < 7; c++;
+					fine:c is frame_fine;
+				;;
+			;;
+			else
+				bln offsets: true;
+				if blk > 0
+					offsets is (b.Flag);
+				;;
+				if offsets
+					coarse is (b.Get: 6) as int;
+					if offsets_kind is 1
+						int f: (b.Get: 4) as int;
+						while int c: 0; c < 7; c++;
+							fine:c is f;
+						;;
+					;;
+					elif offsets_kind is 2
+						if coupled
+							fine:6 is (b.Get: 4) as int;
+						;;
+						while int c: 0; c < full; c++;
+							fine:c is (b.Get: 4) as int;
+						;;
+						if lfe
+							fine:5 is (b.Get: 4) as int;
+						;;
+					;;
+				;;
+			;;
+			bln gains: false;
+			if has_fgain
+				gains is (b.Flag);
+			;;
+			while int k: 0; k < 7; k++;
+				int c: (k + 6) % 7;                  # (the coupling channel's first, the LFE's last)
+				fast_gain:c is MdAc3Tables.fast_gain:4;
+				if gains and ((c is 6 and coupled) or c < full or (c is 5 and lfe))
+					fast_gain:c is MdAc3Tables.fast_gain:(b.Get: 3);
+				;;
+			;;
+			if convert_info
+				if (b.Flag)
+					call b.Skip: 10;
+				;;
+			;;
+		;;
+		elif (b.Flag)
+			coarse is (b.Get: 6) as int;
+			while int k: 0; k < 7; k++;
+				int c: (k + 6) % 7;
+				if (c is 6 and coupled) or c < full or (c is 5 and lfe)
+					fine:c is (b.Get: 4) as int;
+					fast_gain:c is MdAc3Tables.fast_gain:(b.Get: 3);
+				;;
+			;;
+		;;
+		if coupled
+			bln leaks: plus and first_leak;
+			if not leaks
+				leaks is (b.Flag);
+			;;
+			first_leak is false;
+			if leaks
+				cpl_fast is ((b.Get: 3) as int << 8) + 768;
+				cpl_slow is ((b.Get: 3) as int << 8) + 768;
+			;;
+		;;
+		if has_delta
+			if (b.Flag)
+				int kinds[7];
+				while int k: 0; k < 6; k++;
+					int c: (k + 6) % 7;
+					kinds:c is 0;
+					if (c is 6 and coupled) or c < full
+						kinds:c is (b.Get: 2) as int;
+					;;
+				;;
+				while int k: 0; k < 6; k++;
+					int c: (k + 6) % 7;
+					if kinds:c is 1
+						int n: (b.Get: 3) as int + 1;
+						delta_n:c is n;
+						while int i: 0; i < n; i++;
+							delta_at:(c * 8 + i) is (b.Get: 5) as int;
+							delta_len:(c * 8 + i) is (b.Get: 4) as int;
+							delta_by:(c * 8 + i) is (b.Get: 3) as int;
+						;;
+					;;
+					elif kinds:c >= 2
+						delta_n:c is 0;
+					;;
+				;;
+			;;
+		;;
+		# (no offsets at all: nothing has any bits)
+		bln none: coarse is 0;
+		while int c: 0; c < 7; c++;
+			if ((c is 6 and coupled) or c < full or (c is 5 and lfe)) and fine:c is not 0
+				none is false;
+			;;
+		;;
+		while int c: 0; c < 7; c++;
+			if (c is 6 and coupled) or c < full or (c is 5 and lfe)
+				if aht:c is not 2
+					if none
+						call Mem.Fill: (addr baps) + c * 256 0 256;
+					;;
+					else
+						call Allocate: c;
+					;;
+				;;
+			;;
+		;;
+	[end]
+
+	[Allocate: int c: 0;]
+		int from: 0;
+		if c is 6
+			from is 37 + 12 * cpl_first;
+		;;
+		int to_: stop:c;
+		ptr<u8> e: (addr exps) + c * 256;
+		ptr<u8> bap: (addr baps) + c * 256;
+		ptr<u8> starts: addr MdAc3Tables.band_start;
+		int fgain: fast_gain:c;
+		int offset: (((coarse - 15) << 4) + fine:c) << 2;
+		int first: 0;
+		while starts:(first + 1) <= from
+			first++;
+		;;
+		int power[51];              # each band's, the exponents' added up as logarithms
+		int bands: first;
+		int k: from;
+		while k < to_
+			int last: starts:(bands + 1);
+			if last > to_
+				last is to_;
+			;;
+			int sum: 3072 - (e:k << 7);
+			k++;
+			while k < last
+				int v: 3072 - (e:k << 7);
+				int apart: sum - v;
+				if apart < 0
+					sum is v;
+					apart is 0 - apart;
+				;;
+				apart is apart >> 1;
+				if apart > 255
+					apart is 255;
+				;;
+				sum++ MdAc3Tables.log_add:apart;
+				k++;
+			;;
+			power:bands is sum;
+			bands++;
+		;;
+		# what each band's neighbours mask (the excitation)
+		int excite[51];
+		int fast: cpl_fast;
+		int slow: cpl_slow;
+		int at_: first;
+		if first is 0
+			int low: 0;
+			low is (MdAc3.Lower: low power:0 power:1 0);
+			excite:0 is power:0 - fgain - low;
+			low is (MdAc3.Lower: low power:1 power:2 1);
+			excite:1 is power:1 - fgain - low;
+			at_ is 7;
+			int i: 2;
+			while i < 7
+				bln more: not (bands is 7 and i is 6);
+				if more
+					low is (MdAc3.Lower: low power:i power:(i + 1) i);
+				;;
+				fast is power:i - fgain;
+				slow is power:i - slow_gain;
+				excite:i is fast - low;
+				if more and power:i <= power:(i + 1)
+					at_ is i + 1;
+					break;
+				;;
+				i++;
+			;;
+			int most: bands;
+			if most > 22
+				most is 22;
+			;;
+			i is at_;
+			while i < most
+				if not (bands is 7 and i is 6)
+					low is (MdAc3.Lower: low power:i power:(i + 1) i);
+				;;
+				fast is fast - fast_decay;
+				if power:i - fgain > fast
+					fast is power:i - fgain;
+				;;
+				slow is slow - slow_decay;
+				if power:i - slow_gain > slow
+					slow is power:i - slow_gain;
+				;;
+				excite:i is fast - low;
+				if slow > excite:i
+					excite:i is slow;
+				;;
+				i++;
+			;;
+			at_ is 22;
+		;;
+		while int i: at_; i < bands; i++;
+			fast is fast - fast_decay;
+			if power:i - fgain > fast
+				fast is power:i - fgain;
+			;;
+			slow is slow - slow_decay;
+			if power:i - slow_gain > slow
+				slow is power:i - slow_gain;
+			;;
+			excite:i is fast;
+			if slow > fast
+				excite:i is slow;
+			;;
+		;;
+		# the mask: no lower than hearing, and as the encoder adjusted it
+		int mask[51];
+		while int i: first; i < bands; i++;
+			int v: excite:i;
+			if power:i < db_per_bit
+				v++ (db_per_bit - power:i) >> 2;
+			;;
+			int least: MdAc3Tables.hearing:(rate_code * 50 + i);
+			if least > v
+				v is least;
+			;;
+			mask:i is v;
+		;;
+		int band: first;
+		while int s: 0; s < delta_n:c; s++;
+			band++ delta_at:(c * 8 + s);
+			int by: delta_by:(c * 8 + s);
+			if by >= 4
+				by is (by - 3) << 7;
+			;;
+			else
+				by is (by - 4) << 7;
+			;;
+			while int i: 0; i < delta_len:(c * 8 + s); i++;
+				if band < bands
+					mask:band is mask:band + by;
+				;;
+				band++;
+			;;
+		;;
+		ptr<u8> table: addr MdAc3Tables.bap;
+		if aht:c is not 0
+			table is addr MdAc3Tables.hebap;
+		;;
+		k is from;
+		while int i: first; i < bands; i++;
+			int v: mask:i - offset - floor_;
+			if v < 0
+				v is 0;
+			;;
+			v is (v & 0x1FE0) + floor_;
+			int last: starts:(i + 1);
+			if last > to_
+				last is to_;
+			;;
+			while k < last
+				int a: (3072 - (e:k << 7) - v) >> 5;
+				if a < 0
+					a is 0;
+				;;
+				if a > 63
+					a is 63;
+				;;
+				bap:k is table:a;
+				k++;
+			;;
+		;;
+	[end]
+
+	# ---- mantissas (7.3)
+
+	# a channel's coefficients from to to_ - 1, Q24
+	[Mantissas: int c: 0; int from: 0; int to_: 0; int blk: 0;]
+		ptr<int> o: (addr coef) + c * 256 * 4;
+		ptr<u8> e: (addr exps) + c * 256;
+		ptr<u8> bap: (addr baps) + c * 256;
+		if c is not 6
+			call Mem.Fill: o as ptr<u8> 0 1024;
+		;;
+		if aht:c is not 0
+			if aht:c is 1
+				call Hybrid: c from to_;
+				aht:c is 2;
+			;;
+			ptr<int> a: ahead + (c * 6 + blk) * 256 * 4;
+			while int k: from; k < to_; k++;
+				o:k is (a:k << 1) >> e:k;
+			;;
+			return;
+		;;
+		while int k: from; k < to_; k++;
+			int kind: bap:k;
+			# v: the mantissa, Q30
+			int v: 0;
+			if kind is 0
+				o:k is 0;
+				continue;
+			;;
+			if kind > 5
+				int n: MdAc3.widths:kind;
+				v is (b.Get: n) as int << (32 - n);
+				v is v >> 1;
+			;;
+			elif kind is 1
+				if group1_n is 0
+					int g: (b.Get: 5) as int;
+					v is MdAc3.thirds:(g / 9 % 3);
+					group1:1 is MdAc3.thirds:(g / 3 % 3);
+					group1:0 is MdAc3.thirds:(g % 3);
+					group1_n is 2;
+				;;
+				else
+					group1_n--;
+					v is group1:group1_n;
+				;;
+			;;
+			elif kind is 2
+				if group2_n is 0
+					int g: (b.Get: 7) as int;
+					v is MdAc3.fifths:(g / 25 % 5);
+					group2:1 is MdAc3.fifths:(g / 5 % 5);
+					group2:0 is MdAc3.fifths:(g % 5);
+					group2_n is 2;
+				;;
+				else
+					group2_n--;
+					v is group2:group2_n;
+				;;
+			;;
+			elif kind is 3
+				v is MdAc3.sevenths:(b.Get: 3);
+			;;
+			elif kind is 4
+				if group4_n is 0
+					int g: (b.Get: 7) as int;
+					v is MdAc3.elevenths:(g / 11 % 11);
+					group4 is MdAc3.elevenths:(g % 11);
+					group4_n is 1;
+				;;
+				else
+					group4_n is 0;
+					v is group4;
+				;;
+			;;
+			else
+				v is MdAc3.fifteenths:(b.Get: 4);
+			;;
+			o:k is v >> (e:k + 6);
+		;;
+	[end]
+
+	# noise of 0.707 at most, Q24
+	[Noise: : int]
+		noise is noise * 1664525 + 1013904223;
+	[end: ((noise as int) >> 16) * 362]
+
+	# coefficients with no bits are noise, where the encoder says so (the coupling channel's are done as
+	# they're shared out)
+	[Dither]
+		while int c: 0; c < full; c++;
+			if not dither:c or aht:c is not 0
+				continue;
+			;;
+			ptr<int> o: (addr coef) + c * 256 * 4;
+			ptr<u8> e: (addr exps) + c * 256;
+			ptr<u8> bap: (addr baps) + c * 256;
+			while int k: 0; k < stop:c; k++;
+				if bap:k is 0
+					o:k is (Noise) >> e:k;
+				;;
+			;;
+		;;
+	[end]
+
+	# ---- E-AC-3's adaptive hybrid transform (E3.3)
+
+	# a channel's mantissas for all six blocks: read, dequantized and put through the second transform
+	[Hybrid: int c: 0; int from: 0; int to_: 0;]
+		ptr<u8> bap: (addr baps) + c * 256;
+		int kind: (b.Get: 2) as int;
+		int most: 17;                # (the first hebap that has no gain)
+		if kind < 2
+			most is 12;
+		;;
+		u8 gains[256];
+		int have: 0;
+		int three: 0;
+		while int k: from; k < to_; k++;
+			gains:k is 0;
+			if kind > 0 and bap:k > 7 and bap:k < most
+				if kind is 3
+					if have is 0
+						three is (b.Get: 5) as int;
+						if three > 26
+							throw 'a damaged E-AC-3 frame';
+						;;
+						gains:k is (three / 9) as u8;
+						have is 2;
+					;;
+					elif have is 2
+						gains:k is (three / 3 % 3) as u8;
+						have is 1;
+					;;
+					else
+						gains:k is (three % 3) as u8;
+						have is 0;
+					;;
+				;;
+				else
+					gains:k is ((b.Get: 1) as int * kind) as u8;
+				;;
+			;;
+		;;
+		int x[6];
+		while int k: from; k < to_; k++;
+			int h: bap:k;
+			if h is 0
+				while int j: 0; j < 6; j++;
+					# (Q23, as the rest are)
+					x:j is (Noise) >> 1;
+				;;
+			;;
+			elif h < 8
+				int bits: MdAc3.vector_bits:h;
+				int index: (MdAc3Tables.vq_start:(h - 1) + (b.Get: bits) as int) * 6;
+				while int j: 0; j < 6; j++;
+					x:j is MdAc3Tables.vq:(index + j) << 8;
+				;;
+			;;
+			else
+				int m: MdAc3.hybrid_bits:(h - 8);
+				int g: gains:k;
+				while int j: 0; j < 6; j++;
+					int v: (b.Signed: m - g);
+					if g > 0 and v is 0 - (1 << (m - g - 1))
+						# (too big for the short code: a long one follows)
+						int wide_: m - 2 + g;
+						int big: (b.Signed: wide_);
+						int q: big << (24 - wide_);
+						int r: (h - 8) * 7 + g * 3 - 2;
+						i64 y: q + (((q as i64) * MdAc3Tables.remap:r) >> 15);
+						if big >= 0
+							y is y + (MdAc3Tables.remap:(r + 1) << 8) as i64;
+						;;
+						else
+							y is y + (MdAc3Tables.remap:(r + 2) << 8) as i64;
+						;;
+						x:j is y as int;
+					;;
+					elif g > 0
+						x:j is v << (24 - m);
+					;;
+					else
+						int q: v << (24 - m);
+						x:j is q + (((q as i64) * MdAc3Tables.remap:((h - 8) * 7)) >> 15) as int;
+					;;
+				;;
+			;;
+			# the inverse DCT across the blocks
+			while int n: 0; n < 6; n++;
+				i64 sum: (x:0 as i64) << 14;
+				while int j: 1; j < 6; j++;
+					sum is sum + (x:j as i64) * MdAc3.across:(n * 5 + j - 1);
+				;;
+				ahead:((c * 6 + n) * 256 + k) is (sum >> 14) as int;
+			;;
+		;;
+	[end]
+
+	# ---- E-AC-3's spectral extension (E3.5)
+
+	[SpxSetup: int blk: 0;]
+		bln told: true;
+		if blk > 0
+			told is (b.Flag);
+		;;
+		if told
+			spx is (b.Flag);
+			if not spx
+				while int c: 0; c < 5; c++;
+					in_spx:c is false;
+					first_spx:c is true;
+				;;
+				return;
+			;;
+			while int c: 0; c < full; c++;
+				in_spx:c is true;
+				if mode is not 1
+					in_spx:c is (b.Flag);
+				;;
+			;;
+			spx_copy is (b.Get: 2) as int;
+			int f: (b.Get: 3) as int;
+			int l: (b.Get: 3) as int;
+			spx_first is f + 2;
+			if f >= 6
+				spx_first is f * 2 - 3;
+			;;
+			spx_last is l + 5;
+			if l >= 3
+				spx_last is l * 2 + 3;
+			;;
+			if spx_first >= spx_last or spx_copy >= spx_first
+				throw 'a damaged E-AC-3 frame';
+			;;
+			if (b.Flag)
+				while int s: spx_first + 1; s < spx_last; s++;
+					spx_joined:s is (b.Get: 1) as u8;
+				;;
+			;;
+			spx_bands is 1;
+			spx_size:0 is 12;
+			while int s: spx_first + 1; s < spx_last; s++;
+				if spx_joined:s is 0
+					spx_size:spx_bands is 12;
+					spx_bands++;
+				;;
+				else
+					spx_size:(spx_bands - 1) is spx_size:(spx_bands - 1) + 12;
+				;;
+			;;
+		;;
+		if not spx return;
+		while int c: 0; c < full; c++;
+			if not in_spx:c
+				first_spx:c is true;
+				continue;
+			;;
+			bln gains: first_spx:c;
+			if not gains
+				gains is (b.Flag);
+			;;
+			first_spx:c is false;
+			if not gains
+				continue;
+			;;
+			int blend: (b.Get: 5) as int;
+			int master: (b.Get: 2) as int * 3;
+			f64 at_: (25 + 12 * spx_first) as f64;
+			while int n: 0; n < spx_bands; n++;
+				int e: (b.Get: 4) as int;
+				int m: (b.Get: 2) as int;
+				# (m / 4, or (m + 4) / 8, down by the exponents, and 32 times: Q18)
+				if e is 15
+					m is m << 21;
+				;;
+				else
+					m is (m + 4) << 20;
+				;;
+				spx_gain:(c * 17 + n) is m >> (e + master);
+				f64 size: spx_size:n as f64;
+				f64 share: (at_ + 0.5 * size) / ((25 + 12 * spx_last) as f64) - (blend as f64) / 32.0;
+				if share < 0.0
+					share is 0.0;
+				;;
+				if share > 1.0
+					share is 1.0;
+				;;
+				spx_noise:(c * 17 + n) is (Float.Round: (Float.Sqrt: share) * 32768.0) as int;
+				spx_signal:(c * 17 + n) is (Float.Round: (Float.Sqrt: 1.0 - share) * 32768.0) as int;
+				at_ is at_ + size;
+			;;
+		;;
+	[end]
+
+	[Extend]
+		int low: 25 + 12 * spx_copy;
+		int high: 25 + 12 * spx_first;
+		while int c: 0; c < full; c++;
+			if not in_spx:c
+				continue;
+			;;
+			ptr<int> o: (addr coef) + c * 256 * 4;
+			bln wrapped[17];
+			int from: low;
+			int k: high;
+			while int n: 0; n < spx_bands; n++;
+				int size: spx_size:n;
+				wrapped:n is (from + size > high);
+				if wrapped:n
+					from is low;
+				;;
+				while int i: 0; i < size; i++;
+					if from is high
+						from is low;
+					;;
+					o:k is o:from;
+					k++;
+					from++;
+				;;
+			;;
+			# (how loud each band is, before the borders are softened)
+			int loud[17];
+			k is high;
+			while int n: 0; n < spx_bands; n++;
+				i64 sum: 0;
+				while int i: 0; i < spx_size:n; i++;
+					i64 v: o:k >> 4;
+					sum is sum + v * v;
+					k++;
+				;;
+				loud:n is (Float.Sqrt: (sum / spx_size:n as i64) as f64) as int;
+			;;
+			if spx_notch:c >= 0
+				int border: high;
+				while int n: 0; n < spx_bands; n++;
+					if n is 0 or wrapped:n
+						while int i: 0; i < 5; i++;
+							int far: i;
+							if i > 2
+								far is 4 - i;
+							;;
+							int at_: border - 2 + i;
+							# (2^(-(code + 1) (far + 1) / 15))
+							i64 g: (MdAc3.Notch: spx_notch:c far);
+							o:at_ is ((o:at_ as i64) * g >> 30) as int;
+						;;
+					;;
+					border++ spx_size:n;
+				;;
+			;;
+			k is high;
+			while int n: 0; n < spx_bands; n++;
+				i64 g: spx_gain:(c * 17 + n);
+				i64 s: spx_signal:(c * 17 + n);
+				# noise even over +-sqrt(3): as loud as what's copied
+				i64 q: ((loud:n as i64) * spx_noise:(c * 17 + n)) >> 11;
+				while int i: 0; i < spx_size:n; i++;
+					noise is noise * 1664525 + 1013904223;
+					i64 r: (((noise as int) >> 16) as i64) * 56756 >> 15;
+					i64 v: ((o:k as i64) * s >> 15) + (q * r >> 15);
+					o:k is (v * g >> 18) as int;
+					k++;
+				;;
+			;;
+		;;
+	[end]
+
+	# ---- to samples
+
+	# a block's coefficients as samples, mixed to two, on the end of pcm
+	[Output]
+		while int c: 0; c < full; c++;
+			call Transform: c;
+		;;
+		if frames + 256 > 8192
+			return;
+		;;
+		ptr<i16> p: (addr pcm) + frames * 4;
+		unsafe
+			while int i: 0; i < 256; i++;
+				i64 l: 0;
+				i64 r: 0;
+				while int c: 0; c < full; c++;
+					i64 v: out_:(c * 256 + i);
+					l is l + v * mix_l:c;
+					r is r + v * mix_r:c;
+				;;
+				# (Q24 times Q14, and the overlapped halves add to half: to 16 bits)
+				l is (l + (1 << 21)) >> 22;
+				r is (r + (1 << 21)) >> 22;
+				if l > 32767
+					l is 32767;
+				;;
+				if l < -32768
+					l is -32768;
+				;;
+				if r > 32767
+					r is 32767;
+				;;
+				if r < -32768
+					r is -32768;
+				;;
+				p:(i * 2) is l as i16;
+				p:(i * 2 + 1) is r as i16;
+			;;
+		;;
+		frames++ 256;
+	[end]
+
+	# a channel's inverse transform, windowed and overlapped with the block before's: out_'s row c
+	[Transform: int c: 0;]
+		ptr<int> x: (addr coef) + c * 256 * 4;
+		i64 g: gain;
+		if mode is 0 and c is 1
+			g is gain2;
+		;;
+		if not short_:c
+			unsafe
+				while int k: 0; k < 256; k++;
+					work:k is ((x:k * g) >> 22) as int;
+				;;
+			;;
+			call MdAc3.long_t.Run: work;
+		;;
+		else
+			# two of 128, their coefficients in turn: each a transform of 256 whose start is a quarter
+			# away from the usual (A/52 7.9.4.2)
+			unsafe
+				while int k: 0; k < 128; k++;
+					work:k is ((x:(k * 2) * g) >> 22) as int;
+					side:k is ((x:(k * 2 + 1) * g) >> 22) as int;
+				;;
+			;;
+			call MdAc3.short_t.Run: work;
+			call MdAc3.short_t.Run: side;
+			int first[256];
+			unsafe
+				while int i: 0; i < 64; i++;
+					first:i is 0 - work:(i + 192);
+				;;
+				while int i: 64; i < 256; i++;
+					first:i is work:(i - 64);
+				;;
+				while int i: 0; i < 192; i++;
+					work:(256 + i) is side:(i + 64);
+				;;
+				while int i: 192; i < 256; i++;
+					work:(256 + i) is 0 - side:(i - 192);
+				;;
+				while int i: 0; i < 256; i++;
+					work:i is first:i;
+				;;
+			;;
+		;;
+		ptr<int> w: MdAc3.window;
+		ptr<int> o: out_ + c * 256 * 4;
+		ptr<int> t: tail + c * 256 * 4;
+		unsafe
+			while int i: 0; i < 256; i++;
+				o:i is t:i - (((work:i as i64) * w:i) >> 30) as int;
+				t:i is 0 - (((work:(256 + i) as i64) * w:(255 - i)) >> 30) as int;
+			;;
+		;;
+	[end]
+}
+
+phi.MdAc3:Library
+{
+	str error: [80];
+
+	# what Header found
+	u32 h_size: 0;
+	bln h_plus: false;          # E-AC-3
+	bln h_main: false;          # the programme itself, not a substream that adds to it or another one
+	int h_mode: 0;
+	bln h_lfe: false;
+	int h_rate: 0;
+	int h_rate_code: 0;         # (fscod, whose hearing threshold the bit allocation uses)
+	int h_samples: 0;
+	int h_channels: 0;
+
+	u8 fulls: 2 1 2 3 3 4 4 5;
+	int rates: 48000 44100 32000;
+	u8 cpl_default: 0 0 0 0 0 0 0 0 1 0 1 1 0 1 1 1 1 1;
+	u8 spx_default: 0 0 0 0 0 0 0 0 1 0 1 0 1 0 1 0 1;
+	# mix levels, Q14: 5.9, 5.10; E-AC-3's, in steps of 1.5 dB from +3
+	int centre_levels: 11585 9749 8192 9749;
+	int around_levels: 11585 8192 0 8192;
+	int plus_levels: 23170 19484 16384 13777 11585 9742 8192 0;
+	u8 widths: 0 0 0 3 0 4 5 6 7 8 9 10 11 12 14 16;
+	u8 vector_bits: 0 2 3 4 5 7 8 9;
+	u8 hybrid_bits: 3 4 5 6 7 8 9 10 11 12 14 16;
+	# the quantizers of few levels, Q30: (2 k - (n - 1)) / n
+	int thirds: -715827883 0 715827883;
+	int fifths: -858993459 -429496730 0 429496730 858993459;
+	int sevenths: -920350135 -613566757 -306783378 0 306783378 613566757 920350135 0;
+	int elevenths: -976128931 -780903145 -585677359 -390451572 -195225786 0 195225786 390451572 585677359 780903145 976128931;
+	int fifteenths: -1002159036 -858993459 -715827883 -572662306 -429496730 -286331153 -143165577 0 143165577 286331153 429496730
+		572662306 715827883 858993459 1002159036 0;
+
+	bln started: false;
+	ptr<int> window: 0;         # (Kaiser-Bessel, of 5: A/52's Table 7.33, whole)
+	MdMdct long_t;
+	MdMdct short_t;
+	int across[30];             # sqrt(2) cos(j (2 n + 1) pi / 12), [n][j - 1], Q14
+
+	[Start]
+		if started return;
+		started is true;
+		window is (MdAac.Kbd: 256 5.0);
+		call long_t.Init: 512;
+		call short_t.Init: 256;
+		while int n: 0; n < 6; n++;
+			while int j: 1; j < 6; j++;
+				across:(n * 5 + j - 1) is (Float.Round: 23170.475 * (Float.Cos: (j * (2 * n + 1)) as f64 * 3.14159265358979323846 / 12.0)) as int;
+			;;
+		;;
+	[end]
+
+	[New: : ptr<MdAc3>]
+		call Start;
+		ptr<MdAc3> d: new MdAc3;
+		if d is 0 return 0 as ptr<MdAc3>;
+		call Mem.Fill: d as ptr<u8> 0 sizeof MdAc3;
+		d.tail is new int[6 * 256];
+		d.work is new int[512];
+		d.side is new int[512];
+		d.out_ is new int[5 * 256];
+		if d.tail is 0 or d.work is 0 or d.side is 0 or d.out_ is 0
+			call Free: d;
+			return 0 as ptr<MdAc3>;
+		;;
+		call d.Reset;
+		d.noise is 1;
+	[end: d]
+
+	[Free: ptr<MdAc3> d: 0;]
+		if d is 0 return;
+		call FreeIf: d.tail as ptr<u8>;
+		call FreeIf: d.work as ptr<u8>;
+		call FreeIf: d.side as ptr<u8>;
+		call FreeIf: d.out_ as ptr<u8>;
+		call FreeIf: d.ahead as ptr<u8>;
+		free d;
+	[end]
+
+	[FreeIf: ptr<u8> p: 0;]
+		if p is not 0
+			free p;
+		;;
+	[end]
+
+	# a syncframe's header at p: whether it's one, and h_...
+	[Header: ptr<u8> p: 0; u32 n: 0; : bln]
+		if n < 8 or p:0 is not 0x0B or p:1 is not 0x77 return false;
+		int id: (p:5 >> 3) as int;
+		if id <= 8
+			h_plus is false;
+			h_main is true;
+			h_rate_code is (p:4 >> 6) as int;
+			int size: (p:4 & 63) as int;
+			if h_rate_code is 3 or size > 37 return false;
+			int kbps: MdAc3Tables.kbps:(size >> 1);
+			h_rate is rates:h_rate_code;
+			if h_rate_code is 1
+				h_size is (2 * (kbps * 96000 / 44100 + (size & 1))) as u32;
+			;;
+			else
+				h_size is (kbps * 192000 / h_rate) as u32;
+			;;
+			h_samples is 1536;
+			h_mode is (p:6 >> 5) as int;
+			# (the LFE's bit comes after the mix levels there are)
+			int at_: 3;
+			if (h_mode & 1) is 1 and h_mode is not 1
+				at_++ 2;
+			;;
+			if (h_mode & 4) is not 0
+				at_++ 2;
+			;;
+			if h_mode is 2
+				at_++ 2;
+			;;
+			h_lfe is ((((p:6 as int) << 8 | p:7 as int) >> (15 - at_)) & 1) is 1;
+		;;
+		elif id >= 11 and id <= 16
+			h_plus is true;
+			int kind: (p:2 >> 6) as int;
+			int sub: ((p:2 >> 3) & 7) as int;
+			if kind is 3 return false;
+			h_main is (kind is not 1 and sub is 0);
+			h_size is ((((p:2 & 7) as u32 << 8) | p:3 as u32) + 1) * 2;
+			h_rate_code is (p:4 >> 6) as int;
+			int count: ((p:4 >> 4) & 3) as int;
+			if h_rate_code is 3
+				if count is 3 return false;
+				h_rate is rates:count / 2;
+				h_rate_code is count;
+				count is 3;
+			;;
+			else
+				h_rate is rates:h_rate_code;
+			;;
+			h_samples is 256 * (count + 1);
+			if count is 3
+				h_samples is 1536;
+			;;
+			h_mode is ((p:4 >> 1) & 7) as int;
+			h_lfe is ((p:4 & 1) is 1);
+		;;
+		else
+			return false;
+		;;
+		h_channels is fulls:h_mode;
+		if h_lfe
+			h_channels++;
+		;;
+	[end: h_size >= 16]
+
+	# a dynamic range word as a gain, Q22
+	[Range: int w: 0; : int]
+		int x: w >> 5;
+		if x >= 4
+			x is x - 8;
+		;;
+		int y: (w & 31) | 32;
+	[end: y << (16 + x + 1)]
+
+	# calc_lowcomp (7.2.2.4)
+	[Lower: int a: 0; int now: 0; int next_: 0; int bin: 0; : int]
+		if bin < 20
+			if now + 256 is next_
+				if bin < 7 return 384;
+				return 320;
+			;;
+			if now > next_
+				a is a - 64;
+			;;
+		;;
+		else
+			a is a - 128;
+		;;
+		if a < 0 return 0;
+	[end: a]
+
+	[Notch: int code: 0; int far: 0; : i64]
+	[end: (Float.Round: (Float.Pow: 2.0 0.0 - ((code + 1) * (far + 1)) as f64 / 15.0) * 1073741824.0) as i64]
+}

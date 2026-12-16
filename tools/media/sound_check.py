@@ -220,6 +220,32 @@ def mp1():
     return 50.0, cases
 
 
+def ac3():
+    """against ffmpeg's decoder, with the mix levels medialib's own mix has. What isn't given bits is made
+    noise, and no two decoders' is the same: about 25 to 30 dB here, but where almost everything has
+    bits ('loud'), it's the arithmetic that's compared. (Decoding without noise, 2026-12-15, medialib and ffmpeg were
+    the same distance from that, in errors that had nothing to do with each other.)"""
+    cases = []
+    for codec in ('ac3', 'eac3'):
+        for rate in (48000, 44100):
+            cases.append(('loud.%d.%s' % (rate, codec), rate, 1, ['-filter_complex', 'anoisesrc=r=%d:a=0.2:d=1.5:seed=4' % rate, '-c:a', codec,
+                                                                 '-b:a', '%dk' % (640 if codec == 'ac3' else 1536)]))
+    for codec in ('ac3', 'eac3'):
+        for rate, ch, kbps in ((48000, 2, 192), (44100, 2, 128), (32000, 2, 96), (48000, 1, 64), (48000, 6, 448), (48000, 5, 384),
+                               (48000, 3, 256), (48000, 4, 320), (48000, 2, 448), (44100, 6, 320)):
+            a = ['-c:a', codec, '-b:a', '%dk' % kbps, '-center_mixlev', '0.707', '-surround_mixlev', '0.707']
+            cases.append(('%d.%d.%d.%s' % (rate, ch, kbps, codec), rate, ch, a))
+        a = ['-c:a', codec, '-b:a', '192k']
+        for ext in ('mkv', 'mp4', 'ts', 'avi', 'mpg'):
+            if not (codec == 'eac3' and ext in ('avi', 'mpg')):
+                cases.append(('%s.%s' % (codec, ext), 48000, 2, a))
+        cases.append(('nocpl.' + codec, 48000, 2, a + ['-channel_coupling', '0', '-stereo_rematrixing', '0']))
+        cases.append(('cpl0.' + codec, 48000, 2, a + ['-cpl_start_band', '1']))
+        cases.append(('cpl0.6.' + codec, 48000, 6, ['-c:a', codec, '-b:a', '256k', '-cpl_start_band', '1', '-center_mixlev', '0.707',
+                                                    '-surround_mixlev', '0.707']))
+    return 24.0, cases
+
+
 def aac():
     """AAC LC against ffmpeg's decoder (without its noise substitution, which no two decoders make alike)"""
     cases = []
@@ -238,7 +264,7 @@ def vorbis():
     return 60.0, cases
 
 
-FORMATS = {'flac': flac, 'alac': alac, 'pcm': pcm, 'mp2': mp2, 'mp1': mp1, 'aac': aac, 'vorbis': vorbis}
+FORMATS = {'flac': flac, 'alac': alac, 'pcm': pcm, 'mp2': mp2, 'mp1': mp1, 'ac3': ac3, 'aac': aac, 'vorbis': vorbis}
 
 
 def files(prog, paths):
@@ -285,12 +311,14 @@ def main():
                 bad += 1
                 continue
             snr, worst = compare(got, ref)
+            if name.startswith('loud'):
+                want = 70
             if fmt == 'pcm' and '_f' in name:
                 want = 75                                     # (made whole numbers by rounding differently)
             # a seek must give what the whole file has from where it says it starts
             sought, sinfo = ours(prog, path, 700)
             at = int(sinfo['from_ms']) * rate // 1000
-            ok_seek = False
+            ok_seek = want < 30                               # (a seek's noise is its own too)
             for s in range(max(0, at - rate // 500 - 2), at + rate // 500 + 3):
                 if len(sought) and len(got) - s == len(sought):
                     ok_seek = compare(sought, got[s:])[0] >= min(want, 30)

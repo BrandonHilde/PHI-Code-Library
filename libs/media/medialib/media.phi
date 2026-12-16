@@ -73,6 +73,7 @@ struct.MdMedia
 	ptr<MdOpus> opus;
 	ptr<MdFlac> flac;
 	ptr<MdAlac> alac;
+	ptr<MdAc3> ac3;
 	# a packet of more samples than ReadAudio gives at once (FLAC's, to 65535): what its decoder
 	# made, in the decoder's own room, and how much of it has been given
 	ptr<i16> held;
@@ -161,6 +162,9 @@ struct.MdMedia
 			;;
 			elif codec is MdMedia.CODEC_ALAC
 				call n is DecodeAlac: p;
+			;;
+			elif codec is MdMedia.CODEC_AC3 or codec is MdMedia.CODEC_EAC3
+				call n is DecodeAc3: p;
 			;;
 			# what's dropped at the start, and past the end
 			int drop: 0;
@@ -286,6 +290,16 @@ struct.MdMedia
 		if held_n is 0 return 0;
 	[end: (Held)]
 
+	[DecodeAc3: ptr<MdPacket> p: 0;]
+		if ac3 is 0
+			ac3 is (MdAc3.New);
+			if ac3 is 0 return 0;
+		;;
+		int n: (ac3.Decode: (Bytes: p) p.size as int);
+		if n <= 0 return 0;
+		call Mem.Copy: addr pcm as ptr<u8> (addr ac3.pcm) as ptr<u8> (n * 4) as u32;
+	[end: n]
+
 	[DecodePcm: ptr<MdPacket> p: 0;]
 		int n: (p.size / wav_block as u32) as int;
 		if n > 2304
@@ -353,7 +367,7 @@ struct.MdMedia
 	[end]
 
 	# To (about) the given time: the next ReadAudio starts at the packet that holds it. (MP3 decodes two
-	# frames before it and drops them, so its reservoir and filters are as they'd have been; AAC one; Opus,
+	# frames before it and drops them, so its reservoir and filters are as they'd have been; AAC and AC-3 one; Opus,
 	# from a clean start, the 80 ms before it, as RFC 7845 4.6 says.)
 	[SeekAudio: i64 us: 0;]
 		if packet_count is 0 or rate < 1 return;
@@ -393,7 +407,7 @@ struct.MdMedia
 				from is 0;
 			;;
 		;;
-		if codec is MdMedia.CODEC_AAC and from > 0
+		if (codec is MdMedia.CODEC_AAC or codec is MdMedia.CODEC_AC3 or codec is MdMedia.CODEC_EAC3) and from > 0
 			# (each packet's start is mixed with the end of the one before)
 			from--;
 		;;
@@ -491,6 +505,8 @@ phi.MdMedia:Library
 	const int CODEC_AAC: 5;
 	const int CODEC_FLAC: 6;
 	const int CODEC_ALAC: 7;
+	const int CODEC_AC3: 9;
+	const int CODEC_EAC3: 10;
 	const int CODEC_MP2: 8;     # (and MP1: MPEG audio's Layers I and II)
 	const int CODEC_VP8: 20;
 	const int CODEC_VP9: 21;
@@ -508,7 +524,7 @@ phi.MdMedia:Library
 	# whether medialib decodes a codec (a container's track of one it doesn't is passed over)
 	[Decodes: int codec: 0;]
 		if any_codec return codec is not CODEC_NONE;
-	[end: codec is CODEC_MP3 or codec is CODEC_PCM or codec is CODEC_VP8 or codec is CODEC_VORBIS or codec is CODEC_AAC or codec is CODEC_H264 or codec is CODEC_OPUS or codec is CODEC_AV1 or codec is CODEC_FLAC or codec is CODEC_ALAC or codec is CODEC_MP2]
+	[end: codec is CODEC_MP3 or codec is CODEC_PCM or codec is CODEC_VP8 or codec is CODEC_VORBIS or codec is CODEC_AAC or codec is CODEC_H264 or codec is CODEC_OPUS or codec is CODEC_AV1 or codec is CODEC_FLAC or codec is CODEC_ALAC or codec is CODEC_MP2 or codec is CODEC_AC3 or codec is CODEC_EAC3]
 
 	# Vorbis's three headers, Xiph-laced as Matroska and MP4 keep them (a count less one, then all
 	# but the last's sizes as runs of 255 and the rest): a decoder set up from them, or 0
@@ -719,6 +735,9 @@ phi.MdMedia:Library
 		elif (MdMpeg.IsTs: data length)
 			call ok is MdMpeg.OpenTs: m;
 		;;
+		elif (MdEs.OpenSound: m CODEC_AC3 0)
+			ok is true;
+		;;
 		elif (MdEs.OpenSound: m CODEC_AAC (Id3: data length))
 			ok is true;
 		;;
@@ -765,6 +784,9 @@ phi.MdMedia:Library
 		;;
 		if m.alac is not 0
 			call MdAlac.Free: m.alac;
+		;;
+		if m.ac3 is not 0
+			call MdAc3.Free: m.ac3;
 		;;
 		if m.own is not 0
 			free m.own;

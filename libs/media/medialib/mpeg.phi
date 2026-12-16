@@ -198,6 +198,35 @@ phi.MdMpeg:Library
 				codec is MdMedia.CODEC_H264;
 				video is true;
 			;;
+			is 0x81 0xC1
+				codec is MdMedia.CODEC_AC3;
+			;;
+			is 0x84 0x87 0xC2
+				codec is MdMedia.CODEC_EAC3;
+			;;
+			is 0x06
+				# (private data: a descriptor says what it is, as DVB has it, or a registration does)
+				int i: 0;
+				while i + 2 <= n
+					int tag: info:i;
+					int len: info:(i + 1);
+					if tag is 0x6A
+						codec is MdMedia.CODEC_AC3;
+					;;
+					elif tag is 0x7A
+						codec is MdMedia.CODEC_EAC3;
+					;;
+					elif tag is 5 and len >= 4 and i + 6 <= n
+						if (MdMedia.Is: info + i + 2 'AC-3')
+							codec is MdMedia.CODEC_AC3;
+						;;
+						elif (MdMedia.Is: info + i + 2 'EAC3')
+							codec is MdMedia.CODEC_EAC3;
+						;;
+					;;
+					i++ 2 + len;
+				;;
+			;;
 			else
 			;;
 		;;
@@ -208,7 +237,8 @@ phi.MdMpeg:Library
 				call ves.Start: codec;
 			;;
 		;;
-		elif apid < 0
+		elif apid < 0 or (apid is pid and aes.n is 0)
+			# (some maps have a stream twice, as something old receivers know and then as what it is)
 			apid is pid;
 			call aes.Start: codec;
 		;;
@@ -388,6 +418,17 @@ phi.MdMpeg:Library
 						if (MdMedia.Decodes: codec)
 							apid is id;
 							call aes.Start: codec;
+						;;
+					;;
+					if id is 0xBD and size_ > 4 and b:0 >= 0x80 and b:0 <= 0x87
+						# (a DVD's AC-3: which of its sounds, how many frames start, and where the first does)
+						if apid < 0
+							apid is 0xBD;
+							sub is b:0;
+							call aes.Start: MdMedia.CODEC_AC3;
+						;;
+						if apid is 0xBD and sub is b:0
+							call Piece: false b + 4 size_ - 4 pes_pts;
 						;;
 					;;
 					if id is vpid
