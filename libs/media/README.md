@@ -191,3 +191,7 @@ size sets is made.
   `flower.video.mp4` and `flower.audio.mp4`, `t-rex-roar.mp3`), a CC0 recording from
   Wikimedia Commons (`philosophy.oga`), an AAC clip made here (`tools/media/make_aac_test.py`), and
   Opus files made here from that recording and made sounds (`tools/media/make_opus_test.py`).
+
+The AV1 and Opus test files aren't in the repository, which keeps to code and documents: `test_opus`
+needs `make_opus_test.py` run first (with ffmpeg), and `test_av1` and `test_av1_fuzz` need the files
+in `tests/media/av1/`, which its history has (commit d2f7958).
