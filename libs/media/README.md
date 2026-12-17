@@ -85,9 +85,11 @@ AV1 is the specification's decoding process written in PHI: its syntax drafted f
 specification's syntax tables by a script (`av1syntax.phi`), its tables read from its source by
 `tools/media/av1_tables.py`. A decoder does its work on one thread, or, when the program gives it
 threads (`run_jobs`, below), a frame's tiles at once (each by a copy of the decoder) and the loop
-filter, CDEF, film grain and motion field in bands: the target stream's 4K pictures take 28 ms each
-with 15 threads of a Core Ultra 9 185H (2026-12-14: 23.976 frames a second needs 41.7), 83 ms on one
-(decoding alone). A stream of one tile decodes on one thread but for its filters. PHI Media
+filter, CDEF, film grain and motion field in bands: the target stream's 4K pictures take 18 ms each
+with 14 threads of a Core Ultra 9 185H (2026-12-16, over its 4,330 pictures; 22 without `av1vec.phi`:
+23.976 frames a second needs 41.7). On one thread its first 40 take 37 ms each, or 67 as they did before
+that and before motion was projected only when asked for. A 64-bit program gets the quicker loops, for
+8-bit video, with `use medialib.av1vec;` and `call MdAv1Vec.Use;` (from source, as HEVC's below). A stream of one tile decodes on one thread but for its filters. PHI Media
 plays it in real time so, making each picture BGRA on the same threads (`ArgbRows`).
 
 Containers: MP4 and MOV, Matroska (WebM and `.mkv`), Ogg, AVI (and OpenDML's past 1 GB), MPEG's

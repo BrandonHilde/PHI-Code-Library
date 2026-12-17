@@ -1,0 +1,343 @@
+# The busiest of AV1's loops for 8-bit video, eight samples at a time (PHI's vec), for 64-bit programs: the same numbers as
+# av1inter.phi's, sooner. 32-bit code has no vec, so medialib.phi doesn't include this: a 64-bit program that decodes AV1
+# does, and says so once:
+#
+#   use medialib.av1vec;
+#   call MdAv1Vec.Use;
+#
+# Every one of AV1's subpixel filters has only even taps, so half of each is used, and shifts one less: a row's sums fit 16
+# bits then.
+
+use medialib.av1tables;
+use medialib.av1inter;
+
+phi.MdAv1Vec:Library
+{
+	[Use]
+		MdAv1Fast.fast_block is addr Block;
+		MdAv1Fast.fast_two is addr Two;
+		MdAv1Fast.fast_ready is true;
+	[end]
+
+	const int MID: 144;                 # the samples from row to row of what's filtered across, and of a copy at an edge
+
+	# the sum of up to eight rows of samples (step: 1 for those beside one another), each by its half tap: taps is how
+	# many of the middle ones aren't 0
+	[Sum: ptr<u8> q: 0; int step: 1; int taps: 8; ptr<vec<i16>> by: 0;]
+		vec<i16> s;
+		unsafe
+			ptr<vec<u8>> p: (q - step) as ptr<vec<u8>>;
+			vec<u8> v: p:0;
+			s is (v.Widen) as vec<i16> * by:2;
+			p is p + step;
+			v is p:0;
+			s is s + (v.Widen) as vec<i16> * by:3;
+			p is p + step;
+			v is p:0;
+			s is s + (v.Widen) as vec<i16> * by:4;
+			p is p + step;
+			v is p:0;
+			s is s + (v.Widen) as vec<i16> * by:5;
+			if taps > 4
+				p is p + step;
+				v is p:0;
+				s is s + (v.Widen) as vec<i16> * by:6;
+				p is (q - step * 2) as ptr<vec<u8>>;
+				v is p:0;
+				s is s + (v.Widen) as vec<i16> * by:1;
+				if taps > 6
+					p is (q - step * 3) as ptr<vec<u8>>;
+					v is p:0;
+					s is s + (v.Widen) as vec<i16> * by:0;
+					p is (q + step * 4) as ptr<vec<u8>>;
+					v is p:0;
+					s is s + (v.Widen) as vec<i16> * by:7;
+				;;
+			;;
+		;;
+	[end: s]
+
+	# eight (or the last few) numbers, as samples at to, or if that's 0 as they are at pred
+	[Put: ptr<u8> to: 0; ptr<int> pred: 0; vec<i16> v; int many: 8;]
+		unsafe
+			if to is 0
+				ptr<vec<int>> o: pred as ptr<vec<int>>;
+				o:0 is (v.Widen);
+				if many > 4
+					o:1 is (v.WidenHigh);
+				;;
+				return;
+			;;
+			# (Narrow keeps them to -128 to 127)
+			vec<i16> less: 128;
+			v is (v.SubSat: less);
+			vec<i8> n: (v.Narrow: v);
+			vec<u8> flip: 0x80;
+			vec<u8> b: (n as vec<u8>) ^ flip;
+			if many >= 8
+				ptr<u64> o: to as ptr<u64>;
+				vec<u64> x: b as vec<u64>;
+				o:0 is x:0;
+			;;
+			elif many is 4
+				ptr<u32> o: to as ptr<u32>;
+				vec<u32> x: b as vec<u32>;
+				o:0 is x:0;
+			;;
+			elif many is 2
+				ptr<u16> o: to as ptr<u16>;
+				vec<u16> x: b as vec<u16>;
+				o:0 is x:0;
+			;;
+			else
+				while int i: 0; i < many; i++;
+					to:i is b:i;
+				;;
+			;;
+		;;
+	[end]
+
+	# av1inter.phi's Unscaled, its samples kept to 8 bits and put at to (rows ts apart), or if that's 0 its numbers at
+	# pred. A block moved by whole samples is only copied, and one moved across or down only is filtered once.
+	[Block: ptr<u8> src: 0; int stride: 0; int lastX: 0; int lastY: 0; int x: 0; int y: 0; int w: 0; int h: 0; int filtX: 0; int filtY: 0; int round0: 3; int round1: 11; ptr<int> tmp: 0; ptr<int> pred: 0; ptr<u8> to: 0; int ts: 0;]
+		unsafe
+			int px: x >> 10;
+			int py: y >> 10;
+			int phx: (x >> 6) & 15;
+			int phy: (y >> 6) & 15;
+			ptr<u8> g: src + py * stride + px;
+			if px < 3 or py < 3 or px + w + 13 > lastX or py + h + 4 > lastY
+				# (near an edge, or over it: a copy of what's there, the edge's samples past it)
+				ptr<u8> edge: tmp as ptr<u8> + 45000;
+				ptr<u8> o: edge;
+				while int r: 0; r < h + 7; r++;
+					int sr: py - 3 + r;
+					if sr < 0
+						sr is 0;
+					;;
+					elif sr > lastY
+						sr is lastY;
+					;;
+					ptr<u8> row: src + sr * stride;
+					while int c: 0; c < w + 7; c++;
+						int sx: px - 3 + c;
+						if sx < 0
+							sx is 0;
+						;;
+						elif sx > lastX
+							sx is lastX;
+						;;
+						o:c is row:sx;
+					;;
+					o is o + MID;
+				;;
+				stride is MID;
+				g is edge + 3 * MID + 3;
+			;;
+			if phx is 0 and phy is 0
+				int up: 14 - round0 - round1;
+				while int r: 0; r < h; r++;
+					if to is not 0
+						if w >= 16
+							while int c: 0; c < w; c++ 16;
+								ptr<vec<u8>> a: (g + c) as ptr<vec<u8>>;
+								ptr<vec<u8>> o: (to + c) as ptr<vec<u8>>;
+								o:0 is a:0;
+							;;
+						;;
+						elif w is 8
+							ptr<u64> a: g as ptr<u64>;
+							ptr<u64> o: to as ptr<u64>;
+							o:0 is a:0;
+						;;
+						elif w is 4
+							ptr<u32> a: g as ptr<u32>;
+							ptr<u32> o: to as ptr<u32>;
+							o:0 is a:0;
+						;;
+						else
+							while int c: 0; c < w; c++;
+								to:c is g:c;
+							;;
+						;;
+						to is to + ts;
+					;;
+					else
+						while int c: 0; c < w; c++ 8;
+							ptr<vec<u8>> a: (g + c) as ptr<vec<u8>>;
+							vec<u8> v: a:0;
+							vec<i16> k: (v.Widen) as vec<i16>;
+							call Put: 0 as ptr<u8> pred + c * 4 k << up w - c;
+						;;
+						pred is pred + MdAv1Inter.PS * 4;
+					;;
+					g is g + stride;
+				;;
+				return;
+			;;
+			ptr<i16> f: (addr MdAv1Tables.Subpel_Filters) as ptr<i16> + (filtX * 16 + phx) * 16;
+			vec<i16> a[8];
+			while int i: 0; i < 8; i++;
+				a:i is f:i >> 1;
+			;;
+			int tapsx: 8;
+			if f:0 is 0 and f:7 is 0
+				tapsx is 6;
+				if f:1 is 0 and f:6 is 0
+					tapsx is 4;
+				;;
+			;;
+			f is (addr MdAv1Tables.Subpel_Filters) as ptr<i16> + (filtY * 16 + phy) * 16;
+			vec<i16> b[8];
+			while int i: 0; i < 8; i++;
+				b:i is f:i >> 1;
+			;;
+			vec<i16> b0: b:0;
+			vec<i16> b1: b:1;
+			vec<i16> b2: b:2;
+			vec<i16> b3: b:3;
+			vec<i16> b4: b:4;
+			vec<i16> b5: b:5;
+			vec<i16> b6: b:6;
+			vec<i16> b7: b:7;
+			int tapsy: 8;
+			if f:0 is 0 and f:7 is 0
+				tapsy is 6;
+				if f:1 is 0 and f:6 is 0
+					tapsy is 4;
+				;;
+			;;
+			ptr<u8> out_: 0;
+			int down0: round0 - 1;
+			vec<i16> rnd0: (1 << (round0 - 2)) as i16;
+			if phy is 0
+				int down1: round1 - 7;
+				vec<i16> rnd1;
+				if down1 > 0
+					rnd1 is (1 << (down1 - 1)) as i16;
+				;;
+				while int r: 0; r < h; r++;
+					while int c: 0; c < w; c++ 8;
+						vec<i16> s: (Sum: g + c 1 tapsx addr a);
+						s is (s + rnd0) >> down0;
+						s is (s + rnd1) >> down1;
+						if to is not 0
+							out_ is to + c;
+						;;
+						call Put: out_ pred + c * 4 s w - c;
+					;;
+					g is g + stride;
+					pred is pred + MdAv1Inter.PS * 4;
+					if to is not 0
+						to is to + ts;
+					;;
+				;;
+				return;
+			;;
+			if phx is 0
+				# (what's across would be the samples times 1 << (7 - round0))
+				int down1: round1 - 7 + round0 - 1;
+				vec<i16> rnd1: (1 << (down1 - 1)) as i16;
+				while int r: 0; r < h; r++;
+					while int c: 0; c < w; c++ 8;
+						vec<i16> s: (Sum: g + c stride tapsy addr b);
+						if to is not 0
+							out_ is to + c;
+						;;
+						s is s + rnd1;
+						call Put: out_ pred + c * 4 s >> down1 w - c;
+					;;
+					g is g + stride;
+					pred is pred + MdAv1Inter.PS * 4;
+					if to is not 0
+						to is to + ts;
+					;;
+				;;
+				return;
+			;;
+			# Both ways. Down, the sums need more than 16 bits; what's wanted is them shifted, and that's the sum of the
+			# numbers' high parts, and that of their low parts shifted, each of which fits.
+			int cut: 7;
+			if round1 - 1 < 7
+				cut is round1 - 1;
+			;;
+			int rest: round1 - 1 - cut;
+			vec<i16> low: ((1 << cut) - 1) as i16;
+			vec<i16> rnd1: (1 << (round1 - 2)) as i16;
+			while int c: 0; c < w; c++ 8;
+				ptr<vec<i16>> m: tmp as ptr<vec<i16>>;
+				int from: 4 - (tapsy >> 1);
+				ptr<u8> q: g + c + (from - 3) * stride;
+				while int r: from; r < h + 3 + (tapsy >> 1); r++;
+					vec<i16> s: (Sum: q 1 tapsx addr a);
+					m:r is (s + rnd0) >> down0;
+					q is q + stride;
+				;;
+				ptr<int> p: pred + c * 4;
+				if to is not 0
+					out_ is to + c;
+				;;
+				while int r: 0; r < h; r++;
+					vec<i16> v2: m:2;
+					vec<i16> v3: m:3;
+					vec<i16> v4: m:4;
+					vec<i16> v5: m:5;
+					vec<i16> hi: (v2 >> cut) * b2 + (v3 >> cut) * b3 + (v4 >> cut) * b4 + (v5 >> cut) * b5;
+					vec<i16> lo: (v2 & low) * b2 + (v3 & low) * b3 + (v4 & low) * b4 + (v5 & low) * b5 + rnd1;
+					if tapsy > 4
+						v2 is m:1;
+						v3 is m:6;
+						hi is hi + (v2 >> cut) * b1 + (v3 >> cut) * b6;
+						lo is lo + (v2 & low) * b1 + (v3 & low) * b6;
+						if tapsy > 6
+							v2 is m:0;
+							v3 is m:7;
+							hi is hi + (v2 >> cut) * b0 + (v3 >> cut) * b7;
+							lo is lo + (v2 & low) * b0 + (v3 & low) * b7;
+						;;
+					;;
+					lo is lo >> cut;
+					hi is (hi + lo) >> rest;
+					call Put: out_ p hi w - c;
+					if to is not 0
+						out_ is out_ + ts;
+					;;
+					p is p + MdAv1Inter.PS * 4;
+					m is m + 16;
+				;;
+			;;
+		;;
+	[end]
+
+	# two predictions into one: (a fw + b bw + add) >> down, kept to 8 bits
+	[Two: ptr<int> a: 0; ptr<int> b: 0; ptr<u8> to: 0; int ts: 0; int w: 0; int h: 0; int fw: 1; int bw: 1; int down: 5;]
+		unsafe
+			vec<i16> add: (1 << (down - 1)) as i16;
+			vec<int> add4: 1 << (down - 1);
+			vec<int> f4: fw;
+			vec<int> b4: bw;
+			while int r: 0; r < h; r++;
+				while int c: 0; c < w; c++ 8;
+					ptr<vec<int>> p: (a + c * 4) as ptr<vec<int>>;
+					ptr<vec<int>> q: (b + c * 4) as ptr<vec<int>>;
+					vec<int> x: p:0;
+					vec<int> y: q:0;
+					vec<i16> v;
+					if fw is 1
+						v is (x.Narrow: p:1) + (y.Narrow: q:1) + add;
+						v is v >> down;
+					;;
+					else
+						x is (x * f4 + y * b4 + add4) >> down;
+						y is (p:1 * f4 + q:1 * b4 + add4) >> down;
+						v is (x.Narrow: y);
+					;;
+					call Put: to + c 0 as ptr<int> v w - c;
+				;;
+				a is a + MdAv1Inter.PS * 4;
+				b is b + MdAv1Inter.PS * 4;
+				to is to + ts;
+			;;
+		;;
+	[end]
+}

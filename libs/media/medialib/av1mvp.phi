@@ -271,13 +271,14 @@ phi.MdAv1Mvp:Library
 		if ref0 < MdAv1Tables.LAST_FRAME or ref0 > MdAv1Tables.ALTREF_FRAME
 			throw 'AV1: a temporal candidate for a block with no reference frame';
 		;;
-		int at0: (((ref0 * (d.MiRowsAlloc >> 1) + y8) * (d.MiStride >> 1)) + x8) * 2;
-		int invalid: -32768;
+		# (the specification projects each position's motion to every reference; it's done here for the one asked for)
+		ptr<i16> field: d.MotionFieldMvs + (y8 * (d.MiStride >> 1) + x8) * 8;
+		if field:0 is -32768 return;
+		int went: field:2;
+		int to0: d.mf_ref_to_dsts:ref0;
 		if isCompound is 0
-			int c0: d.MotionFieldMvs:at0;
-			if c0 is invalid return;
-			c0 is (LowerMv: d c0);
-			int c1: (LowerMv: d d.MotionFieldMvs:(at0 + 1));
+			int c0: (LowerMv: d (MvProjection: field:0 to0 went));
+			int c1: (LowerMv: d (MvProjection: field:1 to0 went));
 			if deltaRow is 0 and deltaCol is 0
 				if (MdAv1M.Abs: c0 - d.GlobalMvs:0) >= 16 or (MdAv1M.Abs: c1 - d.GlobalMvs:1) >= 16
 					d.ZeroMvContext is 1;
@@ -309,15 +310,11 @@ phi.MdAv1Mvp:Library
 			if ref1 < MdAv1Tables.LAST_FRAME or ref1 > MdAv1Tables.ALTREF_FRAME
 				throw 'AV1: a temporal candidate for a block with no second reference frame';
 			;;
-			int at1: (((ref1 * (d.MiRowsAlloc >> 1) + y8) * (d.MiStride >> 1)) + x8) * 2;
-			int a0: d.MotionFieldMvs:at0;
-			if a0 is invalid return;
-			int b0: d.MotionFieldMvs:at1;
-			if b0 is invalid return;
-			a0 is (LowerMv: d a0);
-			int a1: (LowerMv: d d.MotionFieldMvs:(at0 + 1));
-			b0 is (LowerMv: d b0);
-			int b1: (LowerMv: d d.MotionFieldMvs:(at1 + 1));
+			int to1: d.mf_ref_to_dsts:ref1;
+			int a0: (LowerMv: d (MvProjection: field:0 to0 went));
+			int a1: (LowerMv: d (MvProjection: field:1 to0 went));
+			int b0: (LowerMv: d (MvProjection: field:0 to1 went));
+			int b1: (LowerMv: d (MvProjection: field:1 to1 went));
 			if deltaRow is 0 and deltaCol is 0
 				if (MdAv1M.Abs: a0 - d.GlobalMvs:0) >= 16 or (MdAv1M.Abs: a1 - d.GlobalMvs:1) >= 16 or (MdAv1M.Abs: b0 - d.GlobalMvs:2) >= 16 or (MdAv1M.Abs: b1 - d.GlobalMvs:3) >= 16
 					d.ZeroMvContext is 1;
@@ -816,6 +813,9 @@ phi.MdAv1Mvp:Library
 		if d.MotionFieldMvs is 0 or h8 > rows8 or w8 > stride8
 			throw 'AV1: the motion field has no room';
 		;;
+		while int r: MdAv1Tables.LAST_FRAME; r <= MdAv1Tables.ALTREF_FRAME; r++;
+			d.mf_ref_to_dsts:r is (MdAv1Syn.get_relative_dist: d d.OrderHint d.OrderHints:r);
+		;;
 		d.mf_job is 0;
 		call Bands: d (h8 + 7) >> 3;
 		int lastIdx: d.ref_frame_idx:0;
@@ -856,13 +856,10 @@ phi.MdAv1Mvp:Library
 		if p is 0 or p.mf_ref_frames is 0 or p.mf_mvs is 0 or p.mi_rows is not d.MiRows or p.mi_cols is not d.MiCols
 			throw 'AV1: a reference without its motion field';
 		;;
-		int rows8: d.MiRowsAlloc >> 1;
-		int stride8: d.MiStride >> 1;
 		int refToCur: (MdAv1Syn.get_relative_dist: d d.OrderHints:src d.OrderHint);
-		# refOffset for each srcRef, and refToDst for each dst (each depends on nothing else)
+		# refOffset for each srcRef (it depends on nothing else)
 		while int r: MdAv1Tables.LAST_FRAME; r <= MdAv1Tables.ALTREF_FRAME; r++;
 			d.mf_ref_offsets:r is (MdAv1Syn.get_relative_dist: d d.OrderHints:src d.SavedOrderHints:(srcIdx * 8 + r));
-			d.mf_ref_to_dsts:r is (MdAv1Syn.get_relative_dist: d d.OrderHint d.OrderHints:r);
 		;;
 		d.mf_ref_to_cur is refToCur;
 		d.mf_src_idx is srcIdx;
@@ -899,18 +896,15 @@ phi.MdAv1Mvp:Library
 	[Band: ptr<MdAv1> d: 0; int band: 0;]
 		int w8: d.MiCols >> 1;
 		int h8: d.MiRows >> 1;
-		int rows8: d.MiRowsAlloc >> 1;
 		int stride8: d.MiStride >> 1;
 		int y0: band * 8;
 		int y1: (MdAv1M.Min: h8 y0 + 8);
 		if d.mf_job is 0
 			unsafe
-				while int rf: MdAv1Tables.LAST_FRAME; rf <= MdAv1Tables.ALTREF_FRAME; rf++;
-					while int y: y0; y < y1; y++;
-						ptr<i16> row: d.MotionFieldMvs + ((rf * rows8 + y) * stride8) * 4;
-						while int x: 0; x < w8 * 2; x++;
-							row:x is -32768;
-						;;
+				while int y: y0; y < y1; y++;
+					ptr<u64> row: (d.MotionFieldMvs + y * stride8 * 8) as ptr<u64>;
+					while int x: 0; x < w8; x++;
+						row:x is 0x8000;
 					;;
 				;;
 			;;
@@ -920,7 +914,6 @@ phi.MdAv1Mvp:Library
 		int refToCur: d.mf_ref_to_cur;
 		int dstSign: d.mf_dst_sign;
 		ptr<int> refOffsets: addr d.mf_ref_offsets;
-		ptr<int> refToDsts: addr d.mf_ref_to_dsts;
 		while int y8: y0; y8 < y1; y8++;
 			while int x8: 0; x8 < w8; x8++;
 				int row: 2 * y8 + 1;
@@ -939,12 +932,10 @@ phi.MdAv1Mvp:Library
 						int posY8: (Project: y8 proj0 dstSign h8 MdAv1Tables.MAX_OFFSET_HEIGHT);
 						int posX8: (Project: x8 proj1 dstSign w8 MdAv1Tables.MAX_OFFSET_WIDTH);
 						if posY8 >= 0 and posX8 >= 0
-							while int dst: MdAv1Tables.LAST_FRAME; dst <= MdAv1Tables.ALTREF_FRAME; dst++;
-								int refToDst: refToDsts:dst;
-								int k: ((dst * rows8 + posY8) * stride8 + posX8) * 2;
-								d.MotionFieldMvs:k is (MvProjection: mv0 refToDst refOffset) as i16;
-								d.MotionFieldMvs:(k + 1) is (MvProjection: mv1 refToDst refOffset) as i16;
-							;;
+							ptr<i16> field: d.MotionFieldMvs + (posY8 * stride8 + posX8) * 8;
+							field:0 is mv0 as i16;
+							field:1 is mv1 as i16;
+							field:2 is refOffset as i16;
 						;;
 					;;
 				;;

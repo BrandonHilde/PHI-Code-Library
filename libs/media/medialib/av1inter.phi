@@ -19,6 +19,14 @@ use medialib.av1tables;
 use medialib.av1state;
 use medialib.av1bits;
 
+# the busiest loops' other versions, if the program has them (av1vec.phi)
+phi.MdAv1Fast:Library
+{
+	bln fast_ready: false;
+	method<ptr<u8> int int int int int int int int int int int ptr<int> ptr<int> ptr<u8> int> fast_block: 0;
+	method<ptr<int> ptr<int> ptr<u8> int int int int int int> fast_two: 0;
+}
+
 phi.MdAv1Inter:Library
 {
 	const int PS: 128;                  # the row stride of preds and Mask (MAX_SB_SIZE)
@@ -133,6 +141,14 @@ phi.MdAv1Inter:Library
 		;;
 
 		# 4 to 14: each reference's prediction
+		d.fast_to is 0;
+		d.fast_done is false;
+		# (more than 8 bits: av1inter16.phi has no quicker version)
+		if MdAv1Fast.fast_ready and (isCompound is 0) and (d.IsInterIntra is 0)
+			# (straight into the picture)
+			d.fast_stride is pic.stride:plane;
+			d.fast_to is pic.plane:plane + y * pic.stride:plane + x;
+		;;
 		int shear[4];
 		int mvs[4];
 		int globalValid: 0;
@@ -195,6 +211,15 @@ phi.MdAv1Inter:Library
 			;;
 		;;
 
+		d.fast_to is 0;
+		# (more than 8 bits: av1inter16.phi has no quicker version)
+		if d.fast_done
+			if d.motion_mode is MdAv1Tables.OBMC
+				call overlapped_motion_compensation: d plane w h;
+			;;
+			return 0;
+		;;
+
 		# the mask, and the weights
 		if (d.compound_type is MdAv1Tables.COMPOUND_WEDGE) and (plane is 0)
 			call wedge_mask: d w h;
@@ -236,6 +261,14 @@ phi.MdAv1Inter:Library
 		elif d.compound_type is MdAv1Tables.COMPOUND_AVERAGE
 			int sh: 1 + d.InterPostRound;
 			int rnd: 1 << (sh - 1);
+			# (more than 8 bits: av1inter16.phi has no quicker version)
+			if MdAv1Fast.fast_ready
+				call MdAv1Fast.fast_two: p0 p1 dst stride w h 1 1 sh;
+				if d.motion_mode is MdAv1Tables.OBMC
+					call overlapped_motion_compensation: d plane w h;
+				;;
+				return 0;
+			;;
 			unsafe
 				while int i: 0; i < h; i++;
 					ptr<u8> o: dst + i * stride;
@@ -259,6 +292,14 @@ phi.MdAv1Inter:Library
 			int rnd: 1 << (sh - 1);
 			int fw: d.FwdWeight;
 			int bw: d.BckWeight;
+			# (more than 8 bits: av1inter16.phi has no quicker version)
+			if MdAv1Fast.fast_ready
+				call MdAv1Fast.fast_two: p0 p1 dst stride w h fw bw sh;
+				if d.motion_mode is MdAv1Tables.OBMC
+					call overlapped_motion_compensation: d plane w h;
+				;;
+				return 0;
+			;;
 			unsafe
 				while int i: 0; i < h; i++;
 					ptr<u8> o: dst + i * stride;
@@ -554,6 +595,12 @@ phi.MdAv1Inter:Library
 		int rnd1: 1 << (round1 - 1);
 		int y0: (y >> MdAv1Tables.SCALE_SUBPEL_BITS) - 3;
 		if xStep is 1 << MdAv1Tables.SCALE_SUBPEL_BITS and yStep is 1 << MdAv1Tables.SCALE_SUBPEL_BITS
+			# (more than 8 bits: av1inter16.phi has no quicker version)
+			if MdAv1Fast.fast_ready
+				call MdAv1Fast.fast_block: src stride lastX lastY x y w h filtX filtY round0 round1 tmp pred d.fast_to d.fast_stride;
+				d.fast_done is (d.fast_to is not 0);
+				return;
+			;;
 			call Unscaled: src stride lastX lastY x y w h intermediateHeight filtX filtY round0 round1 tmp pred;
 			return;
 		;;
