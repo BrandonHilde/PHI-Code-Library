@@ -1,0 +1,673 @@
+# The busiest of H.264's loops, eight or sixteen samples at a time (PHI's vec), for 64-bit programs: the same numbers as
+# h264rec.phi's, sooner. 32-bit code has no vec, so medialib.phi doesn't include this: a 64-bit program that decodes H.264
+# does, and says so once:
+#
+#   use medialib.h264vec;
+#   call MdH264Vec.Use;
+#
+# Blocks are 16, 8, 4 or 2 samples wide, and what's read may go up to 16 bytes past one (the planes have the room).
+
+use medialib.h264data;
+
+phi.MdH264Vec:Library
+{
+	[Use]
+		MdH264Fast.fast_half is addr Half;
+		MdH264Fast.fast_corner is addr Corner;
+		MdH264Fast.fast_middle is addr Middle;
+		MdH264Fast.fast_between is addr Between;
+		MdH264Fast.fast_avg is addr Avg;
+		MdH264Fast.fast_weigh is addr Weigh;
+		MdH264Fast.fast_idct4 is addr Idct4;
+		MdH264Fast.fast_idct8 is addr Idct8;
+		MdH264Fast.fast_weak is addr Weak;
+		MdH264Fast.fast_ready is true;
+	[end]
+
+	# the first w of 16 samples
+	[Put: ptr<u8> o: 0; vec<u8> v; int w: 8;]
+		unsafe
+			if w is 8
+				ptr<u64> q: o as ptr<u64>;
+				vec<u64> x: v as vec<u64>;
+				q:0 is x:0;
+			;;
+			elif w is 16
+				ptr<vec<u8>> q: o as ptr<vec<u8>>;
+				q:0 is v;
+			;;
+			elif w is 4
+				ptr<u32> q: o as ptr<u32>;
+				vec<u32> x: v as vec<u32>;
+				q:0 is x:0;
+			;;
+			else
+				ptr<u16> q: o as ptr<u16>;
+				vec<u16> x: v as vec<u16>;
+				q:0 is x:0;
+			;;
+		;;
+	[end]
+
+	# Sixteen of the six-tap filter's rounded values for the samples from q on, along `way`. (What's kept to 0 to 255 is
+	# what Narrow keeps to -128 to 127, 128 less.)
+	[Six: ptr<u8> q: 0; int way: 1; bln wide: false;]
+		vec<u8> out_;
+		unsafe
+			ptr<vec<u8>> p: (q - way * 2) as ptr<vec<u8>>;
+			vec<u8> a: p:0;
+			p is p + way;
+			vec<u8> b: p:0;
+			p is p + way;
+			vec<u8> c: p:0;
+			p is p + way;
+			vec<u8> d: p:0;
+			p is p + way;
+			vec<u8> e: p:0;
+			p is p + way;
+			vec<u8> f: p:0;
+			vec<i16> round: 16 - 4096;          # (4096 is 128 << 5)
+			vec<i16> s: (c.Widen) as vec<i16> + (d.Widen) as vec<i16>;
+			vec<i16> t: (b.Widen) as vec<i16> + (e.Widen) as vec<i16>;
+			vec<i16> u: (a.Widen) as vec<i16> + (f.Widen) as vec<i16>;
+			s is ((s << 2) - t) * 5 + u + round;
+			s is s >> 5;
+			vec<i16> h: s;
+			if wide
+				h is (c.WidenHigh) as vec<i16> + (d.WidenHigh) as vec<i16>;
+				t is (b.WidenHigh) as vec<i16> + (e.WidenHigh) as vec<i16>;
+				u is (a.WidenHigh) as vec<i16> + (f.WidenHigh) as vec<i16>;
+				h is ((h << 2) - t) * 5 + u + round;
+				h is h >> 5;
+			;;
+			vec<i8> n: (s.Narrow: h);
+			vec<u8> flip: 0x80;
+			out_ is (n as vec<u8>) ^ flip;
+		;;
+	[end: out_]
+
+	# (as h264rec.phi's)
+	[Half: ptr<u8> g: 0; int s: 0; int way: 1; ptr<u8> dst: 0; int ds: 0; int w: 0; int h: 0; int beside: -1;]
+		bln wide: (w > 8);
+		unsafe
+			while h > 0
+				h--;
+				vec<u8> v: (Six: g way wide);
+				if beside >= 0
+					ptr<vec<u8>> p: (g + beside) as ptr<vec<u8>>;
+					v is (v.Average: p:0);
+				;;
+				call Put: dst v w;
+				g is g + s;
+				dst is dst + ds;
+			;;
+		;;
+	[end]
+
+	[Corner: ptr<u8> gb: 0; ptr<u8> gh: 0; int s: 0; ptr<u8> dst: 0; int ds: 0; int w: 0; int h: 0;]
+		bln wide: (w > 8);
+		while h > 0
+			h--;
+			vec<u8> v: (Six: gb 1 wide);
+			v is (v.Average: (Six: gh s wide));
+			call Put: dst v w;
+			gb is gb + s;
+			gh is gh + s;
+			dst is dst + ds;
+		;;
+	[end]
+
+	# j for each sample of a block at g, and with brow 2 or 3 its average with the b of this row or the next, or with
+	# gh that with the h there. The filter down the sums needs 20 bits, but only its top ones are wanted:
+	# (a - 5 b + 20 c) >> 4 is ((((a - b) >> 2) - b + c) >> 2) + c.
+	[Middle: ptr<u8> g: 0; int s: 0; ptr<u8> dst: 0; int ds: 0; int w: 0; int h: 0; int brow: -1; ptr<u8> gh: 0;]
+		i16 sums[176];              # (21 rows of 8, and a little over)
+		unsafe
+			ptr<u8> base: (addr sums) as ptr<u8>;
+			int x: 0;
+			while x < w
+				ptr<u8> q: g + x - s * 2 - 2;
+				ptr<vec<i16>> o: base as ptr<vec<i16>>;
+				while int r: 0; r < h + 5; r++;
+					ptr<vec<u8>> p: q as ptr<vec<u8>>;
+					vec<u8> a: p:0;
+					p is p + 1;
+					vec<u8> b: p:0;
+					p is p + 1;
+					vec<u8> c: p:0;
+					p is p + 1;
+					vec<u8> d: p:0;
+					p is p + 1;
+					vec<u8> e: p:0;
+					p is p + 1;
+					vec<u8> f: p:0;
+					vec<i16> m: (c.Widen) as vec<i16> + (d.Widen) as vec<i16>;
+					vec<i16> t: (b.Widen) as vec<i16> + (e.Widen) as vec<i16>;
+					vec<i16> u: (a.Widen) as vec<i16> + (f.Widen) as vec<i16>;
+					o:r is ((m << 2) - t) * 5 + u;
+					q is q + s;
+				;;
+				ptr<u8> to: dst + x;
+				ptr<u8> beside: gh + x;
+				vec<i16> round: 32 - 8192;          # (8192 is 128 << 6)
+				vec<i16> round5: 16 - 4096;
+				vec<u8> flip: 0x80;
+				int n: w;
+				if n > 8
+					n is 8;
+				;;
+				while int r: 0; r < h; r++;
+					vec<i16> a: o:r + o:(r + 5);
+					vec<i16> b: o:(r + 1) + o:(r + 4);
+					vec<i16> c: o:(r + 2) + o:(r + 3);
+					a is ((a - b) >> 2) - b + c;
+					a is (a >> 2) + c + round;
+					a is a >> 6;
+					vec<i8> k: (a.Narrow: a);
+					vec<u8> v: (k as vec<u8>) ^ flip;
+					if brow >= 0
+						vec<i16> b2: o:(r + brow) + round5;
+						b2 is b2 >> 5;
+						k is (b2.Narrow: b2);
+						v is (v.Average: (k as vec<u8>) ^ flip);
+					;;
+					elif gh is not 0
+						v is (v.Average: (Six: beside s false));
+						beside is beside + s;
+					;;
+					call Put: to v n;
+					to is to + ds;
+				;;
+				x++ 8;
+			;;
+		;;
+	[end]
+
+	[Between: ptr<u8> g: 0; int stride: 0; ptr<u8> dst: 0; int ds: 0; int w: 0; int h: 0; int dx: 0; int dy: 0;]
+		unsafe
+			vec<u16> x1: dx as u16;
+			vec<u16> x0: (8 - dx) as u16;
+			vec<u16> y1: dy as u16;
+			vec<u16> y0: (8 - dy) as u16;
+			vec<u16> round: 32;
+			ptr<vec<u8>> p: g as ptr<vec<u8>>;
+			ptr<vec<u8>> p1: (g + 1) as ptr<vec<u8>>;
+			vec<u8> a: p:0;
+			vec<u8> b: p1:0;
+			# (across first, each row's once: both ways together fit 16 bits)
+			vec<u16> over: (a.Widen) * x0 + (b.Widen) * x1;
+			while h > 0
+				h--;
+				p is p + stride;
+				p1 is p1 + stride;
+				a is p:0;
+				b is p1:0;
+				vec<u16> here: (a.Widen) * x0 + (b.Widen) * x1;
+				vec<u16> v: over * y0 + here * y1 + round;
+				v is v >> 6;
+				call Put: dst (v.Narrow: v) w;
+				over is here;
+				dst is dst + ds;
+			;;
+		;;
+	[end]
+
+	[Avg: ptr<u8> a: 0; ptr<u8> b2: 0; int ss: 16; ptr<u8> dst: 0; int ds: 0; int w: 0; int h: 0;]
+		unsafe
+			while h > 0
+				h--;
+				ptr<vec<u8>> p: a as ptr<vec<u8>>;
+				ptr<vec<u8>> q: b2 as ptr<vec<u8>>;
+				vec<u8> v: p:0;
+				call Put: dst (v.Average: q:0) w;
+				a is a + ss;
+				b2 is b2 + ss;
+				dst is dst + ds;
+			;;
+		;;
+	[end]
+
+	# ((a w0 + b w1 + add) >> down) + o, b 0 for one picture's
+	[Weigh: ptr<u8> a: 0; ptr<u8> b2: 0; int ss: 16; ptr<u8> dst: 0; int ds: 0; int w: 0; int h: 0; int w0: 0; int w1: 0; int add: 0; int down: 0; int o: 0;]
+		unsafe
+			vec<i16> m0: w0 as i16;
+			vec<i16> m1: w1 as i16;
+			vec<i16> plus: add as i16;
+			vec<i16> off: (o - 128) as i16;
+			vec<u8> flip: 0x80;
+			while h > 0
+				h--;
+				ptr<vec<u8>> p: a as ptr<vec<u8>>;
+				vec<u8> x: p:0;
+				vec<i16> l: (x.Widen) as vec<i16> * m0 + plus;
+				vec<i16> g: (x.WidenHigh) as vec<i16> * m0 + plus;
+				if b2 is not 0
+					ptr<vec<u8>> q: b2 as ptr<vec<u8>>;
+					vec<u8> y: q:0;
+					l is l + (y.Widen) as vec<i16> * m1;
+					g is g + (y.WidenHigh) as vec<i16> * m1;
+					b2 is b2 + ss;
+				;;
+				l is l >> down;
+				g is g >> down;
+				l is (l.AddSat: off);
+				g is (g.AddSat: off);
+				vec<i8> n: (l.Narrow: g);
+				call Put: dst (n as vec<u8>) ^ flip w;
+				a is a + ss;
+				dst is dst + ds;
+			;;
+		;;
+	[end]
+
+	# An edge filtered with bS 1 to 3 (8.7.2.3), eight samples along it at a time: q is its first on the q side, step
+	# crosses it (1: it goes down, and its samples are turned on their side first), tcs is tC0 for each quarter of it,
+	# -1 where bS is 0.
+	[Weak: ptr<u8> q: 0; int stride: 0; int step: 1; ptr<i16> tcs: 0; int alpha: 0; int beta: 0; bln chroma: false;]
+		unsafe
+			vec<i16> va: alpha as i16;
+			vec<i16> vb: beta as i16;
+			vec<i16> none;
+			vec<i16> four: 4;
+			vec<i16> ones: 1;
+			int halves: 2;
+			if chroma
+				halves is 1;
+			;;
+			while int half: 0; half < halves; half++;
+				vec<i16> tc0;
+				if chroma
+					tc0:0 is tcs:0;
+					tc0:1 is tcs:0;
+					tc0:2 is tcs:1;
+					tc0:3 is tcs:1;
+					tc0:4 is tcs:2;
+					tc0:5 is tcs:2;
+					tc0:6 is tcs:3;
+					tc0:7 is tcs:3;
+				;;
+				else
+					int t0: tcs:(half * 2);
+					int t1: tcs:(half * 2 + 1);
+					if t0 < 0 and t1 < 0
+						# (nothing here to filter)
+						if step is 1
+							q is q + 8 * stride;
+						;;
+						else
+							q is q + 8;
+						;;
+						continue;
+					;;
+					vec<int> two: (t0 & 0xFFFF) | (t0 << 16);
+					int other: (t1 & 0xFFFF) | (t1 << 16);
+					two:2 is other;
+					two:3 is other;
+					tc0 is two as vec<i16>;
+				;;
+				vec<i16> p2;
+				vec<i16> p1;
+				vec<i16> p0;
+				vec<i16> q0;
+				vec<i16> q1;
+				vec<i16> q2;
+				if step is 1
+					ptr<u8> r: q - 4;
+					ptr<u64> m: r as ptr<u64>;
+					vec<u64> z0: m:0;
+					vec<u8> x0: z0 as vec<u8>;
+					m is m + stride;
+					vec<u64> z1: m:0;
+					vec<u8> x1: z1 as vec<u8>;
+					m is m + stride;
+					vec<u64> z2: m:0;
+					vec<u8> x2: z2 as vec<u8>;
+					m is m + stride;
+					vec<u64> z3: m:0;
+					vec<u8> x3: z3 as vec<u8>;
+					m is m + stride;
+					vec<u64> z4: m:0;
+					vec<u8> x4: z4 as vec<u8>;
+					m is m + stride;
+					vec<u64> z5: m:0;
+					vec<u8> x5: z5 as vec<u8>;
+					m is m + stride;
+					vec<u64> z6: m:0;
+					vec<u8> x6: z6 as vec<u8>;
+					m is m + stride;
+					vec<u64> z7: m:0;
+					vec<u8> x7: z7 as vec<u8>;
+					vec<u16> a0: (x0.Widen) | ((x1.Widen) << 8);
+					vec<u16> a1: (x2.Widen) | ((x3.Widen) << 8);
+					vec<u16> a2: (x4.Widen) | ((x5.Widen) << 8);
+					vec<u16> a3: (x6.Widen) | ((x7.Widen) << 8);
+					vec<u32> b0: (a0.Widen) | ((a1.Widen) << 16);
+					vec<u32> b1: (a0.WidenHigh) | ((a1.WidenHigh) << 16);
+					vec<u32> b2: (a2.Widen) | ((a3.Widen) << 16);
+					vec<u32> b3: (a2.WidenHigh) | ((a3.WidenHigh) << 16);
+					vec<u64> c0: (b0.WidenHigh) | ((b2.WidenHigh) << 32);       # p1 and p0
+					vec<u64> c1: (b1.Widen) | ((b3.Widen) << 32);               # q0 and q1
+					vec<u8> d: c0 as vec<u8>;
+					p1 is (d.Widen) as vec<i16>;
+					p0 is (d.WidenHigh) as vec<i16>;
+					d is c1 as vec<u8>;
+					q0 is (d.Widen) as vec<i16>;
+					q1 is (d.WidenHigh) as vec<i16>;
+					if not chroma
+						c0 is (b0.Widen) | ((b2.Widen) << 32);
+						d is c0 as vec<u8>;
+						p2 is (d.WidenHigh) as vec<i16>;
+						c1 is (b1.WidenHigh) | ((b3.WidenHigh) << 32);
+						d is c1 as vec<u8>;
+						q2 is (d.Widen) as vec<i16>;
+					;;
+				;;
+				else
+					ptr<u64> m: (q - stride * 2) as ptr<u64>;
+					vec<u64> z: m:0;
+					vec<u8> x: z as vec<u8>;
+					p1 is (x.Widen) as vec<i16>;
+					m is m + stride;
+					z is m:0;
+					x is z as vec<u8>;
+					p0 is (x.Widen) as vec<i16>;
+					m is m + stride;
+					z is m:0;
+					x is z as vec<u8>;
+					q0 is (x.Widen) as vec<i16>;
+					m is m + stride;
+					z is m:0;
+					x is z as vec<u8>;
+					q1 is (x.Widen) as vec<i16>;
+					if not chroma
+						m is m + stride;
+						z is m:0;
+						x is z as vec<u8>;
+						q2 is (x.Widen) as vec<i16>;
+						m is (q - stride * 3) as ptr<u64>;
+						z is m:0;
+						x is z as vec<u8>;
+						p2 is (x.Widen) as vec<i16>;
+					;;
+				;;
+				vec<i16> gap: q0 - p0;
+				vec<i16> k: (gap.Max: -gap);
+				vec<i16> mask: (va.Greater: k);
+				k is p1 - p0;
+				k is (k.Max: -k);
+				mask is mask & (vb.Greater: k);
+				k is q1 - q0;
+				k is (k.Max: -k);
+				mask is mask & (vb.Greater: k) & (tc0.Greater: none - ones);
+				if (mask.Any)
+					vec<i16> tc: tc0;
+					vec<i16> new1: p1;
+					vec<i16> new2: q1;
+					if chroma
+						tc is tc + ones;
+					;;
+					else
+						vec<i16> mid: (p0 + q0 + ones) >> 1;
+						k is p2 - p0;
+						k is (k.Max: -k);
+						vec<i16> near: (vb.Greater: k);
+						tc is tc - near;                # (a mask is -1)
+						vec<i16> least: -tc0;
+						vec<i16> by: (p2 + mid - (p1 << 1)) >> 1;
+						by is (by.Min: tc0);
+						by is (by.Max: least);
+						new1 is p1 + (by & near & mask);
+						k is q2 - q0;
+						k is (k.Max: -k);
+						near is (vb.Greater: k);
+						tc is tc - near;
+						by is (q2 + mid - (q1 << 1)) >> 1;
+						by is (by.Min: tc0);
+						by is (by.Max: least);
+						new2 is q1 + (by & near & mask);
+					;;
+					vec<i16> delta: ((gap << 2) + (p1 - q1) + four) >> 3;
+					delta is (delta.Min: tc);
+					delta is (delta.Max: -tc);
+					delta is delta & mask;
+					p0 is p0 + delta;
+					q0 is q0 - delta;
+					# (Narrow keeps them to 0 to 255)
+					vec<i16> less: 128;
+					vec<u8> flip: 0x80;
+					p0 is p0 - less;
+					vec<i8> n0: (p0.Narrow: q0 - less);
+					vec<u8> pq: (n0 as vec<u8>) ^ flip;
+					if step is 1
+						vec<u16> l: new1 as vec<u16> | ((pq.Widen) << 8);
+						vec<u16> h: (pq.WidenHigh) | (new2 as vec<u16> << 8);
+						vec<u32> y0: (l.Widen) | ((h.Widen) << 16);
+						vec<u32> y1: (l.WidenHigh) | ((h.WidenHigh) << 16);
+						ptr<u32> o: (q - 2) as ptr<u32>;
+						while int i: 0; i < 4; i++;
+							o:0 is y0:i;
+							o is o + stride;
+						;;
+						while int i: 0; i < 4; i++;
+							o:0 is y1:i;
+							o is o + stride;
+						;;
+					;;
+					else
+						vec<u64> y: pq as vec<u64>;
+						ptr<u64> o: (q - stride) as ptr<u64>;
+						o:0 is y:0;
+						o is o + stride;
+						o:0 is y:1;
+						if not chroma
+							vec<u16> l: new1 as vec<u16>;
+							vec<u16> h: new2 as vec<u16>;
+							vec<u8> both: (l.Narrow: h);
+							y is both as vec<u64>;
+							o is o + stride;
+							o:0 is y:1;
+							o is (q - stride * 2) as ptr<u64>;
+							o:0 is y:0;
+						;;
+					;;
+				;;
+				if step is 1
+					q is q + 8 * stride;
+				;;
+				else
+					q is q + 8;
+				;;
+			;;
+		;;
+	[end]
+
+	# a row of 8 (or 4) samples with v added
+	[Plus: ptr<u8> p: 0; vec<i16> v; bln four: false;]
+		unsafe
+			vec<u8> was;
+			if four
+				ptr<u32> q: p as ptr<u32>;
+				vec<u32> x: q:0;
+				was is x as vec<u8>;
+			;;
+			else
+				ptr<u64> q: p as ptr<u64>;
+				vec<u64> x: q:0;
+				was is x as vec<u8>;
+			;;
+			vec<i16> less: 128;
+			v is v + (was.Widen) as vec<i16> - less;
+			vec<i8> n: (v.Narrow: v);
+			vec<u8> flip: 0x80;
+			vec<u8> o: (n as vec<u8>) ^ flip;
+			if four
+				ptr<u32> q: p as ptr<u32>;
+				vec<u32> x: o as vec<u32>;
+				q:0 is x:0;
+			;;
+			else
+				ptr<u64> q: p as ptr<u64>;
+				vec<u64> x: o as vec<u64>;
+				q:0 is x:0;
+			;;
+		;;
+	[end]
+
+	[Idct4: ptr<i16> c: 0; ptr<u8> dst: 0; int stride: 0;]
+		unsafe
+			ptr<vec<u64>> q: c as ptr<vec<u64>>;
+			vec<u64> q0: q:0;
+			vec<u64> q1: q:1;
+			vec<u64> l0: q0:0;
+			vec<u64> l1: q0:1;
+			vec<u64> l2: q1:0;
+			vec<u64> l3: q1:1;
+			vec<i16> c0: l0 as vec<i16>;
+			vec<i16> c1: l1 as vec<i16>;
+			vec<i16> c2: l2 as vec<i16>;
+			vec<i16> c3: l3 as vec<i16>;
+			vec<i16> e0: c0 + c2;
+			vec<i16> e1: c0 - c2;
+			vec<i16> e2: (c1 >> 1) - c3;
+			vec<i16> e3: c1 + (c3 >> 1);
+			vec<u16> t0: (e0 + e3) as vec<u16>;
+			vec<u16> t1: (e1 + e2) as vec<u16>;
+			vec<u16> t2: (e1 - e2) as vec<u16>;
+			vec<u16> t3: (e0 - e3) as vec<u16>;
+			# (columns into rows)
+			vec<u32> a: (t0.Widen) | ((t1.Widen) << 16);
+			vec<u32> b: (t2.Widen) | ((t3.Widen) << 16);
+			q0 is (a.Widen) | ((b.Widen) << 32);
+			q1 is (a.WidenHigh) | ((b.WidenHigh) << 32);
+			l0 is q0:0;
+			l1 is q0:1;
+			l2 is q1:0;
+			l3 is q1:1;
+			vec<i16> round: 32;
+			c0 is l0 as vec<i16> + round;
+			c1 is l1 as vec<i16>;
+			c2 is l2 as vec<i16>;
+			c3 is l3 as vec<i16>;
+			e0 is c0 + c2;
+			e1 is c0 - c2;
+			e2 is (c1 >> 1) - c3;
+			e3 is c1 + (c3 >> 1);
+			call Plus: dst (e0 + e3) >> 6 true;
+			call Plus: dst + stride (e1 + e2) >> 6 true;
+			call Plus: dst + stride * 2 (e1 - e2) >> 6 true;
+			call Plus: dst + stride * 3 (e0 - e3) >> 6 true;
+		;;
+	[end]
+
+	# (twice: along the rows, which are as columns here, then down)
+	[Idct8: ptr<i16> c: 0; ptr<u8> dst: 0; int stride: 0;]
+		unsafe
+			ptr<vec<i16>> q: c as ptr<vec<i16>>;
+			vec<i16> d0: q:0;
+			vec<i16> d1: q:1;
+			vec<i16> d2: q:2;
+			vec<i16> d3: q:3;
+			vec<i16> d4: q:4;
+			vec<i16> d5: q:5;
+			vec<i16> d6: q:6;
+			vec<i16> d7: q:7;
+			while int pass: 0; pass < 2; pass++;
+				vec<i16> e0: d0 + d4;
+				vec<i16> e1: d5 - d3 - d7 - (d7 >> 1);
+				vec<i16> e2: d0 - d4;
+				vec<i16> e3: d1 + d7 - d3 - (d3 >> 1);
+				vec<i16> e4: (d2 >> 1) - d6;
+				vec<i16> e5: d7 - d1 + d5 + (d5 >> 1);
+				vec<i16> e6: d2 + (d6 >> 1);
+				vec<i16> e7: d3 + d5 + d1 + (d1 >> 1);
+				vec<i16> f0: e0 + e6;
+				vec<i16> f1: e1 + (e7 >> 2);
+				vec<i16> f2: e2 + e4;
+				vec<i16> f3: e3 + (e5 >> 2);
+				vec<i16> f4: e2 - e4;
+				vec<i16> f5: (e3 >> 2) - e5;
+				vec<i16> f6: e0 - e6;
+				vec<i16> f7: e7 - (e1 >> 2);
+				d0 is f0 + f7;
+				d1 is f2 + f5;
+				d2 is f4 + f3;
+				d3 is f6 + f1;
+				d4 is f6 - f1;
+				d5 is f4 - f3;
+				d6 is f2 - f5;
+				d7 is f0 - f7;
+				if pass is 1
+					break;
+				;;
+				# (columns into rows: twos, fours, then halves)
+				vec<u16> u0: d0 as vec<u16>;
+				vec<u16> u1: d1 as vec<u16>;
+				vec<u16> u2: d2 as vec<u16>;
+				vec<u16> u3: d3 as vec<u16>;
+				vec<u16> u4: d4 as vec<u16>;
+				vec<u16> u5: d5 as vec<u16>;
+				vec<u16> u6: d6 as vec<u16>;
+				vec<u16> u7: d7 as vec<u16>;
+				vec<u32> a0: (u0.Widen) | ((u1.Widen) << 16);
+				vec<u32> a1: (u0.WidenHigh) | ((u1.WidenHigh) << 16);
+				vec<u32> a2: (u2.Widen) | ((u3.Widen) << 16);
+				vec<u32> a3: (u2.WidenHigh) | ((u3.WidenHigh) << 16);
+				vec<u32> a4: (u4.Widen) | ((u5.Widen) << 16);
+				vec<u32> a5: (u4.WidenHigh) | ((u5.WidenHigh) << 16);
+				vec<u32> a6: (u6.Widen) | ((u7.Widen) << 16);
+				vec<u32> a7: (u6.WidenHigh) | ((u7.WidenHigh) << 16);
+				vec<u64> b0: (a0.Widen) | ((a2.Widen) << 32);
+				vec<u64> b1: (a0.WidenHigh) | ((a2.WidenHigh) << 32);
+				vec<u64> b2: (a1.Widen) | ((a3.Widen) << 32);
+				vec<u64> b3: (a1.WidenHigh) | ((a3.WidenHigh) << 32);
+				vec<u64> b4: (a4.Widen) | ((a6.Widen) << 32);
+				vec<u64> b5: (a4.WidenHigh) | ((a6.WidenHigh) << 32);
+				vec<u64> b6: (a5.Widen) | ((a7.Widen) << 32);
+				vec<u64> b7: (a5.WidenHigh) | ((a7.WidenHigh) << 32);
+				u64 m[16];
+				ptr<u64> z: addr m;
+				z:0 is b0:0;
+				z:1 is b4:0;
+				z:2 is b0:1;
+				z:3 is b4:1;
+				z:4 is b1:0;
+				z:5 is b5:0;
+				z:6 is b1:1;
+				z:7 is b5:1;
+				z:8 is b2:0;
+				z:9 is b6:0;
+				z:10 is b2:1;
+				z:11 is b6:1;
+				z:12 is b3:0;
+				z:13 is b7:0;
+				z:14 is b3:1;
+				z:15 is b7:1;
+				ptr<vec<i16>> y: z as ptr<vec<i16>>;
+				vec<i16> round: 32;
+				d0 is y:0 + round;
+				d1 is y:1;
+				d2 is y:2;
+				d3 is y:3;
+				d4 is y:4;
+				d5 is y:5;
+				d6 is y:6;
+				d7 is y:7;
+			;;
+			call Plus: dst d0 >> 6 false;
+			dst is dst + stride;
+			call Plus: dst d1 >> 6 false;
+			dst is dst + stride;
+			call Plus: dst d2 >> 6 false;
+			dst is dst + stride;
+			call Plus: dst d3 >> 6 false;
+			dst is dst + stride;
+			call Plus: dst d4 >> 6 false;
+			dst is dst + stride;
+			call Plus: dst d5 >> 6 false;
+			dst is dst + stride;
+			call Plus: dst d6 >> 6 false;
+			dst is dst + stride;
+			call Plus: dst d7 >> 6 false;
+		;;
+	[end]
+}

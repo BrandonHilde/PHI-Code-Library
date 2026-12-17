@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Damage HEVC streams and HEIC files, and see that medialib shows or refuses each, soon, and never stops the program.
+"""Damage H.264 and HEVC streams and HEIC files, and see that medialib shows or refuses each, soon, and never stops the program.
 
-    python3 tools/media/hevc_fuzz.py DIR ... [--count 2000] [--seed 1] [--most BYTES]
+    python3 tools/media/video_fuzz.py DIR ... [--count 2000] [--seed 1] [--most BYTES]
 
-DIR has .bit, .bin, .hevc and .heic files (see hevc_check.py and heic_check.py).
+DIR has .bit, .bin, .hevc and .heic files (see hevc_check.py and heic_check.py), or with --h264 only H.264 streams (see
+h264_check.py).
 """
 import argparse
 import glob
@@ -14,6 +15,7 @@ import subprocess
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
 
+import h264_check
 import heic_check
 import hevc_check
 
@@ -56,9 +58,10 @@ def main():
     ap.add_argument('--count', type=int, default=2000)
     ap.add_argument('--seed', type=int, default=1)
     ap.add_argument('--most', type=int, default=400000)
+    ap.add_argument('--h264', action='store_true')
     a = ap.parse_args()
-    files = sorted(f for p in a.paths for e in ('bit', 'bin', 'hevc', 'heic') for f in glob.glob(p + '/**/*.' + e, recursive=True) if 100 < os.path.getsize(f) <= a.most)
-    dump, pic = hevc_check.build(), heic_check.build()
+    files = sorted(f for p in a.paths for e in (h264_check.KINDS if a.h264 else ('bit', 'bin', 'hevc', 'heic')) for f in glob.glob(p + '/**/*.' + e, recursive=True) if 100 < os.path.getsize(f) <= a.most)
+    dump, pic = (h264_check.build(), None) if a.h264 else (hevc_check.build(), heic_check.build())
     r = random.Random(a.seed)
     jobs = [(r.choice(files), r.randrange(1 << 60), i) for i in range(a.count)]
     with tempfile.TemporaryDirectory() as d:

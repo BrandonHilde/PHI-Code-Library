@@ -7,6 +7,7 @@
 use memory.mem;
 use user.math;
 use medialib.h264tables;
+use medialib.h264data;
 
 phi.MdH264Rec:Library
 {
@@ -45,34 +46,43 @@ phi.MdH264Rec:Library
 		if v > 255 return 255;
 	[end: v]
 
-	# ---- inverse transforms (8.5.12, 8.5.13): coefficients by raster position, added to dst ----
+	# ---- inverse transforms (8.5.12, 8.5.13): coefficients column by column, added to dst ----
 
-	[Idct4: ptr<int> c: 0; ptr<u8> dst: 0; int stride: 0;]
-		int t[16];
-		while int i: 0; i < 4; i++;
-			int k: i * 4;
-			int e0: c:k + c:(k + 2);
-			int e1: c:k - c:(k + 2);
-			int e2: (c:(k + 1) >> 1) - c:(k + 3);
-			int e3: c:(k + 1) + (c:(k + 3) >> 1);
-			t:k is e0 + e3;
-			t:(k + 1) is e1 + e2;
-			t:(k + 2) is e1 - e2;
-			t:(k + 3) is e0 - e3;
+	[Idct4: ptr<i16> c: 0; ptr<u8> dst: 0; int stride: 0;]
+		if MdH264Fast.fast_ready
+			call MdH264Fast.fast_idct4: c dst stride;
+			return;
 		;;
-		while int i: 0; i < 4; i++;
-			int g0: t:i + t:(8 + i);
-			int g1: t:i - t:(8 + i);
-			int g2: (t:(4 + i) >> 1) - t:(12 + i);
-			int g3: t:(4 + i) + (t:(12 + i) >> 1);
-			dst:i is (Px: dst:i + ((g0 + g3 + 32) >> 6)) as u8;
-			dst:(stride + i) is (Px: dst:(stride + i) + ((g1 + g2 + 32) >> 6)) as u8;
-			dst:(2 * stride + i) is (Px: dst:(2 * stride + i) + ((g1 - g2 + 32) >> 6)) as u8;
-			dst:(3 * stride + i) is (Px: dst:(3 * stride + i) + ((g0 - g3 + 32) >> 6)) as u8;
+		int t[16];
+		unsafe
+			while int i: 0; i < 4; i++;
+				int c0: c:i;
+				int c1: c:(i + 4);
+				int c2: c:(i + 8);
+				int c3: c:(i + 12);
+				int e0: c0 + c2;
+				int e1: c0 - c2;
+				int e2: (c1 >> 1) - c3;
+				int e3: c1 + (c3 >> 1);
+				int k: i * 4;
+				t:k is e0 + e3;
+				t:(k + 1) is e1 + e2;
+				t:(k + 2) is e1 - e2;
+				t:(k + 3) is e0 - e3;
+			;;
+			while int i: 0; i < 4; i++;
+				int g0: t:i + t:(8 + i);
+				int g1: t:i - t:(8 + i);
+				int g2: (t:(4 + i) >> 1) - t:(12 + i);
+				int g3: t:(4 + i) + (t:(12 + i) >> 1);
+				dst:i is (Px: dst:i + ((g0 + g3 + 32) >> 6)) as u8;
+				dst:(stride + i) is (Px: dst:(stride + i) + ((g1 + g2 + 32) >> 6)) as u8;
+				dst:(2 * stride + i) is (Px: dst:(2 * stride + i) + ((g1 - g2 + 32) >> 6)) as u8;
+				dst:(3 * stride + i) is (Px: dst:(3 * stride + i) + ((g0 - g3 + 32) >> 6)) as u8;
+			;;
 		;;
 	[end]
 
-	# the 8x8 one-dimensional transform (8-338 to 8-361) on v:0, v:s, ... v:7s
 	[Line8: ptr<int> v: 0; int s: 1;]
 		int d0: v:0;
 		int d1: v:s;
@@ -108,138 +118,146 @@ phi.MdH264Rec:Library
 		v:(7 * s) is f0 - f7;
 	[end]
 
-	[Idct8: ptr<int> c: 0; ptr<u8> dst: 0; int stride: 0;]
+	[Idct8: ptr<i16> c: 0; ptr<u8> dst: 0; int stride: 0;]
+		if MdH264Fast.fast_ready
+			call MdH264Fast.fast_idct8: c dst stride;
+			return;
+		;;
 		int t[64];
-		while int i: 0; i < 64; i++;
-			t:i is c:i;
-		;;
-		while int i: 0; i < 8; i++;
-			call Line8: (addr t) + i * 32 1;
-		;;
-		while int i: 0; i < 8; i++;
-			call Line8: (addr t) + i * 4 8;
-		;;
-		while int y: 0; y < 8; y++;
-			while int x: 0; x < 8; x++;
-				ptr<u8> p: dst + y * stride + x;
-				p:0 is (Px: p:0 + ((t:(y * 8 + x) + 32) >> 6)) as u8;
+		unsafe
+			while int i: 0; i < 64; i++;
+				t:i is c:i;
 			;;
-		;;
-	[end]
-
-	# Intra_16x16's DC: the inverse Hadamard transform of the levels and their dequantizing (8.5.10),
-	# into each 4x4 block's first coefficient
-	[DcLuma: ptr<MdH264> d: 0;]
-		int f[16];
-		while int i: 0; i < 4; i++;
-			int c0: d.dcy:(i * 4);
-			int c1: d.dcy:(i * 4 + 1);
-			int c2: d.dcy:(i * 4 + 2);
-			int c3: d.dcy:(i * 4 + 3);
-			f:(i * 4) is c0 + c1 + c2 + c3;
-			f:(i * 4 + 1) is c0 + c1 - c2 - c3;
-			f:(i * 4 + 2) is c0 - c1 - c2 + c3;
-			f:(i * 4 + 3) is c0 - c1 + c2 - c3;
-		;;
-		int q: d.qp;
-		int q6: q / 6;
-		int ls: d.ls4:((q % 6) * 16);
-		while int j: 0; j < 4; j++;
-			int c0: f:j;
-			int c1: f:(4 + j);
-			int c2: f:(8 + j);
-			int c3: f:(12 + j);
-			int g[4];
-			g:0 is c0 + c1 + c2 + c3;
-			g:1 is c0 + c1 - c2 - c3;
-			g:2 is c0 - c1 - c2 + c3;
-			g:3 is c0 - c1 + c2 - c3;
-			while int i: 0; i < 4; i++;
-				int v: 0;
-				if q >= 36
-					v is (g:i * ls) << (q6 - 6);
-				;;
-				else
-					v is (g:i * ls + (1 << (5 - q6))) >> (6 - q6);
-				;;
-				d.coef:((i * 4 + j) * 16) is v;
+			# (along each row: they're as columns here)
+			while int i: 0; i < 8; i++;
+				call Line8: (addr t) + i * 4 8;
 			;;
-		;;
-	[end]
-
-	# chroma's: the 2x2 transform of the DC levels and their dequantizing (8.5.11), then each block
-	[ChromaResidual: ptr<MdH264> d: 0;]
-		while int ch: 0; ch < 2; ch++;
-			int q: d.qpc0;
-			if ch is 1
-				q is d.qpc1;
+			while int i: 0; i < 8; i++;
+				call Line8: (addr t) + i * 32 1;
 			;;
-			int lst: 4 + ch;
-			if d.intra
-				lst is 1 + ch;
-			;;
-			ptr<int> base: (addr d.coef) + (256 + ch * 64) * 4;
-			if ((d.coded >> (25 + ch)) & 1) is not 0
-				int c0: d.dcc:(ch * 4);
-				int c1: d.dcc:(ch * 4 + 1);
-				int c2: d.dcc:(ch * 4 + 2);
-				int c3: d.dcc:(ch * 4 + 3);
-				int ls: d.ls4:((lst * 6 + q % 6) * 16);
-				int q6: q / 6;
-				base:0 is (((c0 + c1 + c2 + c3) * ls) << q6) >> 5;
-				base:16 is (((c0 - c1 + c2 - c3) * ls) << q6) >> 5;
-				base:32 is (((c0 + c1 - c2 - c3) * ls) << q6) >> 5;
-				base:48 is (((c0 - c1 - c2 + c3) * ls) << q6) >> 5;
-			;;
-			ptr<u8> plane: d.cur.u;
-			if ch is 1
-				plane is d.cur.v;
-			;;
-			ptr<u8> p: plane + d.my * 8 * d.uvs + d.mx * 8;
-			while int k: 0; k < 4; k++;
-				if ((d.coded >> (16 + ch * 4 + k)) & 1) is not 0 or base:(k * 16) is not 0
-					call Idct4: base + k * 64 p + (k >> 1) * 4 * d.uvs + (k & 1) * 4 d.uvs;
+			while int y: 0; y < 8; y++;
+				ptr<u8> p: dst + y * stride;
+				while int x: 0; x < 8; x++;
+					p:x is (Px: p:x + ((t:(x * 8 + y) + 32) >> 6)) as u8;
 				;;
 			;;
 		;;
 	[end]
 
-	# an inter macroblock's residual, luma and chroma
-	[Residual: ptr<MdH264> d: 0;]
-		ptr<u8> py: d.cur.y + d.my * 16 * d.ys + d.mx * 16;
-		if (d.coded & 0xFFFF) is not 0
-			if d.t8
-				while int b8: 0; b8 < 4; b8++;
-					int bit: (b8 >> 1) * 8 + (b8 & 1) * 2;
-					if ((d.coded >> bit) & 1) is not 0
-						call Idct8: (addr d.coef) + b8 * 256 py + (b8 >> 1) * 8 * d.ys + (b8 & 1) * 8 d.ys;
+	# a macroblock's luma residual, when it isn't added block by block as they're predicted
+	[Residual: ptr<MdH264Maker> d: 0; ptr<u8> py: 0; bln t8: false;]
+		if (d.coded & 0xFFFF) is 0 return;
+		int ys: d.ys;
+		if t8
+			while int b8: 0; b8 < 4; b8++;
+				if ((d.coded >> ((b8 >> 1) * 8 + (b8 & 1) * 2)) & 1) is not 0
+					call Idct8: d.coef py + (b8 >> 1) * 8 * ys + (b8 & 1) * 8 ys;
+					d.coef is d.coef + 128;
+				;;
+			;;
+			return;
+		;;
+		while int blk: 0; blk < 16; blk++;
+			int x: blk_x:blk;
+			int y: blk_y:blk;
+			if ((d.coded >> (y * 4 + x)) & 1) is not 0
+				call Idct4: d.coef py + y * 4 * ys + x * 4 ys;
+				d.coef is d.coef + 32;
+			;;
+		;;
+	[end]
+
+	# and its chroma's
+	[ChromaResidual: ptr<MdH264Maker> d: 0; ptr<u8> pu: 0; ptr<u8> pv: 0;]
+		if (d.coded >> 16) is 0 return;
+		int s: d.uvs;
+		while int k: 0; k < 8; k++;
+			if ((d.coded >> (16 + k)) & 1) is 0
+				continue;
+			;;
+			ptr<u8> p: pu;
+			if k >= 4
+				p is pv;
+			;;
+			call Idct4: d.coef p + ((k >> 1) & 1) * 4 * s + (k & 1) * 4 s;
+			d.coef is d.coef + 32;
+		;;
+	[end]
+
+	# ---- a macroblock, and a row of them ----
+
+	# macroblock m, predicted and with its residual added
+	[Mb: ptr<MdH264Maker> d: 0; int m: 0;]
+		ptr<MdH264Work> k: d.k;
+		int kind: k.mb_kind:m;
+		if (kind & MdH264.K_PCM) is not 0 return;
+		d.m is m;
+		d.coded is k.mb_coded:m;
+		d.coef is k.mb_coef:m;
+		int oy: d.my * 16 * d.ys + d.mx * 16;
+		int oc: d.my * 8 * d.uvs + d.mx * 8;
+		ptr<u8> py: d.p.y + oy;
+		ptr<u8> pu: d.p.u + oc;
+		ptr<u8> pv: d.p.v + oc;
+		if (kind & MdH264.K_INTRA) is not 0
+			call IntraMb: d kind k.mb_how:m py pu pv;
+		;;
+		else
+			d.s is k.slices:(k.mb_slice:m);
+			call Inter: d;
+			call Residual: d py (kind & MdH264.K_T8) is not 0;
+		;;
+		call ChromaResidual: d pu pv;
+	[end]
+
+	# a row of macroblocks, as other threads make the rows over and under it
+	[Row: ptr<MdH264Maker> d: 0; ptr<MdH264Work> k: 0; int row: 0;]
+		d.k is k;
+		d.p is k.pic;
+		d.ys is k.ys;
+		d.uvs is k.uvs;
+		d.my is row;
+		int n: k.mb_w;
+		volatile ptr<int> made: k.made;
+		int over: n;                # how far the row over this one is
+		if row > 0
+			over is made:((row - 1) * 16);
+		;;
+		while int x: 0; x < n; x++;
+			int m: row * n + x;
+			if k.mb_slice:m >= 0
+				if over < n and (k.mb_kind:m & MdH264.K_INTRA) is not 0
+					# (predicted from the blocks over it, to the one above right)
+					int need: x + 2;
+					if need > n
+						need is n;
+					;;
+					int tries: 0;
+					while over < need
+						over is made:((row - 1) * 16);
+						tries++;
+						if tries > 200 and k.idle is not 0
+							call k.idle: 0;
+						;;
 					;;
 				;;
+				d.mx is x;
+				call Mb: d m;
 			;;
-			else
-				while int r: 0; r < 16; r++;
-					if ((d.coded >> r) & 1) is not 0
-						call Idct4: (addr d.coef) + r * 64 py + (r >> 2) * 4 * d.ys + (r & 3) * 4 d.ys;
-					;;
-				;;
-			;;
-		;;
-		if (d.cbp >> 4) is not 0
-			call ChromaResidual: d;
+			made:(row * 16) is x + 1;
 		;;
 	[end]
 
 	# ---- intra prediction ----
 
 	# an intra macroblock: each block predicted from its neighbors (as made so far) and its residual added
-	[IntraMb: ptr<MdH264> d: 0; int i16mode: 0; int cmode: 0;]
-		ptr<u8> py: d.cur.y + d.my * 16 * d.ys + d.mx * 16;
+	[IntraMb: ptr<MdH264Maker> d: 0; int kind: 0; int how: 0; ptr<u8> py: 0; ptr<u8> pu: 0; ptr<u8> pv: 0;]
+		ptr<i8> ipm: d.k.ipm + d.m * 16;
 		int ys: d.ys;
-		bln la: (d.IntraOk: d.mb_a);
-		bln ta: (d.IntraOk: d.mb_b);
-		bln ca: (d.IntraOk: d.mb_c);
-		bln da: (d.IntraOk: d.mb_d);
-		int kind: d.mb_kind:(d.mba);
+		bln la: (how & 1) is not 0;
+		bln ta: (how & 2) is not 0;
+		bln ca: (how & 4) is not 0;
+		bln da: (how & 8) is not 0;
 		if (kind & MdH264.K_I4) is not 0
 			while int blk: 0; blk < 16; blk++;
 				int x: blk_x:blk;
@@ -277,9 +295,10 @@ phi.MdH264Rec:Library
 					av is av | 8;
 				;;
 				ptr<u8> p: py + y * 4 * ys + x * 4;
-				call Intra4: p ys d.ipm:(d.mba * 16 + r) av;
+				call Intra4: p ys ipm:r av;
 				if ((d.coded >> r) & 1) is not 0
-					call Idct4: (addr d.coef) + r * 64 p ys;
+					call Idct4: d.coef p ys;
+					d.coef is d.coef + 32;
 				;;
 			;;
 		;;
@@ -300,9 +319,10 @@ phi.MdH264Rec:Library
 				;;
 				ptr<u8> p: py + (b8 >> 1) * 8 * ys + (b8 & 1) * 8;
 				int r: (b8 >> 1) * 8 + (b8 & 1) * 2;
-				call Intra8: p ys d.ipm:(d.mba * 16 + r) av;
+				call Intra8: p ys ipm:r av;
 				if ((d.coded >> r) & 1) is not 0
-					call Idct8: (addr d.coef) + b8 * 256 p ys;
+					call Idct8: d.coef p ys;
+					d.coef is d.coef + 128;
 				;;
 			;;
 		;;
@@ -317,32 +337,12 @@ phi.MdH264Rec:Library
 			if da
 				av is av | 8;
 			;;
-			call Intra16: py ys i16mode av;
-			if ((d.coded >> 24) & 1) is not 0
-				call DcLuma: d;
-			;;
-			while int r: 0; r < 16; r++;
-				if ((d.coded >> r) & 1) is not 0 or d.coef:(r * 16) is not 0
-					call Idct4: (addr d.coef) + r * 64 py + (r >> 2) * 4 * ys + (r & 3) * 4 ys;
-				;;
-			;;
+			call Intra16: py ys (how >> 4) & 3 av;
+			call Residual: d py false;
 		;;
-		int cav: 0;
-		if la
-			cav is cav | 1;
-		;;
-		if ta
-			cav is cav | 2;
-		;;
-		if da
-			cav is cav | 8;
-		;;
-		int off: d.my * 8 * d.uvs + d.mx * 8;
-		call IntraChroma: d.cur.u + off d.uvs cmode cav;
-		call IntraChroma: d.cur.v + off d.uvs cmode cav;
-		if (d.cbp >> 4) is not 0
-			call ChromaResidual: d;
-		;;
+		int cav: how & 11;
+		call IntraChroma: pu d.uvs (how >> 6) & 3 cav;
+		call IntraChroma: pv d.uvs (how >> 6) & 3 cav;
 	[end]
 
 	# a 4x4 block's prediction (8.3.1.2); av: 1 left, 2 above, 4 above right, 8 above left
@@ -749,128 +749,184 @@ phi.MdH264Rec:Library
 
 	# ---- inter prediction ----
 
-	# the planes of the picture in slot (or gray, if there's none)
-	[Planes: ptr<MdH264> d: 0; int slot: 0; ptr<ptr<u8>> y: 0; ptr<ptr<u8>> u: 0; ptr<ptr<u8>> v: 0;]
-		y:0 is d.gray;
-		u:0 is d.gray;
-		v:0 is d.gray;
-		if slot < 0 return;
-		ptr<MdH264Pic> p: (d.Pic: slot);
-		if p.gone or p.y is 0 return;
-		y:0 is p.y;
-		u:0 is p.u;
-		v:0 is p.v;
+	# a macroblock predicted from other pictures (8.4.2): in as few pieces as its motion allows
+	[Inter: ptr<MdH264Maker> d: 0;]
+		unsafe
+			ptr<MdH264Pic> p: d.p;
+			int b8: d.m * 4;
+			ptr<int> v0: (p.mv0 + d.m * 64) as ptr<int>;
+			ptr<int> v1: (p.mv1 + d.m * 64) as ptr<int>;
+			ptr<i8> r0: p.ref0 + b8;
+			ptr<i8> r1: p.ref1 + b8;
+			int parts: 0;               # whether each 8x8 block moves as one
+			while int k: 0; k < 4; k++;
+				int c: (k >> 1) * 8 + (k & 1) * 2;
+				bln same: (v0:c is v0:(c + 1) and v0:c is v0:(c + 4) and v0:c is v0:(c + 5));
+				if same and r1:k >= 0
+					same is (v1:c is v1:(c + 1) and v1:c is v1:(c + 4) and v1:c is v1:(c + 5));
+				;;
+				if same
+					parts is parts | (1 << k);
+				;;
+			;;
+			if parts is 15
+				bln top: (Alike: v0 v1 r0 r1 0 1);
+				bln bottom: (Alike: v0 v1 r0 r1 2 3);
+				bln left: (Alike: v0 v1 r0 r1 0 2);
+				if top and bottom
+					if left
+						call Part: d 0 0 4 4;
+						return;
+					;;
+					call Part: d 0 0 4 2;
+					call Part: d 0 2 4 2;
+					return;
+				;;
+				if left
+					if (Alike: v0 v1 r0 r1 1 3)
+						call Part: d 0 0 2 4;
+						call Part: d 2 0 2 4;
+						return;
+					;;
+				;;
+			;;
+			while int k: 0; k < 4; k++;
+				int x: (k & 1) * 2;
+				int y: (k >> 1) * 2;
+				if ((parts >> k) & 1) is 1
+					call Part: d x y 2 2;
+				;;
+				else
+					call Part: d x y 1 1;
+					call Part: d x + 1 y 1 1;
+					call Part: d x y + 1 1 1;
+					call Part: d x + 1 y + 1 1 1;
+				;;
+			;;
+		;;
 	[end]
 
-	# the partition at (x, y), bw by bh 4x4 blocks, from its references (8.4.2)
-	[InterPart: ptr<MdH264> d: 0; int x: 0; int y: 0; int bw: 4; int bh: 4;]
-		int k: (y + 1) * 8 + x + 1;
-		int r0: d.refc:k;
-		int r1: d.refc:(40 + k);
+	# whether two 8x8 blocks are predicted from the same pictures by the same motion
+	[Alike: ptr<int> v0: 0; ptr<int> v1: 0; ptr<i8> r0: 0; ptr<i8> r1: 0; int a: 0; int b: 0; : bln]
+		if r0:a is not r0:b or r1:a is not r1:b return false;
+		int ca: (a >> 1) * 8 + (a & 1) * 2;
+		int cb: (b >> 1) * 8 + (b & 1) * 2;
+		if r0:a >= 0
+			if v0:ca is not v0:cb return false;
+		;;
+		if r1:a >= 0
+			if v1:ca is not v1:cb return false;
+		;;
+	[end: true]
+
+	# the partition at (x, y), bw by bh 4x4 blocks, from its references
+	[Part: ptr<MdH264Maker> d: 0; int x: 0; int y: 0; int bw: 4; int bh: 4;]
+		ptr<MdH264Pic> p: d.p;
+		ptr<MdH264Slice> s: d.s;
+		int b8: d.m * 4 + (y >> 1) * 2 + (x >> 1);
+		int blk: (d.m * 16 + y * 4 + x) * 2;
+		int r0: p.ref0:b8;
+		int r1: p.ref1:b8;
 		int px: d.mx * 16 + x * 4;
 		int py: d.my * 16 + y * 4;
 		int w: bw * 4;
 		int h: bh * 4;
-		int ph: d.ph;
-		ptr<u8> ry: 0;
-		ptr<u8> ru: 0;
-		ptr<u8> rv: 0;
-		if (r0 < 0 or r1 < 0) and d.wmode is not 1
-			# Predicted from one picture, as it is (most blocks of most videos): made straight into
-			# the picture, not into a block of its own to be copied there after.
-			int slot: 0;
-			int kk: k;
-			if r0 >= 0
-				slot is d.list0:r0;
-			;;
-			elif r1 >= 0
-				slot is d.list1:r1;
-				kk is 40 + k;
-			;;
-			else
-				return;
-			;;
-			call Planes: d slot addr ry addr ru addr rv;
-			int ovx: d.mvc:(kk * 2);
-			int ovy: d.mvc:(kk * 2 + 1);
-			call Luma: ry d.ys d.ys ph px py ovx ovy w h d.cur.y + py * d.ys + px d.ys;
-			call Chroma: ru d.uvs d.uvs ph >> 1 px >> 1 py >> 1 ovx ovy w >> 1 h >> 1 d.cur.u + (py >> 1) * d.uvs + (px >> 1) d.uvs;
-			call Chroma: rv d.uvs d.uvs ph >> 1 px >> 1 py >> 1 ovx ovy w >> 1 h >> 1 d.cur.v + (py >> 1) * d.uvs + (px >> 1) d.uvs;
-			return;
-		;;
-		if r0 >= 0
-			call Planes: d d.list0:r0 addr ry addr ru addr rv;
-			int vx: d.mvc:(k * 2);
-			int vy: d.mvc:(k * 2 + 1);
-			call Luma: ry d.ys d.ys ph px py vx vy w h addr d.pred0 16;
-			call Chroma: ru d.uvs d.uvs ph >> 1 px >> 1 py >> 1 vx vy w >> 1 h >> 1 addr d.cpred0 8;
-			call Chroma: rv d.uvs d.uvs ph >> 1 px >> 1 py >> 1 vx vy w >> 1 h >> 1 (addr d.cpred0) + 64 8;
-		;;
-		if r1 >= 0
-			call Planes: d d.list1:r1 addr ry addr ru addr rv;
-			int vx: d.mvc:((40 + k) * 2);
-			int vy: d.mvc:((40 + k) * 2 + 1);
-			call Luma: ry d.ys d.ys ph px py vx vy w h addr d.pred1 16;
-			call Chroma: ru d.uvs d.uvs ph >> 1 px >> 1 py >> 1 vx vy w >> 1 h >> 1 addr d.cpred1 8;
-			call Chroma: rv d.uvs d.uvs ph >> 1 px >> 1 py >> 1 vx vy w >> 1 h >> 1 (addr d.cpred1) + 64 8;
-		;;
-		ptr<u8> dy: d.cur.y + py * d.ys + px;
-		ptr<u8> du: d.cur.u + (py >> 1) * d.uvs + (px >> 1);
-		ptr<u8> dv: d.cur.v + (py >> 1) * d.uvs + (px >> 1);
+		int ph: d.k.ph;
+		int ys: d.ys;
+		int uvs: d.uvs;
+		ptr<u8> dy: p.y + py * ys + px;
+		int oc: (py >> 1) * uvs + (px >> 1);
 		if r0 >= 0 and r1 >= 0
-			if d.wmode is 1
-				int o: (d.oy:r0 + d.oy:(32 + r1) + 1) >> 1;
-				call Bi: addr d.pred0 addr d.pred1 16 dy d.ys w h d.lwd_y d.wy:r0 d.wy:(32 + r1) o;
-				while int ch: 0; ch < 2; ch++;
-					ptr<u8> dc: du;
-					if ch is 1
-						dc is dv;
-					;;
-					int oc: (d.oc:(r0 * 2 + ch) + d.oc:((32 + r1) * 2 + ch) + 1) >> 1;
-					call Bi: (addr d.cpred0) + ch * 64 (addr d.cpred1) + ch * 64 8 dc d.uvs w >> 1 h >> 1 d.lwd_c d.wc:(r0 * 2 + ch) d.wc:((32 + r1) * 2 + ch) oc;
-				;;
+			r0 is r0 & 31;
+			r1 is 32 + (r1 & 31);
+			bln even: true;         # (the plain average does)
+			int w0: 32;
+			int w1: 32;
+			int o: 0;
+			int lwd: 5;
+			if s.wmode is 1
+				lwd is s.lwd_y;
+				w0 is s.wy:r0;
+				w1 is s.wy:r1;
+				o is (s.oy:r0 + s.oy:r1 + 1) >> 1;
+				even is (o is 0 and w0 is 1 << lwd and w1 is w0);
 			;;
-			elif d.wmode is 2 and d.iw:(r0 * 32 + r1) is 32
-				# (implicit weights that come out even, as they do for a picture midway between its
-				# two references: the plain average, exactly)
-				call Avg: addr d.pred0 addr d.pred1 16 dy d.ys w h;
-				call Avg: addr d.cpred0 addr d.cpred1 8 du d.uvs w >> 1 h >> 1;
-				call Avg: (addr d.cpred0) + 64 (addr d.cpred1) + 64 8 dv d.uvs w >> 1 h >> 1;
+			elif s.wmode is 2
+				w0 is s.iw:(r0 * 32 + r1 - 32);
+				w1 is 64 - w0;
+				even is (w0 is 32);
 			;;
-			elif d.wmode is 2
-				int w0: d.iw:(r0 * 32 + r1);
-				call Bi: addr d.pred0 addr d.pred1 16 dy d.ys w h 5 w0 64 - w0 0;
-				call Bi: addr d.cpred0 addr d.cpred1 8 du d.uvs w >> 1 h >> 1 5 w0 64 - w0 0;
-				call Bi: (addr d.cpred0) + 64 (addr d.cpred1) + 64 8 dv d.uvs w >> 1 h >> 1 5 w0 64 - w0 0;
+			int vx: p.mv0:blk;
+			int vy: p.mv0:(blk + 1);
+			int ux: p.mv1:blk;
+			int uy: p.mv1:(blk + 1);
+			call Luma: s.ry:r0 ys ys ph px py vx vy w h addr d.pred0 16;
+			call Luma: s.ry:r1 ys ys ph px py ux uy w h addr d.pred1 16;
+			if even
+				call Avg: addr d.pred0 addr d.pred1 16 dy ys w h;
 			;;
 			else
-				call Avg: addr d.pred0 addr d.pred1 16 dy d.ys w h;
-				call Avg: addr d.cpred0 addr d.cpred1 8 du d.uvs w >> 1 h >> 1;
-				call Avg: (addr d.cpred0) + 64 (addr d.cpred1) + 64 8 dv d.uvs w >> 1 h >> 1;
+				call Bi: addr d.pred0 addr d.pred1 16 dy ys w h lwd w0 w1 o;
+			;;
+			while int ch: 0; ch < 2; ch++;
+				ptr<u8> a: s.ru:r0;
+				ptr<u8> b: s.ru:r1;
+				ptr<u8> dc: p.u + oc;
+				if ch is 1
+					a is s.rv:r0;
+					b is s.rv:r1;
+					dc is p.v + oc;
+				;;
+				call Chroma: a uvs uvs ph >> 1 px >> 1 py >> 1 vx vy w >> 1 h >> 1 addr d.pred0 8;
+				call Chroma: b uvs uvs ph >> 1 px >> 1 py >> 1 ux uy w >> 1 h >> 1 addr d.pred1 8;
+				if s.wmode is 1
+					lwd is s.lwd_c;
+					w0 is s.wc:(r0 * 2 + ch);
+					w1 is s.wc:(r1 * 2 + ch);
+					o is (s.oc:(r0 * 2 + ch) + s.oc:(r1 * 2 + ch) + 1) >> 1;
+					even is (o is 0 and w0 is 1 << lwd and w1 is w0);
+				;;
+				if not even
+					call Bi: addr d.pred0 addr d.pred1 8 dc uvs w >> 1 h >> 1 lwd w0 w1 o;
+					continue;
+				;;
+				call Avg: addr d.pred0 addr d.pred1 8 dc uvs w >> 1 h >> 1;
 			;;
 			return;
 		;;
-		ptr<u8> sy: addr d.pred0;
-		ptr<u8> sc: addr d.cpred0;
-		int l: 0;
-		int r: r0;
+		# from one picture: made straight into the picture when it's as it is (most blocks of most videos)
+		int r: r0 & 31;
+		ptr<i16> mv: p.mv0 + blk * 2;
 		if r0 < 0
-			sy is addr d.pred1;
-			sc is addr d.cpred1;
-			l is 1;
-			r is r1;
+			if r1 < 0 return;
+			r is 32 + (r1 & 31);
+			mv is p.mv1 + blk * 2;
 		;;
-		if r < 0 return;
-		if d.wmode is 1
-			int ki: l * 32 + r;
-			call One: sy 16 dy d.ys w h d.lwd_y d.wy:ki d.oy:ki;
-			call One: sc 8 du d.uvs w >> 1 h >> 1 d.lwd_c d.wc:(ki * 2) d.oc:(ki * 2);
-			call One: sc + 64 8 dv d.uvs w >> 1 h >> 1 d.lwd_c d.wc:(ki * 2 + 1) d.oc:(ki * 2 + 1);
-			return;
+		int vx: mv:0;
+		int vy: mv:1;
+		if s.wmode is 1 and (s.wy:r is not 1 << s.lwd_y or s.oy:r is not 0)
+			call Luma: s.ry:r ys ys ph px py vx vy w h addr d.pred0 16;
+			call One: addr d.pred0 16 dy ys w h s.lwd_y s.wy:r s.oy:r;
 		;;
-		call Rows: sy 16 dy d.ys w h;
-		call Rows: sc 8 du d.uvs w >> 1 h >> 1;
-		call Rows: sc + 64 8 dv d.uvs w >> 1 h >> 1;
+		else
+			call Luma: s.ry:r ys ys ph px py vx vy w h dy ys;
+		;;
+		while int ch: 0; ch < 2; ch++;
+			ptr<u8> a: s.ru:r;
+			ptr<u8> dc: p.u + oc;
+			if ch is 1
+				a is s.rv:r;
+				dc is p.v + oc;
+			;;
+			int k: r * 2 + ch;
+			if s.wmode is 1 and (s.wc:k is not 1 << s.lwd_c or s.oc:k is not 0)
+				call Chroma: a uvs uvs ph >> 1 px >> 1 py >> 1 vx vy w >> 1 h >> 1 addr d.pred0 8;
+				call One: addr d.pred0 8 dc uvs w >> 1 h >> 1 s.lwd_c s.wc:k s.oc:k;
+			;;
+			else
+				call Chroma: a uvs uvs ph >> 1 px >> 1 py >> 1 vx vy w >> 1 h >> 1 dc uvs;
+			;;
+		;;
 	[end]
 
 	# a block copied, w by h: four pixels at a time (a block is 2 to 16 wide: a call to copy each
@@ -900,6 +956,10 @@ phi.MdH264Rec:Library
 	# is the four averages (a byte's half-difference taken off the larger, with the bit the shift
 	# brings in from the next byte masked away).
 	[Avg: ptr<u8> a: 0; ptr<u8> b2: 0; int ss: 16; ptr<u8> dst: 0; int ds: 0; int w: 0; int h: 0;]
+		if MdH264Fast.fast_ready
+			call MdH264Fast.fast_avg: a b2 ss dst ds w h;
+			return;
+		;;
 		int fours: w >> 2;
 		int done: fours * 4;
 		unsafe
@@ -925,6 +985,10 @@ phi.MdH264Rec:Library
 
 	# weighted prediction from both lists (8-301)
 	[Bi: ptr<u8> a: 0; ptr<u8> b2: 0; int ss: 16; ptr<u8> dst: 0; int ds: 0; int w: 0; int h: 0; int lwd: 0; int w0: 0; int w1: 0; int o: 0;]
+		if MdH264Fast.fast_ready
+			call MdH264Fast.fast_weigh: a b2 ss dst ds w h w0 w1 1 << lwd lwd + 1 o;
+			return;
+		;;
 		int round: 1 << lwd;
 		int shift: lwd + 1;
 		unsafe
@@ -951,6 +1015,10 @@ phi.MdH264Rec:Library
 		int half: 0;
 		if lwd >= 1
 			half is 1 << (lwd - 1);
+		;;
+		if MdH264Fast.fast_ready
+			call MdH264Fast.fast_weigh: a 0 as ptr<u8> ss dst ds w h wt 0 half lwd o;
+			return;
 		;;
 		unsafe
 			while int y: 0; y < h; y++;
@@ -993,7 +1061,7 @@ phi.MdH264Rec:Library
 		int fy: mvy & 3;
 		ptr<u8> g: 0;
 		int s: stride;
-		u8 win[441];
+		u8 win[460];                # (21 by 21, and a little over)
 		if ix >= 2 and iy >= 2 and ix + w + 3 <= pw and iy + h + 3 <= ph
 			g is src + iy * stride + ix;
 		;;
@@ -1061,6 +1129,20 @@ phi.MdH264Rec:Library
 		;;
 		# The middle, and the quarters beside it. The sums across, unrounded, of the block's rows
 		# and the two above and three below: sums:(r * 16 + i) is row r - 2's at column i.
+		if MdH264Fast.fast_ready
+			int with: -1;
+			ptr<u8> down: 0;
+			if fx is 2
+				if fy is not 2
+					with is 2 + (fy >> 1);
+				;;
+			;;
+			else
+				down is g + (fx >> 1);
+			;;
+			call MdH264Fast.fast_middle: g s dst ds w h with down;
+			return;
+		;;
 		int sums[336];
 		call Sums: g - 2 * s s addr sums w h + 5;
 		if fx is 2 and fy is 2
@@ -1087,6 +1169,10 @@ phi.MdH264Rec:Library
 	# b or h for each pixel of a block (the six-tap filter along `way`: 1 across, the row's length
 	# down), or, with beside 0 or more, its average with the pixel that far along
 	[Half: ptr<u8> g: 0; int s: 0; int way: 1; ptr<u8> dst: 0; int ds: 0; int w: 0; int h: 0; int beside: -1;]
+		if MdH264Fast.fast_ready
+			call MdH264Fast.fast_half: g s way dst ds w h beside;
+			return;
+		;;
 		int w2: way * 2;
 		int w3: way * 3;
 		unsafe
@@ -1115,6 +1201,10 @@ phi.MdH264Rec:Library
 
 	# the average of the b at gb and the h at gh, for each pixel of a block
 	[Corner: ptr<u8> gb: 0; ptr<u8> gh: 0; int s: 0; ptr<u8> dst: 0; int ds: 0; int w: 0; int h: 0;]
+		if MdH264Fast.fast_ready
+			call MdH264Fast.fast_corner: gb gh s dst ds w h;
+			return;
+		;;
 		int s2: s * 2;
 		int s3: s * 3;
 		unsafe
@@ -1235,6 +1325,10 @@ phi.MdH264Rec:Library
 
 	# a chroma block from g, each pixel its four neighbors there weighted by dx and dy eighths
 	[Between: ptr<u8> g: 0; int stride: 0; ptr<u8> dst: 0; int ds: 0; int w: 0; int h: 0; int dx: 0; int dy: 0;]
+		if MdH264Fast.fast_ready
+			call MdH264Fast.fast_between: g stride dst ds w h dx dy;
+			return;
+		;;
 		int ca: (8 - dx) * (8 - dy);
 		int cb: dx * (8 - dy);
 		int cc: (8 - dx) * dy;

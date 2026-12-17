@@ -25,6 +25,7 @@
 use memory.mem;
 use user.math;
 use medialib.h264tables;
+use medialib.h264data;
 use medialib.h264rec;
 
 # bits of a NAL unit's payload (its RBSP: the bytes with emulation prevention taken out)
@@ -108,41 +109,30 @@ struct.MdH264Cabac
 	ptr<u8> d;
 	int n;
 	int pos;                    # the next byte to take
-	u32 win;                    # bits taken, not used yet, from the top
-	int wn;
+	# codIOffset, with 7 to 14 bits more after it (there are bits to come for need to reach 0, and a byte then)
+	u32 value;
 	u32 range;
-	u32 ofs;
+	int need;
 	u8 ctx[1024];
 
-	[Take: int k: 1; : u32]
-		while wn <= 24
-			u32 byte: 0;
-			if pos < n
-				byte is d:pos;
-			;;
-			pos++;
-			win is win | (byte << (24 - wn));
-			wn++ 8;
-		;;
-		u32 v: win >> (32 - k);
-		win is win << k;
-		wn-- k;
-	[end: v]
+	[Byte: : u32]
+		pos++;
+		if pos > n return 0;
+	[end: d:(pos - 1)]
 
 	# from byte at of data, n long
 	[Start: ptr<u8> data: 0; int length: 0; int start: 0;]
 		d is data;
 		n is length;
 		pos is start;
-		win is 0;
-		wn is 0;
+		value is ((Byte) << 8) | (Byte);
 		range is 510;
-		ofs is (Take: 9);
+		need is -8;
 	[end]
 
 	# the bits read so far, counted from the data's start
 	[BitPos]
-	[end: pos * 8 - wn]
+	[end: pos * 8 + need + 1]
 
 	# a contexts' starting states for a slice: by its kind (0 I, else cabac_init_idc + 1) and QP
 	[Init: int kind: 0; int qp: 26;]
@@ -173,35 +163,144 @@ struct.MdH264Cabac
 
 	# a bin by context i
 	[Bin: int i: 0;]
-		int s: ctx:i;
-		int st: s >> 1;
-		int mps: s & 1;
-		u32 lps: MdH264Tables.range_lps:(st * 4 + ((range >> 6) & 3) as int);
-		range-- lps;
-		if ofs >= range
-			ofs-- range;
-			range is lps;
-			if st is 0
-				mps is 1 - mps;
+		unsafe
+			u32 s: ctx:i;
+			u32 lps: MdH264Tables.range_lps:(((s >> 1) * 4 + ((range >> 6) & 3)) as int);
+			range-- lps;
+			u32 scaled: range << 7;
+			if value < scaled
+				ctx:i is MdH264.next_mps:(s as int);
+				if scaled < 0x8000
+					range is scaled >> 6;
+					value is value << 1;
+					need++;
+					if need is 0
+						need is -8;
+						value is value | (Byte);
+					;;
+				;;
+				return (s & 1) as int;
 			;;
-			ctx:i is ((MdH264Tables.trans:(st * 2) << 1) | mps) as u8;
-			int sh: MdH264.renorm:(range as int);
-			ofs is (ofs << sh) | (Take: sh);
-			range is range << sh;
-			return 1 - (s & 1);
+			value-- scaled;
+			ctx:i is MdH264.next_lps:(s as int);
+			int by: MdH264.renorm:(lps as int);
+			value is value << by;
+			range is lps << by;
+			need++ by;
+			if need >= 0
+				value is value | ((Byte) << need);
+				need-- 8;
+			;;
+			return 1 - (s & 1) as int;
 		;;
-		ctx:i is ((MdH264Tables.trans:(st * 2 + 1) << 1) | mps) as u8;
-		if range < 256
-			ofs is (ofs << 1) | (Take: 1);
-			range is range << 1;
+	[end: 0]
+
+	# Which of a block's coefficients aren't 0 (significant_coeff_flag and last_significant_coeff_flag): their places
+	# in the scan into to, and how many. This is where most bins are, so it's Bin written out, with what Bin changes
+	# held here.
+	[Places: ptr<int> to: 0; int count: 16; int sig: 0; int last: 0; int cat: 0; : int]
+		int many: 0;
+		unsafe
+			ptr<u8> cs: (addr ctx) + sig;
+			ptr<u8> cl: (addr ctx) + last;
+			u32 v: value;
+			u32 rg: range;
+			int nd: need;
+			int i: 0;
+			bln is_last: false;         # (which of the two is being read)
+			int stop: count - 1;
+			while i < stop
+				ptr<u8> c: cs + i;
+				if cat is 5
+					c is cs + MdH264Tables.sig8:i;
+				;;
+				elif cat is 3 and i > 2
+					c is cs + 2;
+				;;
+				if is_last
+					c is cl + i;
+					if cat is 5
+						c is cl + MdH264Tables.last8:i;
+					;;
+					elif cat is 3 and i > 2
+						c is cl + 2;
+					;;
+				;;
+				u32 s: c:0;
+				u32 lps: MdH264Tables.range_lps:(((s >> 1) * 4 + ((rg >> 6) & 3)) as int);
+				rg-- lps;
+				u32 scaled: rg << 7;
+				u32 bit: s & 1;
+				if v < scaled
+					c:0 is MdH264.next_mps:(s as int);
+					if scaled < 0x8000
+						rg is scaled >> 6;
+						v is v << 1;
+						nd++;
+						if nd is 0
+							nd is -8;
+							if pos < n
+								v is v | d:pos;
+							;;
+							pos++;
+						;;
+					;;
+				;;
+				else
+					v-- scaled;
+					c:0 is MdH264.next_lps:(s as int);
+					int by: MdH264.renorm:(lps as int);
+					v is v << by;
+					rg is lps << by;
+					nd++ by;
+					bit is bit ^ 1;
+					if nd >= 0
+						if pos < n
+							u32 b: d:pos;
+							v is v | (b << nd);
+						;;
+						pos++;
+						nd-- 8;
+					;;
+				;;
+				if is_last
+					if bit is 1
+						break;
+					;;
+					is_last is false;
+					i++;
+				;;
+				elif bit is 1
+					to:many is i;
+					many++;
+					is_last is true;
+				;;
+				else
+					i++;
+				;;
+			;;
+			if i >= stop
+				# (the last's never said to be: it's there if none before it was the last)
+				to:many is stop;
+				many++;
+			;;
+			value is v;
+			range is rg;
+			need is nd;
 		;;
-	[end: mps]
+	[end: many]
 
 	# a bin of equal chances
 	[Bypass]
-		ofs is (ofs << 1) | (Take: 1);
-		if ofs >= range
-			ofs-- range;
+		value is value << 1;
+		need++;
+		if need is 0
+			need is -8;
+			value is value | (Byte);
+		;;
+		u32 scaled: range << 7;
+		if value >= scaled
+			value-- scaled;
 			return 1;
 		;;
 	[end: 0]
@@ -209,10 +308,16 @@ struct.MdH264Cabac
 	# end_of_slice_flag, or mb_type's I_PCM
 	[Terminate]
 		range-- 2;
-		if ofs >= range return 1;
-		if range < 256
-			ofs is (ofs << 1) | (Take: 1);
-			range is range << 1;
+		u32 scaled: range << 7;
+		if value >= scaled return 1;
+		if scaled < 0x8000
+			range is scaled >> 6;
+			value is value << 1;
+			need++;
+			if need is 0
+				need is -8;
+				value is value | (Byte);
+			;;
 		;;
 	[end: 0]
 }
@@ -309,7 +414,9 @@ struct.MdH264Pic
 
 phi.MdH264:Library
 {
-	ptr<u8> renorm: 0;          # renorm:r, for a range r below 256: the shift that brings it to 256 or more
+	u8 renorm[256];             # renorm:r, for a range r below 256: the shift that brings it to 256 or more
+	u8 next_mps[128];           # a context after its more probable bin, and after the other
+	u8 next_lps[128];
 	str error: [96];
 
 	# slice types
@@ -326,16 +433,80 @@ phi.MdH264:Library
 	const int K_T8: 64;         # transform_size_8x8_flag
 	const int K_DIRECT: 128;    # B_Skip or B_Direct_16x16
 	const int PICS: 24;         # picture slots
+	const int HANDS: 4;         # how many jobs run_jobs is asked to run
+
+	# One of the jobs run_jobs is asked to run. A program with threads gives a decoder's run_jobs a method that runs
+	# MdH264.Job: d i for each i below n, at once, and comes back when they're all done (PHI Media's Pool does). Then one
+	# of them reads a picture while the others make the one before it, row by row.
+	[Job: ptr<u8> of: 0; int i: 0;]
+		ptr<MdH264> d: of as ptr<MdH264>;
+		if i is 0 and d.reading
+			call d.Units: d.in_data d.in_n;
+		;;
+		while (Help: d i)
+		;;
+	[end]
+
+	# a row of the picture being made, made or filtered: false when they all are
+	[Help: ptr<MdH264> d: 0; int who: 0; : bln]
+		int row: -1;
+		bln filter: false;
+		ptr<MdH264Work> k: 0;
+		locked d.hands
+			if d.finished return false;
+			k is d.making;
+			int f: d.next_filter;
+			if f < k.mb_h
+				volatile ptr<int> made: k.made;
+				# (the row under it is predicted from this one as it was made)
+				if made:(f * 16) is k.mb_w and (f + 1 is k.mb_h or made:((f + 1) * 16) is k.mb_w)
+					row is f;
+					filter is true;
+					d.next_filter is f + 1;
+				;;
+			;;
+			if row < 0 and d.next_row < k.mb_h
+				row is d.next_row;
+				d.next_row is row + 1;
+			;;
+		;;
+		if row < 0
+			# (what's left waits for what others are at)
+			if d.idle is not 0
+				while int i: 0; i < 8 and not d.finished; i++;
+					call d.idle: 0;
+				;;
+			;;
+			return true;
+		;;
+		if not filter
+			call MdH264Rec.Row: d.makers:who k row;
+			return true;
+		;;
+		call MdH264Loop.Row: k row;
+		locked d.hands
+			d.filtered_n++;
+			if d.filtered_n is k.mb_h
+				d.finished is true;
+			;;
+		;;
+	[end: true]
 
 	[Tables]
-		if renorm is not 0 return;
-		renorm is new u8[512];
-		while int r: 0; r < 512; r++;
+		if renorm:1 is not 0 return;
+		while int s: 0; s < 128; s++;
+			next_mps:s is ((MdH264Tables.trans:((s >> 1) * 2 + 1) << 1) | (s & 1)) as u8;
+			int mps: s & 1;
+			if s < 2
+				mps is 1 - mps;
+			;;
+			next_lps:s is ((MdH264Tables.trans:((s >> 1) * 2) << 1) | mps) as u8;
+		;;
+		# (the first one last: it says they're all here)
+		while int r: 255; r > 0; r--;
 			int s: 0;
-			if r > 0
-				while (r << s) < 256
-					s++;
-				;;
+			while (r << s) < 256
+				s++;
 			;;
 			renorm:r is s as u8;
 		;;
@@ -357,6 +528,8 @@ phi.MdH264:Library
 		call Mem.Fill: d.pps_mem 0 (256 * sizeof MdH264Pps) as u32;
 		d.limit is 8192 * 4352;
 		d.max_long is -1;
+		d.finished is true;
+		d.made_slot is -1;
 	[end: d]
 
 	[Free: ptr<MdH264> d: 0;]
@@ -466,7 +639,7 @@ struct.MdH264
 	int top_poc;
 	int bot_poc;
 	# what each macroblock of the picture was
-	ptr<int> mb_slice;
+	ptr<int> mb_slice;          # (these, up to nzf, are the work's: see h264data.phi)
 	ptr<u8> mb_kind;
 	ptr<u8> mb_cbp;             # coded_block_pattern: luma 0-3, chroma 4-5 (I_PCM's: 0x2F)
 	ptr<u8> mb_qp;
@@ -477,8 +650,6 @@ struct.MdH264
 	ptr<u8> mvd;                # |mvd| by list, 4x4 block and component (at most 127)
 	ptr<u8> tcnt;               # CAVLC: TotalCoeff by 4x4 block: luma (raster) 0-15, Cb 16-19, Cr 20-23
 	bln cavlc;                  # this slice is CAVLC's (the PPS's entropy_coding_mode_flag is 0)
-	ptr<int> sl_info;           # by slice: deblock idc, alpha, beta offsets, chroma QP offsets
-	int sl_cap;
 	int slice_num;
 	# the dequantizing numbers for this picture: LevelScale4x4 by list (Y, Cb, Cr intra; Y, Cb, Cr
 	# inter), qP % 6 and position; LevelScale8x8 by list (intra, inter)
@@ -506,26 +677,46 @@ struct.MdH264
 	u32 bits;                   # nzf of this one, as it's read
 	# the motion of this macroblock and its neighbors: (x, y) from (-1, -1) to (4, 3) at
 	# (y + 1) * 8 + x + 1, by list: ref_idx (-2 unavailable, -1 not used), motion vectors, |mvd|
-	int refc[80];
-	int mvc[160];
-	int mvdc[160];
-	int dirc[40];               # predicted directly
+	i8 refc[80];
+	i16 mvc[160];
+	u8 mvdc[160];
+	u8 dirc[40];                # predicted directly
+	int ids[66];                # by list, the pictures ref_idx -1 to 31 name (their ids; -1 for none)
 	# its residual: luma by 4x4 block (16 each) or 8x8 block (64 each), Cb, Cr by 4x4 block
-	int coef[384];
-	u32 coded;                    # blocks with coefficients: luma 4x4 0-15, Cb 16-19, Cr 20-23
-	int dcy[16];
-	int dcc[8];
-	# for making it
-	u8 pred0[256];
-	u8 pred1[256];
-	u8 cpred0[128];
-	u8 cpred1[128];
+	i16 dcy[16];                # DC levels, as they're read; then what they come to, by 4x4 block (raster)
+	i16 dcc[8];
+	u32 coded;                  # blocks with something to add: luma 4x4 (raster) 0-15, Cb 16-19, Cr 20-23
+	# what's read of pictures: of the one being read, and of the one before it, being made (with threads: see Job)
+	MdH264Work works[2];
+	ptr<MdH264Work> work;
+	ptr<ptr<MdH264Maker>> makers;
+	ptr<MdH264Work> making;     # (0: nothing is)
+	int made_slot;              # its picture's slot, or -1
+	lock hands;
+	volatile bln finished;
+	int next_row;               # the next to be made, and to be filtered
+	int next_filter;
+	int filtered_n;             # rows that all's been done to
+	bln reading;                # job 0's to read what's at in_data
+	ptr<u8> in_data;
+	u32 in_n;
+	int held_q[24];             # pictures ready to be shown once they're made
+	int held_n;
+	method<int> idle;           # (the program's, if it gives one: called while a thread waits for others)
+	method<ptr<u8> int> run_jobs;
 
 	[Release]
 		while int i: 0; i < MdH264.PICS; i++;
 			call FreePic: (addr pics) + i * sizeof MdH264Pic;
 		;;
 		call FreeMbs;
+		if makers is not 0
+			while int i: 0; i < MdH264.HANDS; i++;
+				free makers:i;
+			;;
+			free makers;
+			makers is 0;
+		;;
 		if gray is not 0
 			free gray;
 			gray is 0;
@@ -550,31 +741,23 @@ struct.MdH264
 
 	# (each by itself: after an allocation that failed partway, some are 0 and some aren't)
 	[FreeMbs]
-		free mb_slice;
-		free mb_kind;
+		call works:0.Release;
+		call works:1.Release;
 		free mb_cbp;
-		free mb_qp;
 		free mb_cmode;
 		free mb_direct;
-		free ipm;
-		free nzf;
 		free mvd;
 		free tcnt;
 		mb_slice is 0;
 		mb_kind is 0;
-		mb_cbp is 0;
 		mb_qp is 0;
-		mb_cmode is 0;
-		mb_direct is 0;
 		ipm is 0;
 		nzf is 0;
+		mb_cbp is 0;
+		mb_cmode is 0;
+		mb_direct is 0;
 		mvd is 0;
 		tcnt is 0;
-		if sl_info is not 0
-			free sl_info;
-			sl_info is 0;
-			sl_cap is 0;
-		;;
 	[end]
 
 	[Pic: int slot: 0; : ptr<MdH264Pic>]
@@ -623,16 +806,67 @@ struct.MdH264
 		;;
 	[end: not failed]
 
-	# a sample (an access unit): the pictures it makes ready to show, or -1
+	# a sample (an access unit): the pictures it makes ready to show, or -1. With threads the picture before is made
+	# while this one's read, so a picture's ready one Decode later than it would be.
 	[Decode: ptr<u8> data: 0; u32 n: 0; i64 us: 0;]
-		# (the pictures taken last time may be used again now)
+		call Returned;
+		cur_us is us;
+		if failed
+			ready_n is 0;
+			return -1;
+		;;
+		if making is not 0 and run_jobs is not 0
+			in_data is data;
+			in_n is n;
+			reading is true;
+			call run_jobs: self as ptr<u8> MdH264.HANDS;
+			reading is false;
+			call Done;
+		;;
+		else
+			call Settle;
+			call Units: data n;
+		;;
+		call FinishPic;
+		if failed
+			call Settle;
+		;;
+		call Unmade;
+		if failed return -1;
+	[end: ready_n]
+
+	# the pictures taken last time may be used again now, and what was being made then can be shown after this
+	[Returned]
 		while int i: 0; i < MdH264.PICS; i++;
 			ptr<MdH264Pic> p: (Pic: i);
 			p.ready is false;
 		;;
-		ready_n is 0;
-		cur_us is us;
-		if failed return -1;
+		ready_n is held_n;
+		while int i: 0; i < held_n; i++;
+			ready_q:i is held_q:i;
+			ptr<MdH264Pic> p: (Pic: held_q:i);
+			p.ready is true;
+		;;
+		held_n is 0;
+	[end]
+
+	# of the pictures ready to be shown, those from the one that isn't made on wait for the next Decode
+	[Unmade]
+		if making is 0 return;
+		while int i: 0; i < ready_n; i++;
+			if ready_q:i is made_slot
+				while int j: i; j < ready_n; j++;
+					held_q:held_n is ready_q:j;
+					held_n++;
+				;;
+				ready_n is i;
+				return;
+			;;
+		;;
+	[end]
+
+	# a sample's NAL units read
+	[Units: ptr<u8> data: 0; u32 n: 0;]
 		if nal_len > 0
 			u32 pos: 0;
 			while pos + nal_len as u32 <= n
@@ -672,9 +906,7 @@ struct.MdH264
 				call Nal: data + start as u32 (n - start as u32) as int;
 			;;
 		;;
-		call FinishPic;
-		if failed return -1;
-	[end: ready_n]
+	[end]
 
 	# the next picture to show: true, with out_y, out_u, out_v and out_us set
 	[Take: : bln]
@@ -700,12 +932,9 @@ struct.MdH264
 
 	# the end of the stream: every picture waiting is ready
 	[Flush: : int]
-		ready_n is 0;
-		while int i: 0; i < MdH264.PICS; i++;
-			ptr<MdH264Pic> p: (Pic: i);
-			p.ready is false;
-		;;
+		call Returned;
 		call FinishPic;
+		call Settle;
 		while (Bump)
 		;;
 	[end: ready_n]
@@ -715,6 +944,8 @@ struct.MdH264
 	# picture is known, and the key frame decoding goes on from doesn't depend on it.
 	[Reset]
 		call FinishPic;
+		call Settle;
+		held_n is 0;
 		failed is false;
 		while int i: 0; i < MdH264.PICS; i++;
 			ptr<MdH264Pic> p: (Pic: i);
@@ -1422,6 +1653,10 @@ struct.MdH264
 			dpb_size is 1;
 		;;
 		reorder is dpb_size;
+		if s.poc_type is 2
+			# (they're shown as they come)
+			reorder is 0;
+		;;
 		if s.reorder >= 0 and s.reorder < reorder
 			reorder is s.reorder;
 		;;
@@ -1482,15 +1717,19 @@ struct.MdH264
 		p.gone is false;
 		p.us is cur_us;
 		cur is p;
-		while int i: 0; i < mbs; i++;
-			mb_slice:i is -1;
-		;;
+		call work.Begin: p;
+		mb_slice is work.mb_slice;
+		mb_kind is work.mb_kind;
+		mb_qp is work.mb_qp;
+		ipm is work.ipm;
+		nzf is work.nzf;
 		slice_num is -1;
 		call Scaling;
 	[end: true]
 
 	# memory for pictures of the sequence's size
 	[Allocate: : bln]
+		call Settle;
 		u32 pixels: (sps.mb_w * sps.mb_h) as u32 * 256;
 		if pixels > limit or sps.mb_w > 1024 or sps.mb_h > 1024
 			call Fail: 'an H.264 picture too big';
@@ -1510,21 +1749,29 @@ struct.MdH264
 		ys is mb_w * 16;
 		uvs is mb_w * 8;
 		ph is mb_h * 16;
-		mb_slice is new int[mbs];
-		mb_kind is new u8[mbs];
 		mb_cbp is new u8[mbs];
-		mb_qp is new u8[mbs];
 		mb_cmode is new u8[mbs];
 		mb_direct is new u8[mbs];
-		ipm is new i8[mbs * 16];
-		nzf is new u32[mbs];
 		mvd is new u8[mbs * 64];
 		tcnt is new u8[mbs * 24];
-		sl_cap is 64;
-		sl_info is new int[sl_cap * 5];
+		bln roomy: (works:0.Room: mb_w mb_h run_jobs is 0) and (run_jobs is 0 or (works:1.Room: mb_w mb_h false));
+		if makers is 0
+			makers is new ptr<MdH264Maker>[MdH264.HANDS];
+		;;
+		if makers is not 0
+			while int i: 0; i < MdH264.HANDS and (i is 0 or run_jobs is not 0); i++;
+				if makers:i is 0
+					makers:i is new MdH264Maker;
+				;;
+				if makers:i is 0
+					roomy is false;
+				;;
+			;;
+		;;
+		work is addr works:0;
 		# (and with no memory, no size: a seek's Reset clears the failure, and with mb_w and mb_h
 		# as the picture's, the next StartPic saw no change and wrote through these, 0)
-		if mb_slice is 0 or mb_kind is 0 or mb_cbp is 0 or mb_qp is 0 or mb_cmode is 0 or mb_direct is 0 or ipm is 0 or nzf is 0 or mvd is 0 or tcnt is 0 or sl_info is 0
+		if not roomy or makers is 0 or mb_cbp is 0 or mb_cmode is 0 or mb_direct is 0 or mvd is 0 or tcnt is 0
 			call FreeMbs;
 			mb_w is 0;
 			mb_h is 0;
@@ -1534,7 +1781,7 @@ struct.MdH264
 		if gray is not 0
 			free gray;
 		;;
-		gray is new u8[ys * ph];
+		gray is new u8[ys * ph + 32];
 		if gray is 0
 			call FreeMbs;
 			mb_w is 0;
@@ -1542,13 +1789,14 @@ struct.MdH264
 			call Fail: 'out of memory';
 			return false;
 		;;
-		call Mem.Fill: gray 128 (ys * ph) as u32;
+		call Mem.Fill: gray 128 (ys * ph + 32) as u32;
 	[end: true]
 
 	[AllocPic: ptr<MdH264Pic> p: 0; : bln]
-		p.y is new u8[ys * ph];
-		p.u is new u8[uvs * (ph >> 1)];
-		p.v is new u8[uvs * (ph >> 1)];
+		# (h264vec.phi reads a little past a block)
+		p.y is new u8[ys * ph + 32];
+		p.u is new u8[uvs * (ph >> 1) + 32];
+		p.v is new u8[uvs * (ph >> 1) + 32];
 		p.mv0 is new i16[mbs * 32];
 		p.mv1 is new i16[mbs * 32];
 		p.ref0 is new i8[mbs * 4];
@@ -1562,19 +1810,34 @@ struct.MdH264
 		;;
 	[end: true]
 
+	# whether a picture being made is slot i's, or predicted from it
+	[Needed: int i: 0; : bln]
+		if making is 0 return false;
+	[end: ((making.needs >> i) & 1) is not 0]
+
 	# a slot that's free: not a reference, not waiting, not given to be shown
 	[FreeSlot]
 		while int i: 0; i < MdH264.PICS; i++;
 			ptr<MdH264Pic> p: (Pic: i);
-			if p.refer is 0 and not p.waiting and not p.ready and not p.busy
+			if p.refer is 0 and not p.waiting and not p.ready and not p.busy and not (Needed: i)
 				return i;
 			;;
 		;;
-		# (a stream that holds more than it says: the oldest waiting picture is shown early)
-		if (Bump)
+		# (what's being made, done with; and a stream that holds more than it says: the oldest waiting picture is shown
+		# early)
+		while int try: 0; try < 2; try++;
+			if try is 0
+				if making is 0
+					continue;
+				;;
+				call Settle;
+			;;
+			elif not (Bump)
+				break;
+			;;
 			while int i: 0; i < MdH264.PICS; i++;
 				ptr<MdH264Pic> p: (Pic: i);
-				if p.refer is 0 and not p.waiting and not p.ready and not p.busy
+				if p.refer is 0 and not p.waiting and not p.ready and not p.busy and not (Needed: i)
 					return i;
 				;;
 			;;
@@ -1992,8 +2255,8 @@ struct.MdH264
 	# the picture is made: filtered, marked, and in line to be shown
 	[FinishPic]
 		if cur is 0 return;
-		call MdH264Loop.Picture: self;
 		ptr<MdH264Pic> p: cur;
+		mmco5 is false;
 		if nal_ref is not 0
 			call Mark;
 		;;
@@ -2011,14 +2274,72 @@ struct.MdH264
 			while (Bump)
 			;;
 			p.poc is 0;
+			p.frame_num is 0;
 		;;
 		p.busy is false;
 		p.waiting is true;
 		cur is 0;
+		call Pass: p;
 		# shown in POC order: as many wait as the stream allows
 		while (Waiting) > reorder or (Held) > dpb_size
 			if not (Bump) break;
 		;;
+	[end]
+
+	# the picture's read: filtered now, or next to be made
+	[Pass: ptr<MdH264Pic> p: 0;]
+		ptr<MdH264Work> k: work;
+		if k.one_only
+			while int i: 0; i <= mb_h; i++;
+				k.filtered:(i * 16) is 0;
+			;;
+			while int i: 0; i < mb_h; i++;
+				call MdH264Loop.Row: k i;
+			;;
+			return;
+		;;
+		# (two in one sample: the one before has to be done first)
+		call Settle;
+		while int i: 0; i <= mb_h; i++;
+			k.made:(i * 16) is 0;
+			k.filtered:(i * 16) is 0;
+		;;
+		k.idle is idle;
+		while int i: 0; i < MdH264.PICS; i++;
+			if (Pic: i) is p
+				made_slot is i;
+				k.needs is k.needs | (1 << i);
+			;;
+		;;
+		work is addr works:0;
+		if k is work
+			work is addr works:1;
+		;;
+		locked hands
+			next_row is 0;
+			next_filter is 0;
+			filtered_n is 0;
+			finished is false;
+			making is k;
+		;;
+	[end]
+
+	# what's being made, done with: by this thread, and any others that are about
+	[Settle]
+		if making is 0 return;
+		if reading or run_jobs is 0
+			while (MdH264.Help: self 0)
+			;;
+		;;
+		else
+			call run_jobs: self as ptr<u8> MdH264.HANDS;
+		;;
+		call Done;
+	[end]
+
+	[Done]
+		making is 0;
+		made_slot is -1;
 	[end]
 
 	[Waiting: : int]
@@ -2035,7 +2356,7 @@ struct.MdH264
 		int n: 0;
 		while int i: 0; i < MdH264.PICS; i++;
 			ptr<MdH264Pic> p: (Pic: i);
-			if p.waiting or (p.refer is not 0 and not p.gone)
+			if p.waiting or p.refer is not 0
 				n++;
 			;;
 		;;
@@ -2205,22 +2526,21 @@ struct.MdH264
 
 	[SliceData]
 		slice_num++;
-		if slice_num >= sl_cap
-			ptr<int> more: new int[sl_cap * 2 * 5];
-			if more is 0 return;
-			call Mem.Copy: more as ptr<u8> sl_info as ptr<u8> (sl_cap * 5 * 4) as u32;
-			free sl_info;
-			sl_info is more;
-			sl_cap is sl_cap * 2;
+		ptr<MdH264Slice> set: (work.Slice: slice_num);
+		if set is 0
+			slice_num--;
+			return;
 		;;
-		sl_info:(slice_num * 5) is deblock_idc;
-		sl_info:(slice_num * 5 + 1) is alpha_off;
-		sl_info:(slice_num * 5 + 2) is beta_off;
-		sl_info:(slice_num * 5 + 3) is pps.cqp0;
-		sl_info:(slice_num * 5 + 4) is pps.cqp1;
 		if slice_type is not MdH264.I
 			call Lists;
 			call Scales;
+		;;
+		call Settings: set;
+		ids:0 is -1;
+		ids:33 is -1;
+		while int i: 0; i < 32; i++;
+			ids:(i + 1) is (RefId: addr list0 i);
+			ids:(34 + i) is (RefId: addr list1 i);
 		;;
 		qp is slice_qp;
 		last_dqp is 0;
@@ -2263,12 +2583,64 @@ struct.MdH264
 				call SkipMb;
 			;;
 			elif not (Macroblock)
-				# (a broken macroblock: the rest of the slice is lost)
+				# (a broken macroblock: it and the rest of the slice are lost)
+				mb_slice:mba is -1;
 				return;
 			;;
 			if c.pos > c.n + 4 return;
 			if (c.Terminate) is 1 return;
 			mba++;
+		;;
+	[end]
+
+	# what making this slice's macroblocks needs to know of it
+	[Settings: ptr<MdH264Slice> set: 0;]
+		set.deblock is deblock_idc;
+		set.alpha_off is alpha_off;
+		set.beta_off is beta_off;
+		set.cqp0 is pps.cqp0;
+		set.cqp1 is pps.cqp1;
+		set.wmode is 0;
+		if slice_type is MdH264.I return;
+		set.wmode is wmode;
+		set.lwd_y is lwd_y;
+		set.lwd_c is lwd_c;
+		unsafe
+			if wmode is 1
+				while int i: 0; i < 64; i++;
+					set.wy:i is wy:i as i16;
+					set.oy:i is oy:i as i16;
+					set.wc:(i * 2) is wc:(i * 2) as i16;
+					set.wc:(i * 2 + 1) is wc:(i * 2 + 1) as i16;
+					set.oc:(i * 2) is oc:(i * 2) as i16;
+					set.oc:(i * 2 + 1) is oc:(i * 2 + 1) as i16;
+				;;
+			;;
+			if wmode is 2
+				while int i: 0; i < nref0 and i < 32; i++;
+					while int j: 0; j < nref1 and j < 32; j++;
+						set.iw:(i * 32 + j) is iw:(i * 32 + j) as i16;
+					;;
+				;;
+			;;
+		;;
+		while int i: 0; i < 64; i++;
+			int slot: list0:(i & 31);
+			if i >= 32
+				slot is list1:(i & 31);
+			;;
+			set.ry:i is gray;
+			set.ru:i is gray;
+			set.rv:i is gray;
+			if slot >= 0
+				ptr<MdH264Pic> p: (Pic: slot);
+				if not p.gone and p.y is not 0
+					set.ry:i is p.y;
+					set.ru:i is p.u;
+					set.rv:i is p.v;
+					work.needs is work.needs | (1 << slot);
+				;;
+			;;
 		;;
 	[end]
 
@@ -2340,7 +2712,7 @@ struct.MdH264
 		;;
 		mb_kind:mba is kind as u8;
 		call Common;
-		call Inter;
+		call Make;
 	[end]
 
 	# what every macroblock stores
@@ -2350,8 +2722,10 @@ struct.MdH264
 		nzf:mba is bits;
 		if not intra
 			mb_cmode:mba is 0;
-			while int i: 0; i < 16; i++;
-				ipm:(mba * 16 + i) is -1;
+			unsafe
+				ptr<u64> q: (ipm + mba * 16) as ptr<u64>;
+				q:0 is 0xFFFFFFFFFFFFFFFF;
+				q:1 is 0xFFFFFFFFFFFFFFFF;
 			;;
 		;;
 		call StoreMotion;
@@ -2507,15 +2881,23 @@ struct.MdH264
 	[end]
 
 	[ClearMotion]
-		while int i: 0; i < 80; i++;
-			refc:i is -1;
-		;;
-		while int i: 0; i < 160; i++;
-			mvc:i is 0;
-			mvdc:i is 0;
-		;;
-		while int i: 0; i < 40; i++;
-			dirc:i is 0;
+		unsafe
+			ptr<u64> q: (addr refc) as ptr<u64>;
+			while int i: 0; i < 10; i++;
+				q:i is 0xFFFFFFFFFFFFFFFF;
+			;;
+			q is (addr mvc) as ptr<u64>;
+			while int i: 0; i < 40; i++;
+				q:i is 0;
+			;;
+			q is (addr mvdc) as ptr<u64>;
+			while int i: 0; i < 20; i++;
+				q:i is 0;
+			;;
+			q is (addr dirc) as ptr<u64>;
+			while int i: 0; i < 5; i++;
+				q:i is 0;
+			;;
 		;;
 	[end]
 
@@ -2625,7 +3007,21 @@ struct.MdH264
 			last_dqp is 0;
 		;;
 		call Common;
-		call MdH264Rec.IntraMb: self i16mode cm;
+		int how: (i16mode << 4) | (cm << 6);
+		if (IntraOk: mb_a)
+			how is how | 1;
+		;;
+		if (IntraOk: mb_b)
+			how is how | 2;
+		;;
+		if (IntraOk: mb_c)
+			how is how | 4;
+		;;
+		if (IntraOk: mb_d)
+			how is how | 8;
+		;;
+		work.mb_how:mba is how as u8;
+		call Make;
 	[end: true]
 
 	# prev_intra4x4_pred_mode_flag (or 8x8's), and rem_intra4x4_pred_mode
@@ -2763,40 +3159,105 @@ struct.MdH264
 	# the caches from the neighbors (the inside unavailable until it's decoded)
 	[FillCache]
 		unsafe
-			while int i: 0; i < 80; i++;
-				refc:i is -2;
+			bln both: (slice_type is MdH264.B);
+			ptr<u64> q: (addr refc) as ptr<u64>;
+			while int i: 0; i < 5; i++;
+				q:i is 0xFEFEFEFEFEFEFEFE;
 			;;
-			# (zeros, four bytes at a time: this is every macroblock's, and a byte at a time it showed)
-			while int i: 0; i < 160; i++;
-				mvc:i is 0;
-				mvdc:i is 0;
+			# (a P slice's macroblocks don't use list 1, nor does anything look at what its motion would be)
+			u64 other: 0xFFFFFFFFFFFFFFFF;
+			int lists: 1;
+			if both
+				other is 0xFEFEFEFEFEFEFEFE;
+				lists is 2;
 			;;
-			while int i: 0; i < 40; i++;
-				dirc:i is 0;
+			while int i: 5; i < 10; i++;
+				q:i is other;
+			;;
+			q is (addr mvc) as ptr<u64>;
+			while int i: 0; i < lists * 20; i++;
+				q:i is 0;
+			;;
+			q is (addr mvdc) as ptr<u64>;
+			while int i: 0; i < lists * 10; i++;
+				q:i is 0;
+			;;
+			q is (addr dirc) as ptr<u64>;
+			while int i: 0; i < 5; i++;
+				q:i is 0;
 			;;
 			ptr<MdH264Pic> p: cur;
-			while int l: 0; l < 2; l++;
+			while int l: 0; l < lists; l++;
 				ptr<i8> refs: p.ref0;
-				ptr<i16> mvs: p.mv0;
+				ptr<int> mvs: p.mv0 as ptr<int>;
 				if l is 1
 					refs is p.ref1;
-					mvs is p.mv1;
+					mvs is p.mv1 as ptr<int>;
 				;;
+				ptr<i8> rc: (addr refc) as ptr<i8> + l * 40;
+				ptr<int> vc: (addr mvc) as ptr<int> + l * 160;
+				ptr<u16> dc: (addr mvdc) as ptr<u16> + l * 80;
 				if mb_b >= 0
-					while int x: 0; x < 4; x++;
-						call FromNeighbor: l refs mvs mb_b x 3 x (0 - 1);
-					;;
+					# (the bottom row of the one above, at 1 to 4 of the cache)
+					int r0: refs:(mb_b * 4 + 2);
+					int r1: refs:(mb_b * 4 + 3);
+					rc:1 is r0 as i8;
+					rc:2 is r0 as i8;
+					rc:3 is r1 as i8;
+					rc:4 is r1 as i8;
+					ptr<int> v: mvs + (mb_b * 16 + 12) * 4;
+					vc:1 is v:0;
+					vc:2 is v:1;
+					vc:3 is v:2;
+					vc:4 is v:3;
+					ptr<u16> m: (mvd + (mb_b * 2 + l) * 32 + 24) as ptr<u16>;
+					dc:1 is m:0;
+					dc:2 is m:1;
+					dc:3 is m:2;
+					dc:4 is m:3;
 				;;
 				if mb_a >= 0
-					while int y: 0; y < 4; y++;
-						call FromNeighbor: l refs mvs mb_a 3 y (0 - 1) y;
-					;;
+					# (the right column of the one on the left, at 8, 16, 24 and 32)
+					int r0: refs:(mb_a * 4 + 1);
+					int r1: refs:(mb_a * 4 + 3);
+					rc:8 is r0 as i8;
+					rc:16 is r0 as i8;
+					rc:24 is r1 as i8;
+					rc:32 is r1 as i8;
+					ptr<int> v: mvs + (mb_a * 16 + 3) * 4;
+					vc:8 is v:0;
+					vc:16 is v:4;
+					vc:24 is v:8;
+					vc:32 is v:12;
+					ptr<u16> m: (mvd + (mb_a * 2 + l) * 32 + 6) as ptr<u16>;
+					dc:8 is m:0;
+					dc:16 is m:4;
+					dc:24 is m:8;
+					dc:32 is m:12;
 				;;
 				if mb_c >= 0
-					call FromNeighbor: l refs mvs mb_c 0 3 4 (0 - 1);
+					rc:5 is refs:(mb_c * 4 + 2);
+					vc:5 is mvs:(mb_c * 16 + 12);
 				;;
 				if mb_d >= 0
-					call FromNeighbor: l refs mvs mb_d 3 3 (0 - 1) (0 - 1);
+					rc:0 is refs:(mb_d * 4 + 3);
+					vc:0 is mvs:(mb_d * 16 + 15);
+				;;
+			;;
+			if both
+				if mb_b >= 0
+					int f: mb_direct:mb_b;
+					dirc:1 is ((f >> 2) & 1) as u8;
+					dirc:2 is dirc:1;
+					dirc:3 is ((f >> 3) & 1) as u8;
+					dirc:4 is dirc:3;
+				;;
+				if mb_a >= 0
+					int f: mb_direct:mb_a;
+					dirc:8 is ((f >> 1) & 1) as u8;
+					dirc:16 is dirc:8;
+					dirc:24 is ((f >> 3) & 1) as u8;
+					dirc:32 is dirc:24;
 				;;
 			;;
 			# (an 8x8 block's top-left 4x4 is there only once the 8x8 block is: (2, 0) and (2, 2)
@@ -2804,40 +3265,32 @@ struct.MdH264
 		;;
 	[end]
 
-	[FromNeighbor: int l: 0; ptr<i8> refs: 0; ptr<i16> mvs: 0; int n: 0; int bx: 0; int by: 0; int cx: 0; int cy: 0;]
-		unsafe
-			int ci: (CI: cx cy);
-			int k: l * 40 + ci;
-			refc:k is refs:(n * 4 + (by >> 1) * 2 + (bx >> 1));
-			int blk: n * 16 + by * 4 + bx;
-			mvc:(k * 2) is mvs:(blk * 2);
-			mvc:(k * 2 + 1) is mvs:(blk * 2 + 1);
-			mvdc:(k * 2) is mvd:((n * 2 + l) * 32 + (by * 4 + bx) * 2);
-			mvdc:(k * 2 + 1) is mvd:((n * 2 + l) * 32 + (by * 4 + bx) * 2 + 1);
-			if ((mb_direct:n >> ((by >> 1) * 2 + (bx >> 1))) & 1) is not 0
-				dirc:ci is 1;
-			;;
-		;;
-	[end]
-
 	[SetRef: int l: 0; int x: 0; int y: 0; int bw: 4; int bh: 4; int r: 0;]
 		unsafe
+			ptr<i8> p: (addr refc) as ptr<i8> + l * 40 + (CI: x y);
 			while int j: 0; j < bh; j++;
 				while int i: 0; i < bw; i++;
-					refc:(l * 40 + (CI: x + i y + j)) is r;
+					p:i is r as i8;
 				;;
+				p is p + 8;
 			;;
 		;;
 	[end]
 
 	[SetMv: int l: 0; int x: 0; int y: 0; int bw: 4; int bh: 4; int vx: 0; int vy: 0;]
 		unsafe
+			int v: (vx & 0xFFFF) | (vy << 16);
+			ptr<int> p: (addr mvc) as ptr<int> + (l * 40 + (CI: x y)) * 4;
 			while int j: 0; j < bh; j++;
-				while int i: 0; i < bw; i++;
-					int k: l * 40 + (CI: x + i y + j);
-					mvc:(k * 2) is vx;
-					mvc:(k * 2 + 1) is vy;
+				p:0 is v;
+				if bw > 1
+					p:1 is v;
+					if bw is 4
+						p:2 is v;
+						p:3 is v;
+					;;
 				;;
+				p is p + 32;
 			;;
 		;;
 	[end]
@@ -2855,11 +3308,14 @@ struct.MdH264
 		if dy > 127
 			dy is 127;
 		;;
-		while int j: 0; j < bh; j++;
-			while int i: 0; i < bw; i++;
-				int k: l * 40 + (CI: x + i y + j);
-				mvdc:(k * 2) is dx;
-				mvdc:(k * 2 + 1) is dy;
+		unsafe
+			u16 v: (dx | (dy << 8)) as u16;
+			ptr<u16> p: (addr mvdc) as ptr<u16> + (l * 40 + (CI: x y)) * 2;
+			while int j: 0; j < bh; j++;
+				while int i: 0; i < bw; i++;
+					p:i is v;
+				;;
+				p is p + 16;
 			;;
 		;;
 	[end]
@@ -3064,7 +3520,7 @@ struct.MdH264
 			;;
 			mb_direct:mba is dmask as u8;
 			# (the top-left 4x4 of the 8x8 blocks on the right: not there until they're decoded)
-			while int l: 0; l < 2; l++;
+			while int l: 0; l < 2 and (l is 0 or b_slice); l++;
 				refc:(l * 40 + (CI: 2 0)) is -2;
 				refc:(l * 40 + (CI: 2 2)) is -2;
 			;;
@@ -3092,9 +3548,9 @@ struct.MdH264
 						;;
 					;;
 					refs:(l * 4 + k) is r;
-					refc:(l * 40 + (CI: x + 1 y)) is r;
-					refc:(l * 40 + (CI: x y + 1)) is r;
-					refc:(l * 40 + (CI: x + 1 y + 1)) is r;
+					refc:(l * 40 + (CI: x + 1 y)) is r as i8;
+					refc:(l * 40 + (CI: x y + 1)) is r as i8;
+					refc:(l * 40 + (CI: x + 1 y + 1)) is r as i8;
 				;;
 			;;
 			while int l: 0; l < lists; l++;
@@ -3234,19 +3690,6 @@ struct.MdH264
 					call SetMvd: l x y bw bh dx dy;
 				;;
 			;;
-			if not b_slice
-				while int i: 0; i < 40; i++;
-					refc:(40 + i) is -1;
-				;;
-			;;
-		;;
-		if not b_slice
-			# (list 1 isn't used in a P slice)
-			while int i: 0; i < 40; i++;
-				if refc:(40 + i) is -2
-					refc:(40 + i) is -1;
-				;;
-			;;
 		;;
 		mb_kind:mba is kind as u8;
 		cbp is (Cbp: false);
@@ -3277,7 +3720,7 @@ struct.MdH264
 			last_dqp is 0;
 		;;
 		call Common;
-		call Inter;
+		call Make;
 	[end: true]
 
 	# whether sub-macroblock k uses list l
@@ -3541,19 +3984,32 @@ struct.MdH264
 			if intra
 				p.intra:mba is 1;
 			;;
-			while int y: 0; y < 4; y++;
-				while int x: 0; x < 4; x++;
-					int k: (CI: x y);
-					int blk: (mba * 16 + y * 4 + x) * 2;
-					p.mv0:blk is mvc:(k * 2) as i16;
-					p.mv0:(blk + 1) is mvc:(k * 2 + 1) as i16;
-					p.mv1:blk is mvc:((40 + k) * 2) as i16;
-					p.mv1:(blk + 1) is mvc:((40 + k) * 2 + 1) as i16;
-					int m: (mba * 2) * 32 + (y * 4 + x) * 2;
-					mvd:m is mvdc:(k * 2) as u8;
-					mvd:(m + 1) is mvdc:(k * 2 + 1) as u8;
-					mvd:(m + 32) is mvdc:((40 + k) * 2) as u8;
-					mvd:(m + 33) is mvdc:((40 + k) * 2 + 1) as u8;
+			# (a row of four at a time; a P slice's list 1 has no motion, and nothing looks at what it would be)
+			int lists: 1;
+			if slice_type is MdH264.B
+				lists is 2;
+			;;
+			while int l: 0; l < lists; l++;
+				ptr<u64> to: (p.mv0 + mba * 64) as ptr<u64>;
+				if l is 1
+					to is (p.mv1 + mba * 64) as ptr<u64>;
+				;;
+				ptr<u8> from: (addr mvc) as ptr<u8> + l * 160 + 36;
+				while int y: 0; y < 4; y++;
+					ptr<u64> f: from as ptr<u64>;
+					to:0 is f:0;
+					to:1 is f:1;
+					to is to + 16;
+					from is from + 32;
+				;;
+				if not cavlc
+					to is (mvd + (mba * 2 + l) * 32) as ptr<u64>;
+					from is (addr mvdc) as ptr<u8> + l * 80 + 18;
+					while int y: 0; y < 4; y++;
+						ptr<u64> f: from as ptr<u64>;
+						to:y is f:0;
+						from is from + 16;
+					;;
 				;;
 			;;
 			while int b8: 0; b8 < 4; b8++;
@@ -3568,8 +4024,8 @@ struct.MdH264
 				;;
 				p.ref0:(mba * 4 + b8) is r0 as i8;
 				p.ref1:(mba * 4 + b8) is r1 as i8;
-				p.rid0:(mba * 4 + b8) is (RefId: addr list0 r0);
-				p.rid1:(mba * 4 + b8) is (RefId: addr list1 r1);
+				p.rid0:(mba * 4 + b8) is ids:(r0 + 1);
+				p.rid1:(mba * 4 + b8) is ids:(34 + r1);
 			;;
 		;;
 	[end]
@@ -3579,42 +4035,19 @@ struct.MdH264
 		if lst:r < 0 return -2;
 	[end: (Pic: lst:r).id]
 
-	# predicted from other pictures: by 16x16, 8x8 or 4x4, as far as the motion is the same
-	[Inter]
-		if (Same: 0 0 4 4)
-			call MdH264Rec.InterPart: self 0 0 4 4;
-		;;
-		else
-			while int k: 0; k < 4; k++;
-				int x: (k & 1) * 2;
-				int y: (k >> 1) * 2;
-				if (Same: x y 2 2)
-					call MdH264Rec.InterPart: self x y 2 2;
-				;;
-				else
-					call MdH264Rec.InterPart: self x y 1 1;
-					call MdH264Rec.InterPart: self x + 1 y 1 1;
-					call MdH264Rec.InterPart: self x y + 1 1 1;
-					call MdH264Rec.InterPart: self x + 1 y + 1 1 1;
-				;;
-			;;
-		;;
-		call MdH264Rec.Residual: self;
+	# the macroblock's all read: made now, or (with threads) when its picture's made
+	[Make]
+		work.mb_coded:mba is coded;
+		if not work.one_only return;
+		ptr<MdH264Maker> k: makers:0;
+		k.k is work;
+		k.p is cur;
+		k.ys is ys;
+		k.uvs is uvs;
+		k.mx is mx;
+		k.my is my;
+		call MdH264Rec.Mb: k mba;
 	[end]
-
-	[Same: int x: 0; int y: 0; int bw: 4; int bh: 4; : bln]
-		unsafe
-			int k0: (CI: x y);
-			while int j: 0; j < bh; j++;
-				while int i: 0; i < bw; i++;
-					int k: (CI: x + i y + j);
-					if refc:k is not refc:k0 or refc:(40 + k) is not refc:(40 + k0) return false;
-					if mvc:(k * 2) is not mvc:(k0 * 2) or mvc:(k * 2 + 1) is not mvc:(k0 * 2 + 1) return false;
-					if mvc:((40 + k) * 2) is not mvc:((40 + k0) * 2) or mvc:((40 + k) * 2 + 1) is not mvc:((40 + k0) * 2 + 1) return false;
-				;;
-			;;
-		;;
-	[end: true]
 
 	# ---- residual (7.3.5.3), CABAC ----
 
@@ -3623,13 +4056,7 @@ struct.MdH264
 			call MdH264Cavlc.Residual: self is16;
 			return;
 		;;
-		call Mem.Fill: (addr coef) as ptr<u8> 0 1536;
-		while int i: 0; i < 16; i++;
-			dcy:i is 0;
-		;;
-		while int i: 0; i < 8; i++;
-			dcc:i is 0;
-		;;
+		call work.Start: mba;
 		qpc0 is MdH264Tables.chroma_qp:(Math.Clamp: qp + pps.cqp0 0 51);
 		qpc1 is MdH264Tables.chroma_qp:(Math.Clamp: qp + pps.cqp1 0 51);
 		int ly: 3;
@@ -3639,17 +4066,34 @@ struct.MdH264
 		if is16
 			int inc: (CbfMb: mb_a 24) + 2 * (CbfMb: mb_b 24);
 			if (c.Bin: 85 + inc) is 1
+				call ClearDc;
 				call Block: 0 addr dcy 16 0 0;
 				bits is bits | (1 << 24);
+				call DcLuma;
 			;;
-			if (cbp & 15) is not 0
+			if (cbp & 15) is not 0 or (bits >> 24) is not 0
+				bln dc: ((bits >> 24) is not 0);
 				while int blk: 0; blk < 16; blk++;
 					int x: MdH264Rec.blk_x:blk;
 					int y: MdH264Rec.blk_y:blk;
 					int r: y * 4 + x;
-					if (c.Bin: 89 + (Cbf4: x y)) is 1
-						call Block: 1 (addr coef) + r * 64 15 ly qp;
-						bits is bits | (1 << r);
+					ptr<i16> to: 0;
+					if (cbp & 15) is not 0
+						if (c.Bin: 89 + (Cbf4: x y)) is 1
+							to is (work.Block: 16);
+							call Block: 1 to 15 ly qp;
+							bits is bits | (1 << r);
+							coded is coded | (1 << r);
+						;;
+					;;
+					if dc
+						if dcy:r is not 0
+							if to is 0
+								to is (work.Block: 16);
+								coded is coded | (1 << r);
+							;;
+							to:0 is dcy:r;
+						;;
 					;;
 				;;
 			;;
@@ -3663,8 +4107,9 @@ struct.MdH264
 				int y: MdH264Rec.blk_y:blk;
 				int r: y * 4 + x;
 				if (c.Bin: 93 + (Cbf4: x y)) is 1
-					call Block: 2 (addr coef) + r * 64 16 ly qp;
+					call Block: 2 (work.Block: 16) 16 ly qp;
 					bits is bits | (1 << r);
+					coded is coded | (1 << r);
 				;;
 			;;
 		;;
@@ -3675,27 +4120,33 @@ struct.MdH264
 			;;
 			while int b8: 0; b8 < 4; b8++;
 				if ((cbp >> b8) & 1) is not 0
-					call Block: 5 (addr coef) + b8 * 256 64 l8 qp;
+					call Block: 5 (work.Block: 64) 64 l8 qp;
 					bits is bits | (0x33 << ((b8 >> 1) * 8 + (b8 & 1) * 2));
+					coded is coded | (0x33 << ((b8 >> 1) * 8 + (b8 & 1) * 2));
 				;;
 			;;
 		;;
-		if (cbp >> 4) is not 0
-			while int ch: 0; ch < 2; ch++;
-				int inc: (CbfMb: mb_a 25 + ch) + 2 * (CbfMb: mb_b 25 + ch);
-				if (c.Bin: 97 + inc) is 1
-					call Block: 3 (addr dcc) + ch * 16 4 0 0;
-					bits is bits | (1 << (25 + ch));
-				;;
+		if (cbp >> 4) is 0 return;
+		while int i: 0; i < 8; i++;
+			dcc:i is 0;
+		;;
+		while int ch: 0; ch < 2; ch++;
+			int inc: (CbfMb: mb_a 25 + ch) + 2 * (CbfMb: mb_b 25 + ch);
+			if (c.Bin: 97 + inc) is 1
+				call Block: 3 (addr dcc) + ch * 8 4 0 0;
+				bits is bits | (1 << (25 + ch));
+				call DcChroma: ch ly + 1 + ch;
 			;;
 		;;
-		if (cbp >> 4) is 2
-			while int ch: 0; ch < 2; ch++;
-				int cq: qpc0;
-				if ch is 1
-					cq is qpc1;
-				;;
-				while int k: 0; k < 4; k++;
+		while int ch: 0; ch < 2; ch++;
+			int cq: qpc0;
+			if ch is 1
+				cq is qpc1;
+			;;
+			while int k: 0; k < 4; k++;
+				ptr<i16> to: 0;
+				int bit: 16 + ch * 4 + k;
+				if (cbp >> 4) is 2
 					int bx: k & 1;
 					int by: k >> 1;
 					int base: 16 + ch * 4;
@@ -3714,13 +4165,88 @@ struct.MdH264
 						b2 is (CbfMb: mb_b base + 2 + bx);
 					;;
 					if (c.Bin: 101 + a + 2 * b2) is 1
-						call Block: 4 (addr coef) + (256 + ch * 64 + k * 16) * 4 15 ly + 1 + ch cq;
-						bits is bits | (1 << (base + k));
+						to is (work.Block: 16);
+						call Block: 4 to 15 ly + 1 + ch cq;
+						bits is bits | (1 << bit);
+						coded is coded | (1 << bit);
 					;;
+				;;
+				if dcc:(ch * 4 + k) is not 0
+					if to is 0
+						to is (work.Block: 16);
+						coded is coded | (1 << bit);
+					;;
+					to:0 is dcc:(ch * 4 + k);
 				;;
 			;;
 		;;
-		coded is bits;
+	[end]
+
+	[ClearDc]
+		while int i: 0; i < 16; i++;
+			dcy:i is 0;
+		;;
+	[end]
+
+	# the DC coefficients of an Intra_16x16 macroblock's luma (8.5.10): dcy's levels (column by column) into what
+	# each 4x4 block's is (by raster)
+	[DcLuma]
+		int f[16];
+		unsafe
+			while int i: 0; i < 4; i++;
+				int c0: dcy:(i * 4);
+				int c1: dcy:(i * 4 + 1);
+				int c2: dcy:(i * 4 + 2);
+				int c3: dcy:(i * 4 + 3);
+				f:(i * 4) is c0 + c1 + c2 + c3;
+				f:(i * 4 + 1) is c0 + c1 - c2 - c3;
+				f:(i * 4 + 2) is c0 - c1 - c2 + c3;
+				f:(i * 4 + 3) is c0 - c1 + c2 - c3;
+			;;
+			int q6: qp / 6;
+			int ls: ls4:((qp % 6) * 16);
+			while int j: 0; j < 4; j++;
+				int c0: f:j;
+				int c1: f:(4 + j);
+				int c2: f:(8 + j);
+				int c3: f:(12 + j);
+				int g[4];
+				g:0 is c0 + c1 + c2 + c3;
+				g:1 is c0 + c1 - c2 - c3;
+				g:2 is c0 - c1 - c2 + c3;
+				g:3 is c0 - c1 + c2 - c3;
+				while int i: 0; i < 4; i++;
+					int v: 0;
+					if qp >= 36
+						v is (g:i * ls) << (q6 - 6);
+					;;
+					else
+						v is (g:i * ls + (1 << (5 - q6))) >> (6 - q6);
+					;;
+					dcy:(j * 4 + i) is v as i16;
+				;;
+			;;
+		;;
+	[end]
+
+	# and of chroma plane ch (8.5.11), whose scaling list is lst
+	[DcChroma: int ch: 0; int lst: 1;]
+		int q: qpc0;
+		if ch is 1
+			q is qpc1;
+		;;
+		unsafe
+			int c0: dcc:(ch * 4);
+			int c1: dcc:(ch * 4 + 1);
+			int c2: dcc:(ch * 4 + 2);
+			int c3: dcc:(ch * 4 + 3);
+			int ls: ls4:((lst * 6 + q % 6) * 16);
+			int q6: q / 6;
+			dcc:(ch * 4) is ((((c0 + c1 + c2 + c3) * ls) << q6) >> 5) as i16;
+			dcc:(ch * 4 + 1) is ((((c0 - c1 + c2 - c3) * ls) << q6) >> 5) as i16;
+			dcc:(ch * 4 + 2) is ((((c0 + c1 - c2 - c3) * ls) << q6) >> 5) as i16;
+			dcc:(ch * 4 + 3) is ((((c0 - c1 - c2 + c3) * ls) << q6) >> 5) as i16;
+		;;
 	[end]
 
 	# a neighbor macroblock's coded_block_flag bit (one that isn't there: 1 if this one is intra)
@@ -3752,7 +4278,7 @@ struct.MdH264
 
 	# a block's coefficients (9.3.2.7, 9.3.3.1.3) of category cat, count of them, into dst by raster
 	# position: dequantized by list lst at QP bq, except DC blocks (0, 3), which stay levels
-	[Block: int cat: 0; ptr<int> dst: 0; int count: 16; int lst: 0; int bq: 0;]
+	[Block: int cat: 0; ptr<i16> dst: 0; int count: 16; int lst: 0; int bq: 0;]
 		int sig: 105;
 		int last: 166;
 		int absb: 227;
@@ -3784,34 +4310,7 @@ struct.MdH264
 			;;
 		;;
 		int pos[64];
-		int n: 0;
-		bln done: false;
-		int i: 0;
-		while i < count - 1
-			int inc: i;
-			int linc: i;
-			if cat is 3
-				inc is (Math.Min: i 2);
-				linc is inc;
-			;;
-			elif cat is 5
-				inc is MdH264Tables.sig8:i;
-				linc is MdH264Tables.last8:i;
-			;;
-			if (c.Bin: sig + inc) is 1
-				pos:n is i;
-				n++;
-				if (c.Bin: last + linc) is 1
-					done is true;
-					break;
-				;;
-			;;
-			i++;
-		;;
-		if not done
-			pos:n is count - 1;
-			n++;
-		;;
+		int n: (c.Places: addr pos count sig last cat);
 		int gt1: 0;
 		int eq1: 0;
 		int c3: 0;
@@ -3860,27 +4359,27 @@ struct.MdH264
 				is 0 2
 					int r: MdH264Tables.zigzag4:ix;
 					if cat is 0
-						dst:r is lev;
+						dst:r is lev as i16;
 					;;
 					else
-						dst:r is (Dq4: lev lst q6 qm r bq);
+						dst:r is (Dq4: lev lst q6 qm r bq) as i16;
 					;;
 				;;
 				is 1 4
 					int r: MdH264Tables.zigzag4:(ix + 1);
-					dst:r is (Dq4: lev lst q6 qm r bq);
+					dst:r is (Dq4: lev lst q6 qm r bq) as i16;
 				;;
 				is 3
-					dst:ix is lev;
+					dst:ix is lev as i16;
 				;;
 				is 5
 					int r: MdH264Tables.zigzag8:ix;
 					int ls: ls8:((lst * 6 + qm) * 64 + r);
 					if bq >= 36
-						dst:r is (lev * ls) << (q6 - 6);
+						dst:r is ((lev * ls) << (q6 - 6)) as i16;
 					;;
 					else
-						dst:r is (lev * ls + (1 << (5 - q6))) >> (6 - q6);
+						dst:r is ((lev * ls + (1 << (5 - q6))) >> (6 - q6)) as i16;
 					;;
 				;;
 			;;

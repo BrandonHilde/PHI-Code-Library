@@ -1,26 +1,52 @@
-# H.264's deblocking filter (8.7), on a whole picture once its macroblocks are made: each
+# H.264's deblocking filter (8.7), on the rows of a picture once their macroblocks are made: each
 # macroblock's vertical edges, left to right, then its horizontal edges, top to bottom, luma and
 # chroma, with a strength (bS) for every 4 pixels of edge from how the blocks on each side were made.
 
 use user.math;
 use medialib.h264tables;
+use medialib.h264data;
 
 phi.MdH264Loop:Library
 {
-	[Picture: ptr<MdH264> d: 0;]
-		while int m: 0; m < d.mbs; m++;
+	# a row of macroblocks, once it and the one under it are made (that one's intra blocks are predicted from this one
+	# as it was made), behind the row over it: its bottom is this one's to change last
+	[Row: ptr<MdH264Work> d: 0; int row: 0;]
+		int n: d.mb_w;
+		volatile ptr<int> filtered: d.filtered;
+		int over: n;
+		if row > 0
+			over is filtered:((row - 1) * 16);
+		;;
+		while int x: 0; x < n; x++;
+			if over < n
+				int need: x + 2;
+				if need > n
+					need is n;
+				;;
+				int tries: 0;
+				while over < need
+					over is filtered:((row - 1) * 16);
+					tries++;
+					if tries > 200 and d.idle is not 0
+						call d.idle: 0;
+					;;
+				;;
+			;;
+			int m: row * n + x;
 			if d.mb_slice:m >= 0
 				call Mb: d m;
 			;;
+			filtered:(row * 16) is x + 1;
 		;;
 	[end]
 
-	[Mb: ptr<MdH264> d: 0; int m: 0;]
+	[Mb: ptr<MdH264Work> d: 0; int m: 0;]
 		int sl: d.mb_slice:m;
-		int idc: d.sl_info:(sl * 5);
+		ptr<MdH264Slice> s: d.slices:sl;
+		int idc: s.deblock;
 		if idc is 1 return;
-		int aoff: d.sl_info:(sl * 5 + 1);
-		int boff: d.sl_info:(sl * 5 + 2);
+		int aoff: s.alpha_off;
+		int boff: s.beta_off;
 		int mx: m % d.mb_w;
 		int my: m / d.mb_w;
 		bln t8: ((d.mb_kind:m & MdH264.K_T8) is not 0);
@@ -112,7 +138,7 @@ phi.MdH264Loop:Library
 					pq is pm;
 				;;
 				int qpav: (d.mb_qp:pq + d.mb_qp:m + 1) >> 1;
-				ptr<u8> py: d.cur.y + my * 16 * d.ys + mx * 16;
+				ptr<u8> py: d.pic.y + my * 16 * d.ys + mx * 16;
 				if dir is 0
 					call Edge: py + e * 4 1 d.ys addr bs qpav aoff boff false;
 				;;
@@ -121,7 +147,10 @@ phi.MdH264Loop:Library
 				;;
 				if (e & 1) is 0
 					while int ch: 0; ch < 2; ch++;
-						int off: d.sl_info:(sl * 5 + 3 + ch);
+						int off: s.cqp0;
+						if ch is 1
+							off is s.cqp1;
+						;;
 						int ip: d.mb_qp:pq + off;
 						if ip < 0
 							ip is 0;
@@ -139,9 +168,9 @@ phi.MdH264Loop:Library
 						int qcp: MdH264Tables.chroma_qp:ip;
 						int qcq: MdH264Tables.chroma_qp:iq;
 						int qc: (qcp + qcq + 1) >> 1;
-						ptr<u8> plane: d.cur.u;
+						ptr<u8> plane: d.pic.u;
 						if ch is 1
-							plane is d.cur.v;
+							plane is d.pic.v;
 						;;
 						ptr<u8> pc: plane + my * 8 * d.uvs + mx * 8;
 						if dir is 0
@@ -157,8 +186,8 @@ phi.MdH264Loop:Library
 	[end]
 
 	# whether every block of macroblock m is predicted from the same pictures by the same motion
-	[OneMotion: ptr<MdH264> d: 0; int m: 0; : bln]
-		ptr<MdH264Pic> p: d.cur;
+	[OneMotion: ptr<MdH264Work> d: 0; int m: 0; : bln]
+		ptr<MdH264Pic> p: d.pic;
 		int b8: m * 4;
 		int r0: p.ref0:b8;
 		int r1: p.ref1:b8;
@@ -182,7 +211,7 @@ phi.MdH264Loop:Library
 	[end: true]
 
 	# bS (8.7.2.1) between block (px, py) of macroblock pm and (qx, qy) of qm
-	[Strength: ptr<MdH264> d: 0; int pm: 0; int px: 0; int py: 0; int qm: 0; int qx: 0; int qy: 0; bln mb_edge: false;]
+	[Strength: ptr<MdH264Work> d: 0; int pm: 0; int px: 0; int py: 0; int qm: 0; int qx: 0; int qy: 0; bln mb_edge: false;]
 		bln pi: ((d.mb_kind:pm & MdH264.K_INTRA) is not 0);
 		bln qi: ((d.mb_kind:qm & MdH264.K_INTRA) is not 0);
 		if pi or qi
@@ -190,11 +219,21 @@ phi.MdH264Loop:Library
 			return 3;
 		;;
 		if ((d.nzf:pm >> (py * 4 + px)) & 1) is not 0 or ((d.nzf:qm >> (qy * 4 + qx)) & 1) is not 0 return 2;
-		ptr<MdH264Pic> p: d.cur;
+		ptr<MdH264Pic> p: d.pic;
 		int pb8: pm * 4 + (py >> 1) * 2 + (px >> 1);
 		int qb8: qm * 4 + (qy >> 1) * 2 + (qx >> 1);
 		int pblk: (pm * 16 + py * 4 + px) * 2;
 		int qblk: (qm * 16 + qy * 4 + qx) * 2;
+		# (the same pictures and the same motion: nearly always)
+		unsafe
+			if p.rid0:pb8 is p.rid0:qb8 and p.rid1:pb8 is p.rid1:qb8
+				ptr<int> v0: p.mv0 as ptr<int>;
+				ptr<int> v1: p.mv1 as ptr<int>;
+				if p.ref0:pb8 < 0 or v0:(pblk >> 1) is v0:(qblk >> 1)
+					if p.ref1:pb8 < 0 or v1:(pblk >> 1) is v1:(qblk >> 1) return 0;
+				;;
+			;;
+		;;
 		bln p0: (p.ref0:pb8 >= 0);
 		bln p1: (p.ref1:pb8 >= 0);
 		bln q0: (p.ref0:qb8 >= 0);
@@ -283,6 +322,25 @@ phi.MdH264Loop:Library
 		int per: 4;
 		if chroma
 			per is 2;
+		;;
+		if MdH264Fast.fast_ready and bs:0 < 4
+			# (4 is a whole edge's or none of it's)
+			i16 tcs[4];
+			unsafe
+				while int i: 0; i < 4; i++;
+					int b: bs:i;
+					tcs:i is -1;
+					if b > 0
+						tcs:i is MdH264Tables.tc0:(ia * 3 + b - 1) as i16;
+					;;
+				;;
+			;;
+			int stride: along;
+			if step is not 1
+				stride is step;
+			;;
+			call MdH264Fast.fast_weak: p stride step addr tcs alpha beta chroma;
+			return;
 		;;
 		int part: 0;
 		while part < 4

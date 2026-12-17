@@ -7,6 +7,7 @@
 use memory.mem;
 use user.math;
 use medialib.h264tables;
+use medialib.h264data;
 
 phi.MdH264Cavlc:Library
 {
@@ -27,7 +28,10 @@ phi.MdH264Cavlc:Library
 				if not (d.b.More) return;
 			;;
 			call Begin: d;
-			if not (d.Macroblock) return;
+			if not (d.Macroblock)
+				d.mb_slice:(d.mba) is -1;
+				return;
+			;;
 			if d.b.bad return;
 			d.mba++;
 			if not (d.b.More) return;
@@ -42,16 +46,11 @@ phi.MdH264Cavlc:Library
 		call Mem.Fill: d.tcnt + d.mba * 24 0 24;
 	[end]
 
-	# residual (7.3.5.3) by residual_block_cavlc: coefficients into d.coef (dequantized; DC levels
-	# into dcy, dcc), the blocks with any into d.bits and d.coded
+	# residual (7.3.5.3) by residual_block_cavlc: coefficients into the work's room
+	# (dequantized, the DC ones transformed), the blocks with any into d.bits and those with something to add into d.coded
 	[Residual: ptr<MdH264> d: 0; bln is16: false;]
-		call Mem.Fill: (addr d.coef) as ptr<u8> 0 1536;
-		while int i: 0; i < 16; i++;
-			d.dcy:i is 0;
-		;;
-		while int i: 0; i < 8; i++;
-			d.dcc:i is 0;
-		;;
+		ptr<MdH264Work> k_: d.work;
+		call k_.Start: d.mba;
 		d.qpc0 is MdH264Tables.chroma_qp:(Math.Clamp: d.qp + d.pps.cqp0 0 51);
 		d.qpc1 is MdH264Tables.chroma_qp:(Math.Clamp: d.qp + d.pps.cqp1 0 51);
 		int ly: 3;
@@ -64,17 +63,31 @@ phi.MdH264Cavlc:Library
 		ptr<u8> tc: d.tcnt + d.mba * 24;
 		int lev[16];
 		u32 bits: 0;
+		u32 coded: 0;
+		bln dc: false;
 		if is16
 			int n: (Block: d (NcLuma: d 0 0) 0 15 16 addr lev);
 			while int i: 0; i < 16; i++;
-				d.dcy:(MdH264Tables.zigzag4:i) is lev:i;
+				d.dcy:(MdH264Tables.zigzag4:i) is lev:i as i16;
 			;;
 			if n > 0
 				bits is bits | (1 << 24);
+				dc is true;
+				call d.DcLuma;
 			;;
 		;;
 		while int b8: 0; b8 < 4; b8++;
 			if ((d.cbp >> b8) & 1) is 0
+				if dc
+					while int k: 0; k < 4; k++;
+						int r: MdH264Rec.blk_y:(b8 * 4 + k) * 4 + MdH264Rec.blk_x:(b8 * 4 + k);
+						if d.dcy:r is not 0
+							ptr<i16> to: (k_.Block: 16);
+							to:0 is d.dcy:r;
+							coded is coded | (1 << r);
+						;;
+					;;
+				;;
 				continue;
 			;;
 			int l8[64];
@@ -90,13 +103,20 @@ phi.MdH264Cavlc:Library
 				int r: y * 4 + x;
 				int nc: (NcLuma: d x y);
 				int n: 0;
-				ptr<int> dst: (addr d.coef) + r * 64;
+				ptr<i16> dst: 0;
 				if is16
 					n is (Block: d nc 0 14 15 addr lev);
-					while int i: 0; i < 15; i++;
+					if n > 0 or (dc and d.dcy:r is not 0)
+						dst is (k_.Block: 16);
+						coded is coded | (1 << r);
+						if dc
+							dst:0 is d.dcy:r;
+						;;
+					;;
+					while int i: 0; i < 15 and n > 0; i++;
 						if lev:i is not 0
 							int pos: MdH264Tables.zigzag4:(i + 1);
-							dst:pos is (d.Dq4: lev:i ly q6 qm pos qp);
+							dst:pos is (d.Dq4: lev:i ly q6 qm pos qp) as i16;
 						;;
 					;;
 				;;
@@ -109,10 +129,14 @@ phi.MdH264Cavlc:Library
 				;;
 				else
 					n is (Block: d nc 0 15 16 addr lev);
-					while int i: 0; i < 16; i++;
+					if n > 0
+						dst is (k_.Block: 16);
+						coded is coded | (1 << r);
+					;;
+					while int i: 0; i < 16 and n > 0; i++;
 						if lev:i is not 0
 							int pos: MdH264Tables.zigzag4:i;
-							dst:pos is (d.Dq4: lev:i ly q6 qm pos qp);
+							dst:pos is (d.Dq4: lev:i ly q6 qm pos qp) as i16;
 						;;
 					;;
 				;;
@@ -126,63 +150,79 @@ phi.MdH264Cavlc:Library
 				if d.intra
 					l is 0;
 				;;
-				ptr<int> dst: (addr d.coef) + b8 * 256;
+				ptr<i16> dst: 0;
 				bln any: false;
 				while int j: 0; j < 64; j++;
 					int v: l8:j;
 					if v is 0
 						continue;
 					;;
-					any is true;
+					if not any
+						any is true;
+						dst is (k_.Block: 64);
+					;;
 					int pos: MdH264Tables.zigzag8:j;
 					int ls: d.ls8:((l * 6 + qm) * 64 + pos);
 					if qp >= 36
-						dst:pos is (v * ls) << (q6 - 6);
+						dst:pos is ((v * ls) << (q6 - 6)) as i16;
 					;;
 					else
-						dst:pos is (v * ls + (1 << (5 - q6))) >> (6 - q6);
+						dst:pos is ((v * ls + (1 << (5 - q6))) >> (6 - q6)) as i16;
 					;;
 				;;
 				if any
 					bits is bits | (0x33 << ((b8 >> 1) * 8 + (b8 & 1) * 2));
+					coded is coded | (0x33 << ((b8 >> 1) * 8 + (b8 & 1) * 2));
 				;;
 			;;
 		;;
 		if (d.cbp >> 4) is not 0
+			while int i: 0; i < 8; i++;
+				d.dcc:i is 0;
+			;;
 			while int ch: 0; ch < 2; ch++;
 				int n: (Block: d (0 - 1) 0 3 4 addr lev);
-				while int i: 0; i < 4; i++;
-					d.dcc:(ch * 4 + i) is lev:i;
-				;;
 				if n > 0
+					while int i: 0; i < 4; i++;
+						d.dcc:(ch * 4 + i) is lev:i as i16;
+					;;
 					bits is bits | (1 << (25 + ch));
+					call d.DcChroma: ch ly + 1 + ch;
 				;;
 			;;
-		;;
-		if (d.cbp >> 4) is 2
 			while int ch: 0; ch < 2; ch++;
 				int cq: d.qpc0;
 				if ch is 1
 					cq is d.qpc1;
 				;;
 				while int k: 0; k < 4; k++;
-					int n: (Block: d (NcChroma: d ch k) 0 14 15 addr lev);
-					ptr<int> dst: (addr d.coef) + (256 + ch * 64 + k * 16) * 4;
-					while int i: 0; i < 15; i++;
-						if lev:i is not 0
-							int pos: MdH264Tables.zigzag4:(i + 1);
-							dst:pos is (d.Dq4: lev:i ly + 1 + ch cq / 6 cq % 6 pos cq);
+					int bit: 16 + ch * 4 + k;
+					int n: 0;
+					if (d.cbp >> 4) is 2
+						n is (Block: d (NcChroma: d ch k) 0 14 15 addr lev);
+						tc:bit is n as u8;
+						if n > 0
+							bits is bits | (1 << bit);
 						;;
 					;;
-					tc:(16 + ch * 4 + k) is n as u8;
-					if n > 0
-						bits is bits | (1 << (16 + ch * 4 + k));
+					int dcv: d.dcc:(ch * 4 + k);
+					if n is 0 and dcv is 0
+						continue;
+					;;
+					ptr<i16> dst: (k_.Block: 16);
+					coded is coded | (1 << bit);
+					dst:0 is dcv as i16;
+					while int i: 0; i < 15 and n > 0; i++;
+						if lev:i is not 0
+							int pos: MdH264Tables.zigzag4:(i + 1);
+							dst:pos is (d.Dq4: lev:i ly + 1 + ch cq / 6 cq % 6 pos cq) as i16;
+						;;
 					;;
 				;;
 			;;
 		;;
 		d.bits is bits;
-		d.coded is bits;
+		d.coded is coded;
 	[end]
 
 	# nC (9.2.1) for the luma 4x4 block at (x, y): from the blocks left and above it

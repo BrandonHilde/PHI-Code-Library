@@ -68,9 +68,18 @@ replace), channel mapping families 2, 3 and 255 (refused), Opus in fragmented MP
 
 Also checked to the bit (2026-11-23, `tools/media/make_h264_test.py`): Baseline streams (CAVLC,
 Chromium's OpenH264 encoder) at 320x240, 1280x720 and 330x186; High and Main streams from Apple's
-hardware encoder at 320x240, 1280x720 and 250x150, and at a low bitrate. Not checked: CAVLC with 8x8
-transforms, scaling matrices, long-term references, several slices to a picture (the encoders at hand
-make none of these).
+hardware encoder at 320x240, 1280x720 and 250x150, and at a low bitrate. And (2026-12-16,
+`tools/media/h264_check.py`) the conformance streams of ITU-T H.264.1's AVCv1 set: the 77 of 134 it can
+decode are exact, every sample of every picture, and the rest are refused by name (52 are interlaced;
+slice groups, SP and SI slices). `tools/media/video_fuzz.py` damages them at random.
+
+H.264's bits are read (`h264.phi`, `h264cavlc.phi`), then its samples made and filtered (`h264rec.phi`,
+`h264loop.phi`). With no threads each macroblock's made as soon as it's read; with them (`d.run_jobs`,
+as AV1's, with `MdH264.Job`) one thread reads a picture while others make the one before it, so it's
+ready a `Decode` later. A 64-bit program can have the busiest loops done eight or sixteen samples at a
+time, with the same results: `use medialib.h264vec;` and `call MdH264Vec.Use;` (from source, as HEVC's
+below). 4K at 35 Mbit/s takes about 25 ms a picture so on a Core Ultra 9 185H, and 1080p at 8 Mbit/s 6; on one
+thread 4K takes 47, or 57 without `h264vec.phi`.
 
 AV1 is the specification's decoding process written in PHI: its syntax drafted from the
 specification's syntax tables by a script (`av1syntax.phi`), its tables read from its source by
@@ -144,7 +153,7 @@ after a `Reset`. A fragmented MP4 kept as one file opens with `MdSource.OpenFile
 | `s.Append: bytes n` → | Bytes that came, in any pieces: whole initialization segments (`moov`) and media segments (`moof` and its `mdat`) are taken as they're done; false if they can't be played (`MdMedia.error`). A segment for times already there takes their place |
 | `s.ranges`, `s.starts:i`, `s.ends:i` | What it has, in microseconds, in order (SourceBuffer.buffered) |
 | `s.Remove: from_us to_us` / `s.Abort` / `s.offset_us` | SourceBuffer's `remove` (video's on to its next key frame), `abort` (a part segment goes), `timestampOffset` |
-| `MdH264.New` → / `d.Configure: avcc length` → / `d.Decode: sample length us` → / `d.Take` → | An H.264 decoder by itself (no avcC: Annex B start codes) |
+| `MdH264.New` → / `d.Configure: avcc length` → / `d.Decode: sample length us` → / `d.Take` → | An H.264 decoder by itself (no avcC: Annex B start codes); `d.run_jobs` and `d.idle` as HEVC's |
 | `MdMp3.New` → / `d.Frame: data length` → | An MP3 decoder by itself: one frame to `d.pcm` (`d.channels` interleaved, `d.rate`) |
 
 | `MdVorbis.New` → / `d.Header: packet length` → / `d.Decode: packet length` → | A Vorbis decoder by itself: its three headers, then audio packets into `d.pcm` |

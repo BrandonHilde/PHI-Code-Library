@@ -1,0 +1,240 @@
+# What h264.phi reads of a picture, kept until it's made: its macroblocks' kinds and coefficients and its slices'
+# settings. Reading writes it, and making (h264rec.phi, h264loop.phi) reads nothing else, so the next picture can be
+# read while this one's made. A program without threads makes each macroblock as soon as it's read, and the
+# coefficients need no more room than one's.
+
+use memory.mem;
+use medialib.h264tables;
+
+struct.MdH264Slice
+{
+	int deblock;                # disable_deblocking_filter_idc, and its offsets
+	int alpha_off;
+	int beta_off;
+	int cqp0;                   # chroma's QP offsets
+	int cqp1;
+	# weighted prediction: 0 none, 1 explicit, 2 implicit; by list * 32 + ref_idx (chroma's by that, and Cb or Cr)
+	int wmode;
+	int lwd_y;
+	int lwd_c;
+	i16 wy[64];
+	i16 oy[64];
+	i16 wc[128];
+	i16 oc[128];
+	i16 iw[1024];               # implicit: w0 by (ref_idx0, ref_idx1); w1 is 64 - w0
+	# the planes of the pictures predicted from, by list * 32 + ref_idx
+	ptr<u8> ry[64];
+	ptr<u8> ru[64];
+	ptr<u8> rv[64];
+}
+
+struct.MdH264Work
+{
+	ptr<MdH264Pic> pic;
+	int mb_w;
+	int mb_h;
+	int mbs;
+	int ys;
+	int uvs;
+	int ph;
+	# by macroblock
+	ptr<int> mb_slice;          # -1: it never came
+	ptr<u8> mb_kind;
+	ptr<u8> mb_qp;
+	ptr<i8> ipm;                # intra 4x4 (or 8x8) modes by 4x4 block, -1 if not
+	ptr<u32> nzf;               # coded_block_flag: luma 4x4 (raster) 0-15, Cb 16-19, Cr 20-23, DC 24-26
+	ptr<u32> mb_coded;          # the blocks with something to add: luma 4x4 (raster) 0-15, Cb 16-19, Cr 20-23
+	ptr<u8> mb_how;             # intra: 1 left, 2 above, 4 above right, 8 above left may be predicted from; Intra_16x16's
+	                            # mode (2 bits); chroma's (2)
+	ptr<ptr<i16>> mb_coef;      # what to add, dequantized, block after block as they're coded (each column by column)
+	ptr<ptr<MdH264Slice>> slices;
+	int slice_cap;
+	ptr<ptr<i16>> chunks;       # room for coefficients
+	int chunk_cap;
+	int chunk;                  # the one being filled, and how far
+	int used;
+	u32 needs;                  # the slots of pictures it's predicted from (and its own)
+	bln one_only;               # (each macroblock's made as soon as it's read)
+	# making it on several threads: how many of each row's macroblocks are made, and filtered (by row * 16: a cache line
+	# each, as each is another thread's to write)
+	volatile ptr<int> made;
+	volatile ptr<int> filtered;
+	method<int> idle;
+
+	[Room: int w: 0; int h: 0; bln one: true; : bln]
+		call Release;
+		mb_w is w;
+		mb_h is h;
+		mbs is w * h;
+		ys is w * 16;
+		uvs is w * 8;
+		ph is h * 16;
+		one_only is one;
+		mb_slice is new int[mbs];
+		mb_kind is new u8[mbs];
+		mb_qp is new u8[mbs];
+		ipm is new i8[mbs * 16];
+		nzf is new u32[mbs];
+		mb_coded is new u32[mbs];
+		mb_how is new u8[mbs];
+		mb_coef is new ptr<i16>[mbs];
+		slice_cap is 16;
+		slices is new ptr<MdH264Slice>[slice_cap];
+		chunk_cap is 1;
+		if not one
+			# (as many as a picture can need)
+			chunk_cap is mbs / (MdH264Data.CHUNK / 384 - 1) + 2;
+		;;
+		chunks is new ptr<i16>[chunk_cap];
+		made is new int[(h + 1) * 16];
+		filtered is new int[(h + 1) * 16];
+		if mb_slice is 0 or mb_kind is 0 or mb_qp is 0 or ipm is 0 or nzf is 0 or mb_coded is 0 or mb_how is 0 or mb_coef is 0 or slices is 0 or chunks is 0 or made is 0 or filtered is 0
+			call Release;
+			return false;
+		;;
+		chunks:0 is new i16[MdH264Data.CHUNK];
+		if chunks:0 is 0
+			call Release;
+			return false;
+		;;
+	[end: true]
+
+	[Release]
+		free mb_slice;
+		free mb_kind;
+		free mb_qp;
+		free ipm;
+		free nzf;
+		free mb_coded;
+		free mb_how;
+		free mb_coef;
+		if slices is not 0
+			while int i: 0; i < slice_cap; i++;
+				free slices:i;
+			;;
+		;;
+		free slices;
+		if chunks is not 0
+			while int i: 0; i < chunk_cap; i++;
+				free chunks:i;
+			;;
+		;;
+		free chunks;
+		free made;
+		free filtered;
+		mb_slice is 0;
+		mb_kind is 0;
+		mb_qp is 0;
+		ipm is 0;
+		nzf is 0;
+		mb_coded is 0;
+		mb_how is 0;
+		mb_coef is 0;
+		slices is 0;
+		slice_cap is 0;
+		chunks is 0;
+		chunk_cap is 0;
+		made is 0;
+		filtered is 0;
+		mbs is 0;
+	[end]
+
+	# a picture's about to be read
+	[Begin: ptr<MdH264Pic> p: 0;]
+		pic is p;
+		while int i: 0; i < mbs; i++;
+			mb_slice:i is -1;
+		;;
+		chunk is 0;
+		used is 0;
+		needs is 0;
+	[end]
+
+	# the settings of slice n (counted from 0), to be filled in: 0 if there's no memory for them
+	[Slice: int n: 0; : ptr<MdH264Slice>]
+		if n >= slice_cap
+			ptr<ptr<MdH264Slice>> more: new ptr<MdH264Slice>[slice_cap * 2];
+			if more is 0 return 0 as ptr<MdH264Slice>;
+			while int i: 0; i < slice_cap; i++;
+				more:i is slices:i;
+			;;
+			free slices;
+			slices is more;
+			slice_cap is slice_cap * 2;
+		;;
+		if slices:n is 0
+			slices:n is new MdH264Slice;
+		;;
+	[end: slices:n]
+
+	# room for all the coefficients macroblock m may have
+	[Start: int m: 0;]
+		if one_only
+			used is 0;
+		;;
+		elif used > MdH264Data.CHUNK - 384
+			# (a broken stream that codes the same macroblocks over and over gets no more than a picture's: what
+			# it writes over was its own)
+			if chunk + 1 < chunk_cap
+				if chunks:(chunk + 1) is 0
+					chunks:(chunk + 1) is new i16[MdH264Data.CHUNK];
+				;;
+				if chunks:(chunk + 1) is not 0
+					chunk++;
+				;;
+			;;
+			used is 0;
+		;;
+		mb_coef:m is chunks:chunk + used * 2;
+	[end]
+
+	# the next n (16 or 64) coefficients: zeros
+	[Block: int n: 16; : ptr<i16>]
+		ptr<i16> b: chunks:chunk + used * 2;
+		used++ n;
+		ptr<u64> z: b as ptr<u64>;
+		int eights: n >> 2;
+		unsafe
+			while int i: 0; i < eights; i++;
+				z:i is 0;
+			;;
+		;;
+	[end: b]
+}
+
+# what makes a picture: one for each row made at once, with room of its own to work in
+struct.MdH264Maker
+{
+	ptr<MdH264Work> k;
+	ptr<MdH264Pic> p;
+	ptr<MdH264Slice> s;
+	int ys;
+	int uvs;
+	int m;                      # the macroblock
+	int mx;
+	int my;
+	ptr<i16> coef;              # its next coefficients
+	u32 coded;
+	u8 pred0[256];
+	u8 pred1[256];
+}
+
+# the busiest loops' other versions, if the program has them (h264vec.phi): as h264rec.phi's methods of those names
+phi.MdH264Fast:Library
+{
+	bln fast_ready: false;
+	method<ptr<u8> int int ptr<u8> int int int int> fast_half: 0;
+	method<ptr<u8> ptr<u8> int ptr<u8> int int int> fast_corner: 0;
+	method<ptr<u8> int ptr<u8> int int int int ptr<u8>> fast_middle: 0;
+	method<ptr<u8> int ptr<u8> int int int int int> fast_between: 0;
+	method<ptr<u8> ptr<u8> int ptr<u8> int int int> fast_avg: 0;
+	method<ptr<u8> ptr<u8> int ptr<u8> int int int int int int int int> fast_weigh: 0;
+	method<ptr<i16> ptr<u8> int> fast_idct4: 0;
+	method<ptr<u8> int int ptr<i16> int int bln> fast_weak: 0;
+	method<ptr<i16> ptr<u8> int> fast_idct8: 0;
+}
+
+phi.MdH264Data:Library
+{
+	const int CHUNK: 65536;     # coefficients in a chunk
+}
