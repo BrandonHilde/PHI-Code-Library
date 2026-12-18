@@ -1295,41 +1295,155 @@ phi.PageMedia:Library
 	[Seconds: ptr<Page> p: 0; ptr<PageMediaEl> e: 0;]
 	[end: ((Now: p e) as f64) / 1000000.0]
 
-	# canPlayType's answer for a MIME type (with its codecs): 0 "", 1 "maybe", 2 "probably"
+	# canPlayType's answer for a MIME type (with its codecs): 0 "", 1 "maybe", 2 "probably". The
+	# codecs listed must each be one medialib plays in that container (Codec); a container alone is
+	# "maybe", as browsers have it, but for the types that say their codec themselves.
 	[CanPlay: ptr<u8> type: 0; u32 n: 0;]
-		# (what medialib doesn't decode yet: Opus, VP9, AV1, HEVC; and H.264 past High profile, 4:2:0, 8 bits)
-		if (Has: type n 'opus') or (Has: type n 'vp9') or (Has: type n 'vp09') or (Has: type n 'av01') or (Has: type n 'hev1') or (Has: type n 'hvc1')
-			return 0;
-		;;
-		if (Has: type n 'avc1.6e') or (Has: type n 'avc1.7a') or (Has: type n 'avc1.f4') or (Has: type n 'avc1.2c')
-			return 0;
-		;;
-		if (Starts: type n 'audio/mpeg') or (Starts: type n 'audio/mp3')
+		if (IsType: type n 'audio/mpeg') or (IsType: type n 'audio/mp3') or (IsType: type n 'audio/flac') or (IsType: type n 'audio/x-flac')
 			return 2;
 		;;
-		if (Starts: type n 'audio/wav') or (Starts: type n 'audio/wave') or (Starts: type n 'audio/x-wav')
+		if (IsType: type n 'audio/wav') or (IsType: type n 'audio/wave') or (IsType: type n 'audio/x-wav') or (IsType: type n 'audio/aac')
 			return 2;
 		;;
-		if (Starts: type n 'audio/ogg') or (Starts: type n 'application/ogg') or (Starts: type n 'audio/webm')
-			if (Has: type n 'vorbis') return 2;
-			return 1;
+		int box: (Container: type n);
+		if box is 0 return 0;
+		int listed: (Codecs: type n box (Starts: type n 'video/'));
+		if listed < 0 return 1;
+	[end: listed * 2]
+
+	# the kinds of file a MIME type names (Container), whose codecs Codec knows
+	const int MP4: 1;
+	const int WEBM: 2;
+	const int OGG: 3;
+
+	[Container: ptr<u8> type: 0; u32 n: 0;]
+		if (IsType: type n 'video/mp4') or (IsType: type n 'audio/mp4') or (IsType: type n 'audio/x-m4a') or (IsType: type n 'audio/m4a')
+			return PageMedia.MP4;
 		;;
-		if (Starts: type n 'video/webm')
-			if (Has: type n 'vp8') return 2;
-			return 1;
+		if (IsType: type n 'video/x-m4v') or (IsType: type n 'video/quicktime')
+			return PageMedia.MP4;
 		;;
-		if (Starts: type n 'audio/mp4') or (Starts: type n 'audio/x-m4a') or (Starts: type n 'audio/m4a')
-			if (Has: type n 'mp4a.40.2') return 2;
-			return 1;
+		if (IsType: type n 'video/webm') or (IsType: type n 'audio/webm')
+			return PageMedia.WEBM;
 		;;
-		if (Starts: type n 'video/mp4') or (Starts: type n 'video/x-m4v') or (Starts: type n 'video/quicktime')
-			if (Has: type n 'avc1') or (Has: type n 'avc3')
-				if (Has: type n 'mp4a') and not (Has: type n 'mp4a.40.2') return 1;
-				return 2;
-			;;
-			return 1;
+		if (IsType: type n 'audio/ogg') or (IsType: type n 'application/ogg')
+			return PageMedia.OGG;
 		;;
 	[end: 0]
+
+	# A type's codecs="..." list: -1 if it has none, 1 if medialib plays every one in that container
+	# (video ones only where video is: an audio/ type's are sound alone), 0 if it doesn't. For a Media
+	# Source (stream), only what plays in real time on one thread (see Codec).
+	[Codecs: ptr<u8> t: 0; u32 n: 0; int box: 0; bln video: false; bln stream: false;]
+		u32 i: 0;
+		bln listed: false;
+		while i + 7 <= n
+			if (Starts: t + i n - i 'codecs=')
+				listed is true;
+				i++ 7;
+				break;
+			;;
+			i++;
+		;;
+		if not listed return -1;
+		bln any: false;
+		while i < n
+			while i < n and (t:i is '"' or t:i is ' ' or t:i is ',' or t:i is 39)
+				i++;
+			;;
+			if i >= n
+				break;
+			;;
+			u32 start: i;
+			while i < n and t:i is not '"' and t:i is not ',' and t:i is not 39 and t:i is not ' ' and t:i is not ';'
+				i++;
+			;;
+			u32 len: i - start;
+			if len is 0
+				break;
+			;;
+			any is true;
+			int kind: (Codec: t + start len box stream);
+			if kind is 0 return 0;
+			if kind is 2 and not video return 0;
+		;;
+		if not any return -1;
+	[end: 1]
+
+	# One codec as RFC 6381 names it, in a container: 0 if medialib doesn't play it there, 1 if
+	# it's sound, 2 if it's video. For a Media Source (stream), not AV1: a site that's told yes sends
+	# it in place of H.264 (YouTube does), and medialib's AV1 on one thread makes 26 pictures a second
+	# of 720p on an M1 (H.264 250, HEVC 246; 2026-12-17), so a video would stutter that H.264 plays.
+	# A file plays it all the same, slowly or not, as nothing else is offered.
+	[Codec: ptr<u8> c: 0; u32 len: 0; int box: 0; bln stream: false;]
+		# AV1's Main profile, 8 or 10 bits (av01.0.04M.08), in MP4 and WebM
+		if (Starts: c len 'av01')
+			if box is PageMedia.OGG or stream return 0;
+			if len is 4 return 2;
+			if len < 6 or c:4 is not '.' or c:5 is not '0' return 0;
+			if len is 6 return 2;
+			if c:6 is not '.' return 0;
+			# (the level and tier, then the bits, if it says)
+			u32 k: 7;
+			while k < len and c:k is not '.'
+				k++;
+			;;
+			if k >= len return 2;
+			if (Starts: c + k len - k '.08') or (Starts: c + k len - k '.10') return 2;
+			return 0;
+		;;
+		if box is PageMedia.MP4
+			# H.264 to High profile, 4:2:0 and 8 bits: not High 10 (6e), 4:2:2 (7a), 4:4:4 (f4, 2c)
+			if (Starts: c len 'avc1') or (Starts: c len 'avc3')
+				if len > 5 and ((Starts: c + 5 len - 5 '6e') or (Starts: c + 5 len - 5 '7a') or (Starts: c + 5 len - 5 'f4') or (Starts: c + 5 len - 5 '2c'))
+					return 0;
+				;;
+				return 2;
+			;;
+			# HEVC: Main, Main 10, Main Still Picture and the range extensions (profiles 1 to 4)
+			if (Starts: c len 'hvc1') or (Starts: c len 'hev1')
+				if len is 4 return 2;
+				if c:4 is not '.' or len < 6 return 0;
+				u32 k: 5;
+				if c:k is 'A' or c:k is 'B' or c:k is 'C' or c:k is 'a' or c:k is 'b' or c:k is 'c'
+					k++;
+				;;
+				if k >= len or c:k < '1' or c:k > '4' return 0;
+				if k + 1 < len and c:(k + 1) is not '.' return 0;
+				return 2;
+			;;
+			# AAC (LC, HE, HE v2), MP3, Opus, FLAC, ALAC, AC-3 and E-AC-3
+			if (Is: c len 'mp4a.40.2') or (Is: c len 'mp4a.40.02') or (Is: c len 'mp4a.40.5') or (Is: c len 'mp4a.40.05') or (Is: c len 'mp4a.40.29')
+				return 1;
+			;;
+			if (Is: c len 'mp4a.40.34') or (Is: c len 'mp4a.69') or (Is: c len 'mp4a.6b') or (Is: c len 'mp3')
+				return 1;
+			;;
+			if (Is: c len 'opus') or (Is: c len 'flac') or (Is: c len 'alac') or (Is: c len 'ac-3') or (Is: c len 'ec-3')
+				return 1;
+			;;
+			return 0;
+		;;
+		if box is PageMedia.WEBM
+			if (Is: c len 'vp8') or (Is: c len 'vp8.0') return 2;
+			if (Is: c len 'vorbis') or (Is: c len 'opus') return 1;
+			return 0;
+		;;
+		if box is PageMedia.OGG
+			if (Is: c len 'vorbis') or (Is: c len 'opus') or (Is: c len 'flac') return 1;
+		;;
+	[end: 0]
+
+	# whether text is what, all of it (in any case)
+	[Is: ptr<u8> text: 0; u32 n: 0; ptr<u8> what: 0;]
+	[end: n is (WlText.LenZ: what) and (Starts: text n what)]
+
+	# whether a MIME type is what, with or without parameters after it (audio/mp4; codecs=...)
+	[IsType: ptr<u8> type: 0; u32 n: 0; ptr<u8> what: 0;]
+		u32 k: (WlText.LenZ: what);
+		if not (Starts: type n what) return false;
+		if k is n return true;
+	[end: type:k is ';' or type:k is ' ' or type:k is 9]
 
 	# whether text starts with what (in any case)
 	[Starts: ptr<u8> text: 0; u32 n: 0; ptr<u8> what: 0;]

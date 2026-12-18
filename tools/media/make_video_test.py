@@ -8,7 +8,7 @@ from flower.mp4 or its test patterns, and ffmpeg's decoding of each (outside evi
 medialib's own answer): NAME.crcs has a line a picture: when it's shown (milliseconds, from the
 first), its size, and the CRC-32 of its Y, and of its U then V.
 """
-import os, sys
+import os, subprocess, sys
 import video_check as vc
 
 here = os.path.join(vc.repo, 'libs', 'media', 'tests', 'media', 'video')
@@ -37,7 +37,39 @@ NEAR = [
 ]
 
 
+# A change of quality, as a Media Source player makes one: each codec whose setup is in the MP4's
+# sample entry (H.264's is flower.low.video.mp4 and flower.video.mp4), small and big, the same two
+# seconds, a key frame every 12 pictures and none leading (each segment starts afresh), made
+# fragmented (fragment_mp4.py: NAME.video.mp4) with ffmpeg's pictures of the whole file (NAME.crcs).
+# HEVC's x265 has B pictures, and its parameter sets only in the hvcC (hvc1): decoded with the
+# other size's, a picture comes out wrong.
+X265 = ['-c:v', 'libx265', '-tag:v', 'hvc1', '-x265-params', 'keyint=12:min-keyint=12:open-gop=0:log-level=error', '-pix_fmt', 'yuv420p']
+SVT = ['-c:v', 'libsvtav1', '-preset', '10', '-g', '12', '-svtav1-params', 'irefresh-type=2', '-pix_fmt', 'yuv420p']
+SWITCH = [
+    ('switch.hevc.low', flower('2', '320:180', *X265, '-an')),
+    ('switch.hevc', flower('2', '640:360', *X265, '-an')),
+    ('switch.av1.low', flower('2', '320:180', *SVT, '-an')),
+    ('switch.av1', flower('2', '640:360', *SVT, '-an')),
+]
+
+
+def switch(name, args):
+    path = os.path.join(here, name + '.mp4')
+    vc.ff(*args, *EXACT, path)
+    ref = vc.reference(path)
+    with open(os.path.join(here, name + '.crcs'), 'w') as f:
+        for us, w, h, y, uv in ref:
+            f.write('%d %dx%d %d/%d\n' % ((us - ref[0][0] + 500) // 1000, w, h, y, uv))
+    subprocess.run([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), 'fragment_mp4.py'), path,
+                    os.path.join(here, name)], check=True, stdout=subprocess.DEVNULL)
+    os.remove(path)
+    print(name + '.video.mp4', os.path.getsize(os.path.join(here, name + '.video.mp4')), 'bytes,', len(ref), 'pictures')
+
+
 def main():
+    for name, args in SWITCH:
+        if not sys.argv[1:] or name in sys.argv[1:]:
+            switch(name, args)
     for name, args in FILES + NEAR:
         if sys.argv[1:] and name not in sys.argv[1:]:
             continue

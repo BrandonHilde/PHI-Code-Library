@@ -290,23 +290,33 @@ phi.TestMedia:Library
 	# once more from the start, as after a seek back: the decoder is set up for the big one by then.
 	# (With only the newest setup kept, the small ones were decoded as the big: nothing of them.)
 	[Switched]
+		call Pair: 'h264' 'tests/media/flower.low.video.mp4' 'tests/media/flower.low.h264.crcs' 3
+		           'tests/media/flower.video.mp4' 'tests/media/flower.h264.crcs' 1 90 960;
+	[end]
+
+	# One codec's change of quality (test_video has HEVC's and AV1's): the small file's setup and its
+	# first `keep` segments, then the big one's setup and its segments from number `from` (0 is the
+	# first), whose first picture is the big reference's line `skip`; a picture `big_w` wide is the
+	# big one's. Each reference (.crcs) has a line a picture, ending with the CRC-32 of its Y and of its
+	# U then V. (HEVC's and AV1's setups weren't given to their decoders until 1.2.1's: the big
+	# pictures came out of the small one's parameter sets.)
+	[Pair: str label: ''; str low_file: ''; str low_ref: ''; int keep: 0; str big_file: ''; str big_ref: ''; int from: 0; int skip: 0; int big_w: 0;]
 		u32 llen: 0;
-		ptr<u8> low: (Load: 'tests/media/flower.low.video.mp4' addr llen);
+		ptr<u8> low: (Load: low_file addr llen);
 		u32 blen: 0;
-		ptr<u8> big: (Load: 'tests/media/flower.video.mp4' addr blen);
+		ptr<u8> big: (Load: big_file addr blen);
 		u32 lrlen: 0;
-		ptr<u8> lcrcs: (Load: 'tests/media/flower.low.h264.crcs' addr lrlen);
+		ptr<u8> lcrcs: (Load: low_ref addr lrlen);
 		u32 brlen: 0;
-		ptr<u8> bcrcs: (Load: 'tests/media/flower.h264.crcs' addr brlen);
+		ptr<u8> bcrcs: (Load: big_ref addr brlen);
 		ptr<MdMedia> m: (MdSource.Media);
 		ptr<MdSource> s: (MdSource.New: m);
-		# the small one's setup and its first three segments; the big one's setup, and its second
-		# segment on
-		u32 cut: (Moof: low llen 3);
+		# the small one's setup and its first segments; the big one's setup, and its segments from `from`
+		u32 cut: (Moof: low llen keep);
 		u32 b0: (Moof: big blen 0);
-		u32 b1: (Moof: big blen 1);
+		u32 b1: (Moof: big blen from);
 		if not (s.Append: low cut) or not (s.Append: big b0) or not (s.Append: big + b1 blen - b1)
-			log 'switched: ' MdMedia.error '\n';
+			log 'switched ' label ': ' MdMedia.error '\n';
 			exit 1;
 		;;
 		int small: 0;
@@ -316,12 +326,12 @@ phi.TestMedia:Library
 				small++;
 			;;
 		;;
-		log 'switched: ' m.vcount ' video packets, ' small ' of the first of ' m.v_setup_n ' setups; video has ';
+		log 'switched ' label ': ' m.vcount ' video packets, ' small ' of the first of ' m.v_setup_n ' setups; video has ';
 		call Times: s;
 		log '\n';
 		ptr<MdVideo> v: (MdVideo.Open: m);
 		if v is 0
-			log 'switched: ' MdMedia.error '\n';
+			log 'switched ' label ': ' MdMedia.error '\n';
 			exit 1;
 		;;
 		while int pass: 0; pass < 2; pass++;
@@ -332,11 +342,11 @@ phi.TestMedia:Library
 			int small_w: 0;
 			int small_h: 0;
 			u32 at_low: 0;
-			# (the big one's reference from its 90th picture: the second segment's first)
+			# (the big one's reference from the first picture of its segment `from`)
 			u32 at_big: 0;
 			u32 skip_y: 0;
 			u32 skip_uv: 0;
-			while int i: 0; i < 90; i++;
+			while int i: 0; i < skip; i++;
 				call at_big is Line: bcrcs brlen at_big addr skip_y addr skip_uv;
 			;;
 			u32 k: 0;
@@ -359,7 +369,7 @@ phi.TestMedia:Library
 					;;
 					u32 ry: 0;
 					u32 ruv: 0;
-					if v.w < 960
+					if v.w < big_w
 						call at_low is Line: lcrcs lrlen at_low addr ry addr ruv;
 						small_shown++;
 						small_w is v.w;
@@ -392,12 +402,12 @@ phi.TestMedia:Library
 				;;
 				k++;
 				if r < 0
-					log 'switched: packet ' k ': ' MdMedia.error '\n';
+					log 'switched ' label ': packet ' k ': ' MdMedia.error '\n';
 					exit 1;
 				;;
 			;;
 			if pass is 0
-				log 'switched h264: ';
+				log 'switched ' label ', its pictures: ';
 			;;
 			else
 				log 'and again from the start: ';
@@ -516,14 +526,15 @@ phi.TestMedia:Library
 
 	# the two numbers of the next line of a .crcs file, from at; where the line after begins
 	[Line: ptr<u8> t: 0; u32 n: 0; u32 at_: 0; ptr<u32> a: 0; ptr<u32> b: 0; : u32]
-		# past "frame N crc "
-		int spaces: 0;
-		while at_ < n and spaces < 3
+		# the CRCs are after the line's last space ("frame N crc Y/UV", or "MS WxH Y/UV")
+		u32 last: at_;
+		while at_ < n and t:at_ is not 10
 			if t:at_ is ' '
-				spaces++;
+				last is at_ + 1;
 			;;
 			at_++;
 		;;
+		at_ is last;
 		u32 v: 0;
 		while at_ < n and t:at_ >= '0' and t:at_ <= '9'
 			v is v * 10 + t:at_ - '0';

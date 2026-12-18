@@ -125,7 +125,11 @@ another, once the pictures of the one before have been taken (it answers `MdVide
 then). `test_media` plays three seconds at 224x128 (`flower.low.video.mp4`, made from `flower.mp4`
 by macOS's `avconvert -p PresetLowQuality` and `tools/media/fragment_mp4.py`) and the rest at
 960x540 through one source, every picture against a browser's decoder's, and again from the start
-after a `Reset`. A fragmented MP4 kept as one file opens with `MdSource.OpenFile`.
+after a `Reset`. HEVC and AV1 change setup the same way (their hvcC and av1C; until 2026-12-17 only
+H.264's was given to its decoder, and HEVC's big pictures came out of the small one's parameter
+sets): `test_video` plays a pair of each, 320x180 then 640x360 (`switch.*`, made by
+`tools/media/make_video_test.py`), every picture against ffmpeg's. A fragmented MP4 kept as one
+file opens with `MdSource.OpenFile`.
 
 ## API
 
@@ -143,7 +147,7 @@ after a `Reset`. A fragmented MP4 kept as one file opens with `MdSource.OpenFile
 | `d.ToArgb: pixels` | The picture as `0xAARRGGBB` (BT.601, as libwebp converts) |
 | `MdVideo.Open: m` → / `MdVideo.Free: v` | A decoder for `m`'s video, whatever its codec (VP8, H.264, AV1), or 0 (`MdMedia.error`) |
 | `v.Decode: packet` → | A packet of `m.vpackets`, in order: how many pictures are ready, or -1, or `MdVideo.AGAIN`: the packet's of another setup than the last (a Media Source that changed quality) and pictures of the one before are still to take; take them and give it again |
-| `v.Setup: avcc n` → | Another setup for the packets from now on, for a caller that has no `m.v_setups` (a decoder fed copies of packets on another thread): false while pictures of the one before are still to take |
+| `v.Setup: config n` → | Another setup (H.264's avcC, HEVC's hvcC, AV1's av1C) for the packets from now on, for a caller that has no `m.v_setups` (a decoder fed copies of packets on another thread): false while pictures of the one before are still to take |
 | `v.Peek` → / `v.Take` → | Whether a picture is ready (shown at `v.ahead_us`); taking it: `v.out_y`, `out_u`, `out_v`, rows `v.ys` and `v.uvs` apart, `v.w` by `v.h`, shown at `v.us`, good until the next `Decode`. Pictures come in the order they're shown. `v.bit_depth` is 8 (a byte a sample) or, for 10-bit AV1, 10: each sample a `u16`, and `ys` and `uvs` still count bytes |
 | `v.Flush` / `v.Reset` | After the last packet (what the decoder holds back is ready) / before a seek (it goes on from a key frame; a stream that stopped at a packet it couldn't decode starts again too) |
 | `v.ToArgb: pixels` | The picture taken as `0xAARRGGBB`, by the stream's colours (BT.709 or BT.601, video or full range) |

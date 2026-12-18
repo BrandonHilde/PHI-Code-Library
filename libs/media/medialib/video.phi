@@ -269,16 +269,36 @@ struct.MdVideo
 	# segment). The pictures the decoder still holds are of the setup before, and are shown first:
 	# false while there are any to take (Peek, Take), to be asked again when they have been; true
 	# once it's set up. (The first packet of the new one is a key frame, which starts afresh.)
+	# (H.264's avcC, HEVC's hvcC, AV1's av1C; the others' setups are in their packets)
 	[Setup: ptr<u8> cfg: 0; u32 n: 0; : bln]
-		if codec is not MdMedia.CODEC_H264 return true;
+		if codec is not MdMedia.CODEC_H264 and codec is not MdMedia.CODEC_HEVC and codec is not MdMedia.CODEC_AV1 return true;
 		if (Peek) return false;
 		if not setup_flushed
 			setup_flushed is true;
-			call h264.Flush;
+			if codec is MdMedia.CODEC_H264
+				call h264.Flush;
+			;;
+			if codec is MdMedia.CODEC_HEVC
+				int left: (hevc.Flush);
+			;;
 			if (Peek) return false;
 		;;
 		setup_flushed is false;
 		# (a picture that couldn't be decoded with the old one doesn't stop the new)
+		if codec is MdMedia.CODEC_HEVC
+			call hevc.Reset;
+			if not (hevc.Configure: cfg n)
+				MdMedia.error is MdHevcDec.error;
+			;;
+			return true;
+		;;
+		if codec is MdMedia.CODEC_AV1
+			call MdAv1Dec.Reset: av1;
+			if not (MdAv1Dec.Configure: av1 cfg n as int)
+				MdMedia.error is MdAv1Dec.error;
+			;;
+			return true;
+		;;
 		call h264.Reset;
 		if not (h264.Configure: cfg n)
 			MdMedia.error is MdH264.error;

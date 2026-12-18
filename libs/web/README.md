@@ -87,6 +87,16 @@ decoder is set up for it when playing reaches its packets, on either thread, not
 (what was still to play of the old quality came out green). `video.videoWidth` and `videoHeight`
 are the picture showing. `test_page_switch` plays such a change.
 
+**What it says it plays** (2026-12-17): `canPlayType` and `MediaSource.isTypeSupported` ask one
+list (`PageMedia.Codec`), what medialib decodes in each container: H.264 to High profile (not
+High 10, 4:2:2 or 4:4:4), HEVC (profiles 1 to 4: Main, Main 10, Main Still Picture, the range
+extensions), AV1's Main profile (8 and 10 bits) and VP8 for video; AAC (LC, HE, HE v2), MP3,
+Opus, FLAC, ALAC, AC-3, E-AC-3 and Vorbis for sound. Not VP9. A Media Source takes fragmented MP4
+alone (`video/mp4`, `audio/mp4`, with its codecs listed), and not AV1 yet: a site told yes sends it
+in place of H.264, and on one thread it's about ten times slower. An element plays MP4, WebM and
+Ogg files, AV1 too. Each codec must fit its type: video in an `audio/` type is refused.
+`test_page_mse` asks both.
+
 **What a page's media are given, for a host that keeps it** (`PageHost.media_note`, 2026-12-04):
 each SourceBuffer made, every append to one (its bytes, good during the call), `timestampOffset`,
 `remove`, `abort`, the duration, `endOfStream`, a media file that came for an element, and the
