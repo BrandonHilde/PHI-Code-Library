@@ -26,7 +26,7 @@ These names are the API. Everything else the library declares (`ImgBmp`, `ImgBmp
 `ImgPngTables`, `ImgJpeg`, `ImgJpegTables`, `ImgGif`, `ImgScaler`, `ImgAnimation`'s `gif`, and `Img`'s
 `New`, `Limit`, `Done`, `DonePng`, `DoneJpeg`, `OpenGif`, `DoneGif`, `Failed`, `Turned`, `Orient`, `Flip`,
 `Turn`, `ExifOrientation`, `Tiff16`, `Tiff32`, `ScaleWith`, `Copy`,
-`DecodeSimple`, `ReadSimple`, `Animated`, `OpenFrames` and `DoneFrames`, and the structs `ImgSimple` and `ImgFrames`) is how it works, and may change.
+`DecodeSimple`, `ReadSimple`, `OpenFrames` and `DoneFrames`, and the structs `ImgSimple` and `ImgFrames`) is how it works, and may change.
 
 | Name | What it is |
 |---|---|
@@ -40,6 +40,7 @@ These names are the API. Everything else the library declares (`ImgBmp`, `ImgBmp
 | `ImgAnimation` | A struct: `w`, `h` (`int`, the frames' size), `loops` (`int`: how many more times to show it after the first; 0 forever; -1 when the file doesn't say, so once), `frame` (a `ptr<ImgImage>`, the frame now, which the animation owns and draws each frame over), `delay` (`u32`, how long the file says to show the frame, in ms) and `index` (`u32`, which frame it is, from 0) |
 | `Img.OpenAnimation: data length` → | A `ptr<ImgAnimation>` with its first frame drawn, or 0 with the reason in `Img.error`. Any format opens: a still image is an animation of one frame. `data` must stay as it is until `CloseAnimation` |
 | `Img.OpenGifAnimation: data length` → | The same, as a GIF whatever its first bytes say |
+| `Img.Animated: data length` → | Whether a file moves, from its bytes, without decoding it: `Img.GIF` for a GIF with more than one image, `Img.PNG` for an animated PNG (an `acTL`), `Img.WEBP` for an animated WebP; `Img.UNKNOWN` for a still picture. A program that shows still pictures with `Img.Decode` can keep `OpenAnimation`'s frames (and the file's bytes, which it reads from) for the ones that move |
 | `Img.NextFrame: animation` → | Draws the next frame into `animation.frame`: true, or false when there are no more (`Img.error` says why if damage ends it, and is `''` at its end) |
 | `Img.CloseAnimation: animation` | Gives back an animation's memory, its frame too (0 does nothing) |
 | `Img.Format: data length` → | Which format the bytes are in, from their first few: `Img.BMP`, `Img.PNG`, `Img.JPEG`, `Img.GIF`, `Img.WEBP`, `Img.PNM`, `Img.QOI`, `Img.TGA`, `Img.ICO`, `Img.TIFF`, `Img.AVIF`, `Img.HEIC`, `Img.SVG` (these if the program gives what reads them: `Img.avif`, `Img.svg`), or `Img.UNKNOWN` |

@@ -574,9 +574,15 @@ phi.Img:Library
 		a.h is a.frame.h;
 	[end: a]
 
-	# Img.PNG or Img.WEBP, if the bytes are an animated one's; or Img.UNKNOWN
+	# Whether a file moves, from its bytes, without decoding it: GIF, PNG or WEBP for one with more
+	# than one frame (a GIF with a second image, a PNG with an acTL, a WebP whose VP8X says so),
+	# UNKNOWN for a still picture (or one too damaged to say).
 	[Animated: ptr<u8> data: 0; u32 length: 0; : int]
 		int kind: (Format: data length);
+		if kind is GIF
+			if (GifImages: data length) > 1 return GIF;
+			return UNKNOWN;
+		;;
 		if kind is WEBP and length >= 30 and data:12 is 'V' and data:13 is 'P' and data:14 is '8' and data:15 is 'X' and (data:20 & 2) is not 0
 			return WEBP;
 		;;
@@ -593,6 +599,48 @@ phi.Img:Library
 			p++ 12 + size;
 		;;
 	[end: UNKNOWN]
+
+	# how many images a GIF has, up to two: its blocks walked (descriptors, colour tables and
+	# sub-blocks passed over), not decoded
+	[GifImages: ptr<u8> data: 0; u32 length: 0; : int]
+		if length < 13 return 0;
+		u32 p: 13;
+		if (data:10 & 0x80) is not 0
+			u32 colours: (2 as u32) << (data:10 & 7);
+			p++ colours * 3;
+		;;
+		int images: 0;
+		while p < length
+			u8 b: data:p;
+			if b is 0x2C
+				images++;
+				if images > 1 return images;
+				if p + 10 > length return images;
+				u8 flags: data:(p + 9);
+				p++ 10;
+				if (flags & 0x80) is not 0
+					u32 local: (2 as u32) << (flags & 7);
+					p++ local * 3;
+				;;
+				p++;                    # (the LZW code size)
+			;;
+			elif b is 0x21
+				p++ 2;
+			;;
+			else
+				return images;      # (the trailer, 0x3B, or damage)
+			;;
+			# the sub-blocks, to the one of no bytes
+			while p < length
+				u32 n: data:p;
+				p++;
+				if n is 0
+					break;
+				;;
+				p++ n;
+			;;
+		;;
+	[end: images]
 
 	# an animated PNG or WebP, with its first frame drawn; 0 if it can't be read, with the reason in error
 	[OpenFrames: ptr<u8> data: 0; u32 length: 0; bln webp: false; : ptr<ImgAnimation>]
