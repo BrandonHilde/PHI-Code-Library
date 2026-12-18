@@ -68,6 +68,13 @@ phi.PageVideo:Library
 	lock vq;
 	ptr<PageVJob> jobs[32];     # the worker's list: the page's thread adds, the worker takes away
 
+	# The host's threads for a decoder's work that splits, if it has them (PHI OS's browser: BrPool.Run):
+	# fn: ctx i for every i below n, at once, back when all are done; set before a video plays. A
+	# decoder that one thread can't keep up with is given it (Threaded): AV1's tiles, loop filter,
+	# CDEF and motion field, and H.264's and HEVC's pictures made while the next is read, are done on
+	# them. 0: on the worker alone.
+	method<method<ptr<u8> int> ptr<u8> int> run: 0;
+
 	# ---- the page's thread
 
 	# a job for a decoder of m's video (0 if there's no room, or m's video can't be decoded): the
@@ -75,6 +82,7 @@ phi.PageVideo:Library
 	[Open: ptr<MdMedia> m: 0; : ptr<PageVJob>]
 		ptr<MdVideo> v: (MdVideo.Open: m);
 		if v is 0 return 0 as ptr<PageVJob>;
+		call Threaded: v m;
 		ptr<PageVJob> j: new PageVJob;
 		ptr<MdMedia> sh: new MdMedia;
 		if j is 0 or sh is 0
@@ -107,6 +115,45 @@ phi.PageVideo:Library
 			return 0 as ptr<PageVJob>;
 		;;
 	[end: j]
+
+	# A decoder's work on the host's threads (run), if it has given them, where one thread falls
+	# behind: AV1 always (on an M1, 720p on one thread is 23 pictures a second, with four more 40),
+	# H.264 and HEVC past 1080p (1080p on one thread is 76 and 66, enough). The threads wait for work
+	# awake, so they cost a decoder that keeps up by itself a third more of a core (1080p H.264 in
+	# the Mac browser: 0.9 of one, against 0.6). A Media Source is opened at its first setup, and
+	# keeps what it was given then.
+	[Threaded: ptr<MdVideo> v: 0; ptr<MdMedia> m: 0;]
+		if run is 0 return;
+		if v.av1 is not 0
+			v.av1.run_jobs is addr Av1Jobs;
+		;;
+		if m.width * m.height <= 1920 * 1088 return;
+		if v.h264 is not 0
+			v.h264.run_jobs is addr H264Jobs;
+			v.h264.idle is addr Rest;
+		;;
+		if v.hevc is not 0
+			v.hevc.run_jobs is addr HevcJobs;
+			v.hevc.idle is addr Rest;
+		;;
+	[end]
+
+	[Av1Jobs: ptr<u8> ctx: 0; int n: 0;]
+		call run: addr MdAv1Dec.Job ctx n;
+	[end]
+
+	[H264Jobs: ptr<u8> ctx: 0; int n: 0;]
+		call run: addr MdH264.Job ctx n;
+	[end]
+
+	[HevcJobs: ptr<u8> ctx: 0; int n: 0;]
+		call run: addr MdHevcDec.Job ctx n;
+	[end]
+
+	# (what a decoder's thread does while it waits for another's row)
+	[Rest: int none: 0;]
+		call OS.Yield;
+	[end]
 
 	# the page is done with j: the worker frees it
 	[Close: ptr<PageVJob> j: 0;]
