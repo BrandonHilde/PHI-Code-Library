@@ -66,6 +66,9 @@ phi.MdAvif:Library
 	int w: 0;
 	int h: 0;
 	bln has_alpha: false;
+	# the picture being read: one at a time (2026-12-17, 1.2.1: two threads reading pictures at once
+	# through imagelib shared what's below, and the HEVC decoder kept for a HEIC's tiles)
+	lock decoding;
 	method<ptr<u8> int> run_jobs;       # as MdAv1's: the program's threads, if it gives any
 	method<ptr<u8> int> hevc_jobs;      # and as MdHevc's, with its idle
 	method<int> hevc_idle;
@@ -110,14 +113,26 @@ phi.MdAvif:Library
 	[Tag: ptr<u8> p: 0; ptr<u8> name: 0; : bln]
 	[end: p:0 is name:0 and p:1 is name:1 and p:2 is name:2 and p:3 is name:3]
 
-	# for imagelib's Img.avif: the same, the size put where it's asked
+	# for imagelib's Img.avif: the same, the size put where it's asked. A thread that reads pictures
+	# through imagelib waits here while another's is read (what's below is one picture's at a time),
+	# and the size is taken before the next can start.
 	[ForImg: ptr<u8> data: 0; u32 length: 0; u32 most: 0; ptr<int> size: 0; : ptr<u32>]
-		ptr<u32> px: (Decode: data length most);
-		size:0 is w;
-		size:1 is h;
+		ptr<u32> px: 0;
+		locked decoding
+			px is (Decoding: data length most);
+			size:0 is w;
+			size:1 is h;
+		;;
 	[end: px]
 
 	[Decode: ptr<u8> data: 0; u32 length: 0; u32 most: 0x4000000; : ptr<u32>]
+		ptr<u32> px: 0;
+		locked decoding
+			px is (Decoding: data length most);
+		;;
+	[end: px]
+
+	[Decoding: ptr<u8> data: 0; u32 length: 0; u32 most: 0x4000000; : ptr<u32>]
 		error is '';
 		w is 0;
 		h is 0;
@@ -928,8 +943,8 @@ phi.MdAvif:Library
 		;;
 		str why: '';
 		if not ok
-			why is 'its AV1: ' MdAv1Dec.error;
-			if MdAv1Dec.error.len is 0
+			why is 'its AV1: ' a.error;
+			if a.error.len is 0
 				why is 'its AV1 has no picture in it';
 			;;
 		;;
@@ -1027,7 +1042,6 @@ phi.MdAvif:Library
 			call MdHevcDec.Free: hevc;
 			hevc is 0;
 		;;
-		MdHevcDec.error is '';
 		if hevc is 0
 			hevc is (MdHevcDec.New);
 			if hevc is 0
@@ -1039,12 +1053,13 @@ phi.MdAvif:Library
 			hevc.idle is hevc_idle;
 			hevc_setup is it.setup;
 			if not (hevc.Configure: d + it.setup it.setup_n)
-				throw 'its HEVC: ' MdHevcDec.error;
+				throw 'its HEVC: ' hevc.error;
 			;;
 		;;
 		else
 			call hevc.Reset;
 		;;
+		hevc.error is '';
 		int got: (hevc.Decode: bytes size 0);
 		bln ok: (hevc.Take);
 		if not ok
@@ -1052,8 +1067,8 @@ phi.MdAvif:Library
 			ok is (hevc.Take);
 		;;
 		if not ok
-			if MdHevcDec.error.len > 0
-				throw 'its HEVC: ' MdHevcDec.error;
+			if hevc.error.len > 0
+				throw 'its HEVC: ' hevc.error;
 			;;
 			throw 'its HEVC has no picture in it';
 		;;

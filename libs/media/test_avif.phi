@@ -5,10 +5,13 @@ use medialib;
 use avifcases;
 use memory.mem;
 use data.crc32;
+use user.threads;
 
 phi.TestAvif:Library
 {
 	u32 seed: 0x24681357;
+	int together: 0;            # (Together's: the pictures right, of those read on threads at once)
+	lock counted;
 
 	[SuiteMain]
 		call MediaLib.Start;
@@ -68,6 +71,40 @@ phi.TestAvif:Library
 			free work;
 		;;
 		log 'changed at random: ' shown ' shown, ' refused ' refused\n';
+
+		# three threads at once, through imagelib's way in (ForImg), each picture four times: one
+		# is read at a time (since 1.2.1; before, they shared one picture's parts)
+		int threads: 0 0 0;
+		while int t: 0; t < 3; t++;
+			threads:t is (Threads.Start: addr Together t StackSize.HUGE);
+		;;
+		while int t: 0; t < 3; t++;
+			call Threads.Wait: threads:t;
+		;;
+		log 'on three threads at once: ' together ' of ' 3 * 4 * n ' right\n';
+	[end]
+
+	[Together: int t: 0;]
+		int n: MdAvifCases.names.len;
+		int good: 0;
+		while int round: 0; round < 4; round++;
+			while int i: 0; i < n; i++;
+				int c: (i + t * 5 + round) % n;
+				ptr<u8> data: (addr MdAvifCases.data) + MdAvifCases.starts:c;
+				u32 size: MdAvifCases.starts:(c + 1) - MdAvifCases.starts:c;
+				int wh: 0 0;
+				ptr<u32> px: (MdAvif.ForImg: data size 0x4000000 addr wh);
+				if px is 0 continue;
+				u32 crc: (Crc32.Add: 0 px as ptr<u8> (wh:0 * wh:1 * 4) as u32);
+				if crc is MdAvifCases.crcs:c and wh:0 is MdAvifCases.sizes:(c * 2) and wh:1 is MdAvifCases.sizes:(c * 2 + 1)
+					good++;
+				;;
+				free px;
+			;;
+		;;
+		locked counted
+			together++ good;
+		;;
 	[end]
 
 	[Next: : u32]

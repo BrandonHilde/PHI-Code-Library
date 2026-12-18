@@ -26,7 +26,8 @@ These names are the API. Everything else the library declares (`ImgBmp`, `ImgBmp
 `ImgPngTables`, `ImgJpeg`, `ImgJpegTables`, `ImgGif`, `ImgScaler`, `ImgAnimation`'s `gif`, and `Img`'s
 `New`, `Limit`, `Done`, `DonePng`, `DoneJpeg`, `OpenGif`, `DoneGif`, `Failed`, `Turned`, `Orient`, `Flip`,
 `Turn`, `ExifOrientation`, `Tiff16`, `Tiff32`, `ScaleWith`, `Copy`,
-`DecodeSimple`, `ReadSimple`, `OpenFrames` and `DoneFrames`, and the structs `ImgSimple` and `ImgFrames`) is how it works, and may change.
+`DecodeSimple`, `ReadSimple`, `OpenFrames` and `DoneFrames`, the methods ending in `For` and `Mine` and `Ours`, and the
+structs `ImgSimple` and `ImgFrames`) is how it works, and may change.
 
 | Name | What it is |
 |---|---|
@@ -51,6 +52,7 @@ These names are the API. Everything else the library declares (`ImgBmp`, `ImgBmp
 | `Img.max_pixels` | The most pixels an image may have. 0, as it starts, means `Img.DEFAULT_MAX_PIXELS` (16,777,216: 4096 by 4096, 64 MB of pixels) |
 | `Img.orientation` | The last image's EXIF orientation, 1 to 8 (1 when it has none, and for BMP) |
 | `Img.ignore_orientation` | False, as it starts: images are turned to their orientation. True leaves the pixels as stored |
+| `ImgReader` | For a program that reads pictures on more than one thread: a struct each thread has its own of, with the methods `Decode`, `DecodeBmp`, `DecodePng`, `DecodeJpeg`, `DecodeGif`, `DecodeWebp`, `DecodeTiff`, `DecodeAvif`, `DecodeSvg`, `OpenAnimation`, `OpenGifAnimation`, `NextFrame`, `Scale` and `EncodePng`, which are `Img`'s, but leave why one failed in the reader's `error` and the image's orientation in its `orientation`, not in `Img.error` and `Img.orientation`, which every thread shares (since 1.2.1). `ImgReader reader;` then `(reader.Decode: bytes length)`. PHI warns about a thread that calls `Img`'s own, which write those |
 
 **A bad file** gives 0 and a reason, never a crash or a hang. **Sizes are checked first:** a file that
 says it's bigger than `max_pixels` is refused before any memory is taken for it, so a small file can't

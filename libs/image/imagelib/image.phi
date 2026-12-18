@@ -46,6 +46,64 @@ struct.ImgAnimation
 	ptr<ImgFrames> frames;  # an animated PNG's or WebP's; both 0 for a still image
 }
 
+# Reading pictures on more than one thread: each thread has an ImgReader of its own, whose
+# methods are Img's of the same names, but say why one failed, and the image's orientation, in the
+# reader, not in Img.error and Img.orientation, which every thread shares (and which a thread
+# that calls Img's own is warned about writing).
+#
+#   ImgReader reader;
+#   ptr<ImgImage> image: (reader.Decode: bytes length);
+#   if image is 0
+#       log 'bad image: ' reader.error '\n';
+#   ;;
+struct.ImgReader
+{
+	str error: [383];   # why its last call failed
+	u32 orientation;    # its last image's EXIF orientation, 1 to 8 (1: as stored, or none)
+
+	[Decode: ptr<u8> data: 0; u32 length: 0; : ptr<ImgImage>]
+	[end: (Img.DecodeFor: data length self)]
+
+	[DecodeTiff: ptr<u8> data: 0; u32 length: 0; : ptr<ImgImage>]
+	[end: (Img.DecodeTiffFor: data length self)]
+
+	[DecodeAvif: ptr<u8> data: 0; u32 length: 0; : ptr<ImgImage>]
+	[end: (Img.DecodeAvifFor: data length self)]
+
+	[DecodeSvg: ptr<u8> data: 0; u32 length: 0; : ptr<ImgImage>]
+	[end: (Img.DecodeSvgFor: data length self)]
+
+	[DecodeBmp: ptr<u8> data: 0; u32 length: 0; : ptr<ImgImage>]
+	[end: (Img.DecodeBmpFor: data length self)]
+
+	[DecodeWebp: ptr<u8> data: 0; u32 length: 0; : ptr<ImgImage>]
+	[end: (Img.DecodeWebpFor: data length self)]
+
+	[DecodePng: ptr<u8> data: 0; u32 length: 0; : ptr<ImgImage>]
+	[end: (Img.DecodePngFor: data length self)]
+
+	[DecodeJpeg: ptr<u8> data: 0; u32 length: 0; : ptr<ImgImage>]
+	[end: (Img.DecodeJpegFor: data length self)]
+
+	[DecodeGif: ptr<u8> data: 0; u32 length: 0; : ptr<ImgImage>]
+	[end: (Img.DecodeGifFor: data length self)]
+
+	[OpenAnimation: ptr<u8> data: 0; u32 length: 0; : ptr<ImgAnimation>]
+	[end: (Img.OpenAnimationFor: data length self)]
+
+	[OpenGifAnimation: ptr<u8> data: 0; u32 length: 0; : ptr<ImgAnimation>]
+	[end: (Img.OpenGifAnimationFor: data length self)]
+
+	[NextFrame: ptr<ImgAnimation> a: 0; : bln]
+	[end: (Img.NextFrameFor: a self)]
+
+	[Scale: ptr<ImgImage> image: 0; int new_w: 0; int new_h: 0; int how: 1; : ptr<ImgImage>]
+	[end: (Img.ScaleFor: image new_w new_h how self)]
+
+	[EncodePng: ptr<ImgImage> image: 0; int level: 6; ptr<u32> size_out: 0; : ptr<u8>]
+	[end: (Img.EncodePngFor: image level size_out self)]
+}
+
 phi.Img:Library
 {
 	const int UNKNOWN: 0;
@@ -85,6 +143,18 @@ phi.Img:Library
 	u32 max_pixels;     # the most pixels an image may have; 0 means DEFAULT_MAX_PIXELS
 	u32 orientation;    # the last image's EXIF orientation, 1 to 8 (1: as stored, or none)
 	bln ignore_orientation;     # true: leave the pixels as stored, whatever the orientation says
+
+	# a reader for one of Img's own calls, from what Img.error and Img.orientation say now, and
+	# back into them after it (the calls without a reader are these, and those with one Img's *For)
+	[Mine: ptr<ImgReader> r: 0;]
+		r.error is error;
+		r.orientation is orientation;
+	[end]
+
+	[Ours: ptr<ImgReader> r: 0;]
+		error is r.error;
+		orientation is r.orientation;
+	[end]
 
 	# which format the bytes are in, from their first few: Img.BMP, Img.PNG and the rest, or Img.UNKNOWN
 	[Format: ptr<u8> data: 0; u32 length: 0; : int]
@@ -139,57 +209,71 @@ phi.Img:Library
 
 	# an image in any format imagelib reads; 0 if it can't be read, with the reason in error
 	[Decode: ptr<u8> data: 0; u32 length: 0; : ptr<ImgImage>]
+		ImgReader r;
+		call Mine: addr r;
+		ptr<ImgImage> got: (DecodeFor: data length addr r);
+		call Ours: addr r;
+	[end: got]
+
+	[DecodeFor: ptr<u8> data: 0; u32 length: 0; ptr<ImgReader> r: 0; : ptr<ImgImage>]
 		when (Format: data length)
 			is BMP
-				return (DecodeBmp: data length);
+				return (DecodeBmpFor: data length r);
 			;;
 			is PNG
-				return (DecodePng: data length);
+				return (DecodePngFor: data length r);
 			;;
 			is JPEG
-				return (DecodeJpeg: data length);
+				return (DecodeJpegFor: data length r);
 			;;
 			is GIF
-				return (DecodeGif: data length);
+				return (DecodeGifFor: data length r);
 			;;
 			is WEBP
-				return (DecodeWebp: data length);
+				return (DecodeWebpFor: data length r);
 			;;
 			is AVIF
-				return (DecodeAvif: data length);
+				return (DecodeAvifFor: data length r);
 			;;
 			is HEIC
-				return (DecodeBy: avif data length 'HEIC');
+				return (DecodeByFor: avif data length 'HEIC' r);
 			;;
 			is TIFF
-				return (DecodeTiff: data length);
+				return (DecodeTiffFor: data length r);
 			;;
 			is SVG
-				return (DecodeSvg: data length);
+				return (DecodeSvgFor: data length r);
 			;;
 			is PNM QOI TGA ICO
-				return (DecodeSimple: data length (Format: data length));
+				return (DecodeSimpleFor: data length (Format: data length) r);
 			;;
 		;;
-		error is 'not an image format imagelib reads';
+		r.error is 'not an image format imagelib reads';
 	[end: 0]
 
 	# a TIFF file's first picture; 0 if it can't be read, with the reason in error
 	[DecodeTiff: ptr<u8> data: 0; u32 length: 0; : ptr<ImgImage>]
-		error is '';
-		orientation is 1;
+		ImgReader r;
+		call Mine: addr r;
+		ptr<ImgImage> got: (DecodeTiffFor: data length addr r);
+		call Ours: addr r;
+	[end: got]
+
+	[DecodeTiffFor: ptr<u8> data: 0; u32 length: 0; ptr<ImgReader> r: 0; : ptr<ImgImage>]
+		r.error is '';
+		r.orientation is 1;
 		if data is 0 or length < 8 or length > 0x7FFFFFFF
-			error is 'too short for a TIFF, or more than 2 GB';
+			r.error is 'too short for a TIFF, or more than 2 GB';
 			return 0;
 		;;
 		ptr<ImgTiff> d: new ImgTiff;
 		if d is 0
-			error is 'out of memory';
+			r.error is 'out of memory';
 			return 0;
 		;;
 		call Mem.Fill: d as ptr<u8> 0 sizeof ImgTiff;
 		if call d.Read: data (data as u8[length]) (Limit) throws err
-			call Failed: err.kind err.text err.message;
+			call FailedFor: err.kind err.text err.message r;
 			call Free: d.image;
 			d.image is 0;
 		;;
@@ -212,34 +296,48 @@ phi.Img:Library
 		if turn < 1 or turn > 8
 			turn is 1;
 		;;
-		error is '';
-	[end: (Turned: image turn)]
+		r.error is '';
+	[end: (TurnedFor: image turn r)]
 
 	# an AVIF file, by the program's decoder; 0 if it can't be read, with the reason in error
 	[DecodeAvif: ptr<u8> data: 0; u32 length: 0; : ptr<ImgImage>]
-	[end: (DecodeBy: avif data length 'AVIF')]
+		ImgReader r;
+		call Mine: addr r;
+		ptr<ImgImage> got: (DecodeAvifFor: data length addr r);
+		call Ours: addr r;
+	[end: got]
+
+	[DecodeAvifFor: ptr<u8> data: 0; u32 length: 0; ptr<ImgReader> r: 0; : ptr<ImgImage>]
+	[end: (DecodeByFor: avif data length 'AVIF' r)]
 
 	# an SVG, as a picture, by the program's
 	[DecodeSvg: ptr<u8> data: 0; u32 length: 0; : ptr<ImgImage>]
-	[end: (DecodeBy: svg data length 'SVG')]
+		ImgReader r;
+		call Mine: addr r;
+		ptr<ImgImage> got: (DecodeSvgFor: data length addr r);
+		call Ours: addr r;
+	[end: got]
 
-	[DecodeBy: method<ptr<u8> u32 u32 ptr<int>: ptr<u32>> decoder: 0; ptr<u8> data: 0; u32 length: 0; ptr<u8> name: 0; : ptr<ImgImage>]
-		error is '';
-		orientation is 1;
+	[DecodeSvgFor: ptr<u8> data: 0; u32 length: 0; ptr<ImgReader> r: 0; : ptr<ImgImage>]
+	[end: (DecodeByFor: svg data length 'SVG' r)]
+
+	[DecodeByFor: method<ptr<u8> u32 u32 ptr<int>: ptr<u32>> decoder: 0; ptr<u8> data: 0; u32 length: 0; ptr<u8> name: 0; ptr<ImgReader> r: 0; : ptr<ImgImage>]
+		r.error is '';
+		r.orientation is 1;
 		if decoder is 0
-			error is name ', which this program has no decoder for';
+			r.error is name ', which this program has no decoder for';
 			return 0;
 		;;
 		int size: 0 0;
 		ptr<u32> px: (decoder: data length (Limit) addr size);
 		if px is 0
-			error is 'the ' name ' can't be read';
+			r.error is 'the ' name ' can't be read';
 			return 0;
 		;;
 		ptr<ImgImage> image: new ImgImage;
 		if image is 0
 			free px;
-			error is 'out of memory';
+			r.error is 'out of memory';
 			return 0;
 		;;
 		image.w is size:0;
@@ -301,23 +399,23 @@ phi.Img:Library
 
 	# a PNM, QOI, TGA or ICO file (format says which: Format's answer); 0 if it can't be read, with the
 	# reason in error
-	[DecodeSimple: ptr<u8> data: 0; u32 length: 0; int format: 0; : ptr<ImgImage>]
-		error is '';
-		orientation is 1;
+	[DecodeSimpleFor: ptr<u8> data: 0; u32 length: 0; int format: 0; ptr<ImgReader> r: 0; : ptr<ImgImage>]
+		r.error is '';
+		r.orientation is 1;
 		if data is 0 or length is 0 or length > 0x7FFFFFFF
-			error is 'no data was given, or more than 2 GB';
+			r.error is 'no data was given, or more than 2 GB';
 			return 0;
 		;;
 		ptr<ImgSimple> d: new ImgSimple;
 		if d is 0
-			error is 'out of memory';
+			r.error is 'out of memory';
 			return 0;
 		;;
 		d.image is 0;
 		d.made is 0;
 		d.limit is (Limit);
 		if call ReadSimple: d data length format throws err
-			call Failed: err.kind err.text err.message;
+			call FailedFor: err.kind err.text err.message r;
 			call Free: d.image;
 			d.image is 0;
 		;;
@@ -350,27 +448,34 @@ phi.Img:Library
 
 	# a BMP file; 0 if it can't be read, with the reason in error
 	[DecodeBmp: ptr<u8> data: 0; u32 length: 0; : ptr<ImgImage>]
-		error is '';
-		orientation is 1;
+		ImgReader r;
+		call Mine: addr r;
+		ptr<ImgImage> got: (DecodeBmpFor: data length addr r);
+		call Ours: addr r;
+	[end: got]
+
+	[DecodeBmpFor: ptr<u8> data: 0; u32 length: 0; ptr<ImgReader> r: 0; : ptr<ImgImage>]
+		r.error is '';
+		r.orientation is 1;
 		if data is 0 and length > 0
-			error is 'no data was given';
+			r.error is 'no data was given';
 			return 0;
 		;;
 		if length > 0x7FFFFFFF
-			error is 'more than 2 GB of data';
+			r.error is 'more than 2 GB of data';
 			return 0;
 		;;
 		ptr<ImgBmp> d: new ImgBmp;
 		if d is 0
-			error is 'out of memory';
+			r.error is 'out of memory';
 			return 0;
 		;;
 		if call d.Read: data length (Limit) throws err
 			if err.kind is ErrorKind.THROWN
-				error is err.text;
+				r.error is err.text;
 			;;
 			else
-				error is err.message;
+				r.error is err.message;
 			;;
 			call Free: d.image;
 			call Done: d;
@@ -383,28 +488,35 @@ phi.Img:Library
 	# a WebP file, lossless or lossy (of an animation, its first frame); 0 if it can't be read,
 	# with the reason in error
 	[DecodeWebp: ptr<u8> data: 0; u32 length: 0; : ptr<ImgImage>]
-		error is '';
-		orientation is 1;
+		ImgReader r;
+		call Mine: addr r;
+		ptr<ImgImage> got: (DecodeWebpFor: data length addr r);
+		call Ours: addr r;
+	[end: got]
+
+	[DecodeWebpFor: ptr<u8> data: 0; u32 length: 0; ptr<ImgReader> r: 0; : ptr<ImgImage>]
+		r.error is '';
+		r.orientation is 1;
 		if data is 0 and length > 0
-			error is 'no data was given';
+			r.error is 'no data was given';
 			return 0;
 		;;
 		if length > 0x7FFFFFFF
-			error is 'more than 2 GB of data';
+			r.error is 'more than 2 GB of data';
 			return 0;
 		;;
 		ptr<ImgWebp> d: new ImgWebp;
 		if d is 0
-			error is 'out of memory';
+			r.error is 'out of memory';
 			return 0;
 		;;
 		call Mem.Fill: d 0 sizeof ImgWebp;
 		if call d.Read: data length (Limit) throws err
 			if err.kind is ErrorKind.THROWN
-				error is err.text;
+				r.error is err.text;
 			;;
 			else
-				error is err.message;
+				r.error is err.message;
 			;;
 			call Free: d.image;
 			call DoneWebp: d;
@@ -422,27 +534,34 @@ phi.Img:Library
 
 	# a PNG file; 0 if it can't be read, with the reason in error
 	[DecodePng: ptr<u8> data: 0; u32 length: 0; : ptr<ImgImage>]
-		error is '';
-		orientation is 1;
+		ImgReader r;
+		call Mine: addr r;
+		ptr<ImgImage> got: (DecodePngFor: data length addr r);
+		call Ours: addr r;
+	[end: got]
+
+	[DecodePngFor: ptr<u8> data: 0; u32 length: 0; ptr<ImgReader> r: 0; : ptr<ImgImage>]
+		r.error is '';
+		r.orientation is 1;
 		if data is 0 and length > 0
-			error is 'no data was given';
+			r.error is 'no data was given';
 			return 0;
 		;;
 		if length > 0x7FFFFFFF
-			error is 'more than 2 GB of data';
+			r.error is 'more than 2 GB of data';
 			return 0;
 		;;
 		ptr<ImgPng> d: new ImgPng;
 		if d is 0
-			error is 'out of memory';
+			r.error is 'out of memory';
 			return 0;
 		;;
 		if call d.Read: data length (Limit) throws err
 			if err.kind is ErrorKind.THROWN
-				error is err.text;
+				r.error is err.text;
 			;;
 			else
-				error is err.message;
+				r.error is err.message;
 			;;
 			call Free: d.image;
 			call DonePng: d;
@@ -451,31 +570,38 @@ phi.Img:Library
 		ptr<ImgImage> image: d.image;
 		u32 turn: d.exif;
 		call DonePng: d;
-	[end: (Turned: image turn)]
+	[end: (TurnedFor: image turn r)]
 
 	# a JPEG file; 0 if it can't be read, with the reason in error
 	[DecodeJpeg: ptr<u8> data: 0; u32 length: 0; : ptr<ImgImage>]
-		error is '';
-		orientation is 1;
+		ImgReader r;
+		call Mine: addr r;
+		ptr<ImgImage> got: (DecodeJpegFor: data length addr r);
+		call Ours: addr r;
+	[end: got]
+
+	[DecodeJpegFor: ptr<u8> data: 0; u32 length: 0; ptr<ImgReader> r: 0; : ptr<ImgImage>]
+		r.error is '';
+		r.orientation is 1;
 		if data is 0 and length > 0
-			error is 'no data was given';
+			r.error is 'no data was given';
 			return 0;
 		;;
 		if length > 0x7FFFFFFF
-			error is 'more than 2 GB of data';
+			r.error is 'more than 2 GB of data';
 			return 0;
 		;;
 		ptr<ImgJpeg> d: new ImgJpeg;
 		if d is 0
-			error is 'out of memory';
+			r.error is 'out of memory';
 			return 0;
 		;;
 		if call d.Read: data length (Limit) throws err
 			if err.kind is ErrorKind.THROWN
-				error is err.text;
+				r.error is err.text;
 			;;
 			else
-				error is err.message;
+				r.error is err.message;
 			;;
 			call Free: d.image;
 			call DoneJpeg: d;
@@ -484,11 +610,18 @@ phi.Img:Library
 		ptr<ImgImage> image: d.image;
 		u32 turn: d.exif;
 		call DoneJpeg: d;
-	[end: (Turned: image turn)]
+	[end: (TurnedFor: image turn r)]
 
 	# a GIF file's first frame (Img.OpenAnimation gives the rest); 0 if it can't be read, with the reason in error
 	[DecodeGif: ptr<u8> data: 0; u32 length: 0; : ptr<ImgImage>]
-		ptr<ImgGif> d: (OpenGif: data length);
+		ImgReader r;
+		call Mine: addr r;
+		ptr<ImgImage> got: (DecodeGifFor: data length addr r);
+		call Ours: addr r;
+	[end: got]
+
+	[DecodeGifFor: ptr<u8> data: 0; u32 length: 0; ptr<ImgReader> r: 0; : ptr<ImgImage>]
+		ptr<ImgGif> d: (OpenGifFor: data length r);
 		if d is 0
 			return 0;
 		;;
@@ -498,40 +631,40 @@ phi.Img:Library
 	[end: image]
 
 	# a GIF read as far as its first frame; 0 if it can't be, with the reason in error
-	[OpenGif: ptr<u8> data: 0; u32 length: 0; : ptr<ImgGif>]
-		error is '';
-		orientation is 1;
+	[OpenGifFor: ptr<u8> data: 0; u32 length: 0; ptr<ImgReader> r: 0; : ptr<ImgGif>]
+		r.error is '';
+		r.orientation is 1;
 		if data is 0 and length > 0
-			error is 'no data was given';
+			r.error is 'no data was given';
 			return 0;
 		;;
 		if length > 0x7FFFFFFF
-			error is 'more than 2 GB of data';
+			r.error is 'more than 2 GB of data';
 			return 0;
 		;;
 		ptr<ImgGif> d: new ImgGif;
 		if d is 0
-			error is 'out of memory';
+			r.error is 'out of memory';
 			return 0;
 		;;
 		if call d.Open: data length (Limit) throws err
-			call Failed: err.kind err.text err.message;
+			call FailedFor: err.kind err.text err.message r;
 			call DoneGif: d;
 			return 0;
 		;;
 		if call d.Next throws err
-			call Failed: err.kind err.text err.message;
+			call FailedFor: err.kind err.text err.message r;
 			call DoneGif: d;
 			return 0;
 		;;
 	[end: d]
 
-	[Failed: ErrorKind kind; str text; str message;]
+	[FailedFor: ErrorKind kind; str text; str message; ptr<ImgReader> r: 0;]
 		if kind is ErrorKind.THROWN
-			error is text;
+			r.error is text;
 		;;
 		else
-			error is message;
+			r.error is message;
 		;;
 	[end]
 
@@ -548,12 +681,19 @@ phi.Img:Library
 	# format opens: a still image is an animation of one frame. data must stay as it is until
 	# CloseAnimation.
 	[OpenAnimation: ptr<u8> data: 0; u32 length: 0; : ptr<ImgAnimation>]
+		ImgReader r;
+		call Mine: addr r;
+		ptr<ImgAnimation> got: (OpenAnimationFor: data length addr r);
+		call Ours: addr r;
+	[end: got]
+
+	[OpenAnimationFor: ptr<u8> data: 0; u32 length: 0; ptr<ImgReader> r: 0; : ptr<ImgAnimation>]
 		if (Format: data length) is GIF
-			return (OpenGifAnimation: data length);
+			return (OpenGifAnimationFor: data length r);
 		;;
 		int kind: (Animated: data length);
 		if kind is not UNKNOWN
-			ptr<ImgAnimation> moving: (OpenFrames: data length kind is WEBP);
+			ptr<ImgAnimation> moving: (OpenFramesFor: data length (kind is WEBP) r);
 			if moving is not 0
 				return moving;
 			;;
@@ -561,10 +701,10 @@ phi.Img:Library
 		;;
 		ptr<ImgAnimation> a: new ImgAnimation;
 		if a is 0
-			error is 'out of memory';
+			r.error is 'out of memory';
 			return 0;
 		;;
-		a.frame is (Decode: data length);
+		a.frame is (DecodeFor: data length r);
 		if a.frame is 0
 			free a;
 			return 0;
@@ -643,9 +783,9 @@ phi.Img:Library
 	[end: images]
 
 	# an animated PNG or WebP, with its first frame drawn; 0 if it can't be read, with the reason in error
-	[OpenFrames: ptr<u8> data: 0; u32 length: 0; bln webp: false; : ptr<ImgAnimation>]
-		error is '';
-		orientation is 1;
+	[OpenFramesFor: ptr<u8> data: 0; u32 length: 0; bln webp: false; ptr<ImgReader> r: 0; : ptr<ImgAnimation>]
+		r.error is '';
+		r.orientation is 1;
 		ptr<ImgAnimation> a: new ImgAnimation;
 		ptr<ImgFrames> d: new ImgFrames;
 		if a is 0 or d is 0
@@ -655,22 +795,22 @@ phi.Img:Library
 			if d is not 0
 				free d;
 			;;
-			error is 'out of memory';
+			r.error is 'out of memory';
 			return 0;
 		;;
 		call Mem.Fill: a as ptr<u8> 0 sizeof ImgAnimation;
 		call Mem.Fill: d as ptr<u8> 0 sizeof ImgFrames;
 		if call d.Open: data length (Limit) webp throws err
-			call Failed: err.kind err.text err.message;
+			call FailedFor: err.kind err.text err.message r;
 			d.ended is true;
 		;;
 		elif call d.Next throws err
-			call Failed: err.kind err.text err.message;
+			call FailedFor: err.kind err.text err.message r;
 			d.more is false;
 		;;
 		if not d.more
-			if error.len is 0
-				error is 'an animation with no frames';
+			if r.error.len is 0
+				r.error is 'an animation with no frames';
 			;;
 			call DoneFrames: d;
 			free a;
@@ -698,12 +838,19 @@ phi.Img:Library
 	# a GIF file as an animation, whatever its first bytes say; 0 if it can't be read, with the
 	# reason in error
 	[OpenGifAnimation: ptr<u8> data: 0; u32 length: 0; : ptr<ImgAnimation>]
+		ImgReader r;
+		call Mine: addr r;
+		ptr<ImgAnimation> got: (OpenGifAnimationFor: data length addr r);
+		call Ours: addr r;
+	[end: got]
+
+	[OpenGifAnimationFor: ptr<u8> data: 0; u32 length: 0; ptr<ImgReader> r: 0; : ptr<ImgAnimation>]
 		ptr<ImgAnimation> a: new ImgAnimation;
 		if a is 0
-			error is 'out of memory';
+			r.error is 'out of memory';
 			return 0;
 		;;
-		ptr<ImgGif> d: (OpenGif: data length);
+		ptr<ImgGif> d: (OpenGifFor: data length r);
 		if d is 0
 			free a;
 			return 0;
@@ -719,15 +866,22 @@ phi.Img:Library
 	# The animation's next frame, drawn in a.frame: true, or false when there are no more (with the
 	# reason in error, if it's damage that ends it, or '' at its end)
 	[NextFrame: ptr<ImgAnimation> a: 0; : bln]
-		error is '';
+		ImgReader r;
+		call Mine: addr r;
+		bln got: (NextFrameFor: a addr r);
+		call Ours: addr r;
+	[end: got]
+
+	[NextFrameFor: ptr<ImgAnimation> a: 0; ptr<ImgReader> r: 0; : bln]
+		r.error is '';
 		if a is not 0 and a.frames is not 0
 			ptr<ImgFrames> f: a.frames;
 			if call f.Next throws err
-				call Failed: err.kind err.text err.message;
+				call FailedFor: err.kind err.text err.message r;
 				f.ended is true;
 				return false;
 			;;
-			error is '';
+			r.error is '';
 			a.loops is f.loops;
 			if not f.more
 				return false;
@@ -741,7 +895,7 @@ phi.Img:Library
 		;;
 		ptr<ImgGif> d: a.gif;
 		if call d.Next throws err
-			call Failed: err.kind err.text err.message;
+			call FailedFor: err.kind err.text err.message r;
 			d.ended is true;
 			return false;
 		;;
@@ -770,16 +924,16 @@ phi.Img:Library
 
 	# A decoded image turned to its EXIF orientation (0: none), unless ignore_orientation; and
 	# orientation set. 0 if there isn't the memory to turn it, with the reason in error.
-	[Turned: ptr<ImgImage> image: 0; u32 turn: 0; : ptr<ImgImage>]
+	[TurnedFor: ptr<ImgImage> image: 0; u32 turn: 0; ptr<ImgReader> r: 0; : ptr<ImgImage>]
 		if turn is 0
 			turn is 1;
 		;;
-		orientation is turn;
+		r.orientation is turn;
 		if turn is 1 or ignore_orientation
 			return image;
 		;;
 		if not (Orient: image turn)
-			error is 'out of memory to turn the image to its orientation';
+			r.error is 'out of memory to turn the image to its orientation';
 			call Free: image;
 			return 0;
 		;;
@@ -912,26 +1066,33 @@ phi.Img:Library
 	# image, which the caller frees (the old one is left as it was); 0 if it can't be, with the reason
 	# in error. The new size counts against max_pixels.
 	[Scale: ptr<ImgImage> image: 0; int new_w: 0; int new_h: 0; int how: 1; : ptr<ImgImage>]
-		error is '';
+		ImgReader r;
+		call Mine: addr r;
+		ptr<ImgImage> got: (ScaleFor: image new_w new_h how addr r);
+		call Ours: addr r;
+	[end: got]
+
+	[ScaleFor: ptr<ImgImage> image: 0; int new_w: 0; int new_h: 0; int how: 1; ptr<ImgReader> r: 0; : ptr<ImgImage>]
+		r.error is '';
 		if image is 0 or image.pixels is 0 or image.w <= 0 or image.h <= 0
-			error is 'no image was given';
+			r.error is 'no image was given';
 			return 0;
 		;;
 		if new_w <= 0 or new_h <= 0
-			error is 'a size of no pixels: ' new_w ' by ' new_h;
+			r.error is 'a size of no pixels: ' new_w ' by ' new_h;
 			return 0;
 		;;
 		if how is not NEAREST and how is not BILINEAR
-			error is 'not a way of scaling imagelib has';
+			r.error is 'not a way of scaling imagelib has';
 			return 0;
 		;;
 		if (new_w as u64) * (new_h as u64) > (Limit) as u64
-			error is new_w ' by ' new_h ' is more than the limit of ' (Limit) ' pixels';
+			r.error is new_w ' by ' new_h ' is more than the limit of ' (Limit) ' pixels';
 			return 0;
 		;;
 		ptr<ImgScaler> s: new ImgScaler;
 		if s is 0
-			error is 'scaled of memory';
+			r.error is 'scaled of memory';
 			return 0;
 		;;
 		s.w is image.w as u32;
@@ -941,7 +1102,7 @@ phi.Img:Library
 		s.src is image.pixels;
 		ptr<ImgImage> scaled: 0;
 		if call ScaleWith: s how addr scaled throws err
-			call Failed: err.kind err.text err.message;
+			call FailedFor: err.kind err.text err.message r;
 			call Free: scaled;
 			scaled is 0;
 		;;
@@ -976,16 +1137,23 @@ phi.Img:Library
 	# for the caller to free, with their count in size_out; 0 if it can't be made, with the reason in
 	# error. level is how hard deflate works, 0 (stored) to 9; 6 if it's neither.
 	[EncodePng: ptr<ImgImage> image: 0; int level: 6; ptr<u32> size_out: 0; : ptr<u8>]
-		error is '';
+		ImgReader r;
+		call Mine: addr r;
+		ptr<u8> got: (EncodePngFor: image level size_out addr r);
+		call Ours: addr r;
+	[end: got]
+
+	[EncodePngFor: ptr<ImgImage> image: 0; int level: 6; ptr<u32> size_out: 0; ptr<ImgReader> r: 0; : ptr<u8>]
+		r.error is '';
 		if size_out is not 0
 			size_out:0 is 0;
 		;;
 		if image is 0 or image.pixels is 0 or image.w <= 0 or image.h <= 0
-			error is 'there is no image to write';
+			r.error is 'there is no image to write';
 			return 0;
 		;;
 		if image.w > 0x100000 or image.h > 0x3FFFFFFF / (image.w * 4 + 1)
-			error is 'too big to write: ' image.w ' by ' image.h;
+			r.error is 'too big to write: ' image.w ' by ' image.h;
 			return 0;
 		;;
 		if level < 0 or level > 9
@@ -993,7 +1161,7 @@ phi.Img:Library
 		;;
 		ptr<ImgPngOut> o: new ImgPngOut;
 		if o is 0
-			error is 'out of memory';
+			r.error is 'out of memory';
 			return 0;
 		;;
 		call Mem.Fill: o 0 sizeof ImgPngOut;
@@ -1001,10 +1169,10 @@ phi.Img:Library
 		ptr<u8> file: 0;
 		if call file is WritePng: o level size_out throws err
 			if err.kind is ErrorKind.THROWN
-				error is err.text;
+				r.error is err.text;
 			;;
 			else
-				error is err.message;
+				r.error is err.message;
 			;;
 			file is 0;
 		;;

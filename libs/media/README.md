@@ -143,10 +143,10 @@ file opens with `MdSource.OpenFile`.
 | `m.SeekAudio: us` | The next `ReadAudio` starts at about that time |
 | `MdMedia.Decodes: codec` → | Whether medialib decodes a codec (a container's track of one it doesn't is passed over) |
 | `MdVp8.New` → / `MdVp8.Free: d` | A VP8 decoder, which keeps the frames a stream's next frames are made from |
-| `d.Decode: frame length` → | 1: a picture (`d.out_y`, `out_u`, `out_v`, rows `d.ys` and `d.uvs` apart, `d.w` by `d.h`); 0: a frame not to show; -1: `MdVp8.error` says why |
+| `d.Decode: frame length` → | 1: a picture (`d.out_y`, `out_u`, `out_v`, rows `d.ys` and `d.uvs` apart, `d.w` by `d.h`); 0: a frame not to show; -1: `d.error` says why |
 | `d.ToArgb: pixels` | The picture as `0xAARRGGBB` (BT.601, as libwebp converts) |
 | `MdVideo.Open: m` → / `MdVideo.Free: v` | A decoder for `m`'s video, whatever its codec (VP8, H.264, AV1), or 0 (`MdMedia.error`) |
-| `v.Decode: packet` → | A packet of `m.vpackets`, in order: how many pictures are ready, or -1, or `MdVideo.AGAIN`: the packet's of another setup than the last (a Media Source that changed quality) and pictures of the one before are still to take; take them and give it again |
+| `v.Decode: packet` → | A packet of `m.vpackets`, in order: how many pictures are ready, or -1 (`v.error` says why: each decoder has its own, as `MdH264`'s, `MdHevc`'s, `MdAv1`'s, `MdVp8`'s and `MdMpeg2`'s do, so threads that each decode a video don't share one), or `MdVideo.AGAIN`: the packet's of another setup than the last (a Media Source that changed quality) and pictures of the one before are still to take; take them and give it again |
 | `v.Setup: config n` → | Another setup (H.264's avcC, HEVC's hvcC, AV1's av1C) for the packets from now on, for a caller that has no `m.v_setups` (a decoder fed copies of packets on another thread): false while pictures of the one before are still to take |
 | `v.Peek` → / `v.Take` → | Whether a picture is ready (shown at `v.ahead_us`); taking it: `v.out_y`, `out_u`, `out_v`, rows `v.ys` and `v.uvs` apart, `v.w` by `v.h`, shown at `v.us`, good until the next `Decode`. Pictures come in the order they're shown. `v.bit_depth` is 8 (a byte a sample) or, for 10-bit AV1, 10: each sample a `u16`, and `ys` and `uvs` still count bytes |
 | `v.Flush` / `v.Reset` | After the last packet (what the decoder holds back is ready) / before a seek (it goes on from a key frame; a stream that stopped at a packet it couldn't decode starts again too) |
@@ -163,10 +163,10 @@ file opens with `MdSource.OpenFile`.
 | `MdMp3.New` → / `d.Frame: data length` → | An MP3 decoder by itself: one frame to `d.pcm` (`d.channels` interleaved, `d.rate`) |
 
 | `MdVorbis.New` → / `d.Header: packet length` → / `d.Decode: packet length` → | A Vorbis decoder by itself: its three headers, then audio packets into `d.pcm` |
-| `MdAvif.Decode: data length most` → | An AVIF picture's pixels, `0xAARRGGBB`, a row at a time from the top, `MdAvif.w` by `MdAvif.h` (free them); 0 with the reason in `MdAvif.error`. `MdAvif.ForImg` is the same for imagelib's `Img.avif` |
+| `MdAvif.Decode: data length most` → | An AVIF picture's pixels, `0xAARRGGBB`, a row at a time from the top, `MdAvif.w` by `MdAvif.h` (free them); 0 with the reason in `MdAvif.error`. `MdAvif.ForImg` is the same for imagelib's `Img.avif`. One picture is read at a time: a thread that asks while another's is read waits for it (since 1.2.1; before, two at once got each other's) |
 | `MdAac.New` → / `d.Config: asc length` → / `d.Decode: block length` → | An AAC decoder by itself: its AudioSpecificConfig, then raw data blocks into `d.pcm` (1024 frames, or 2048 with SBR). `d.Sniff: block length` first, if the configuration may not say there's SBR |
 | `MdAv1Dec.New` → / `MdAv1Dec.Free: d` | An AV1 decoder by itself (a `ptr<MdAv1>`) |
-| `MdAv1Dec.Configure: d av1c length` → / `MdAv1Dec.Decode: d sample length us` → | Its setup (an av1C's, from MP4 or WebM: the sequence header), then a temporal unit's OBUs: the pictures ready, or -1 (`MdAv1Dec.error`) |
+| `MdAv1Dec.Configure: d av1c length` → / `MdAv1Dec.Decode: d sample length us` → | Its setup (an av1C's, from MP4 or WebM: the sequence header), then a temporal unit's OBUs: the pictures ready, or -1 (`d.error`) |
 | `MdAv1Dec.Take: d` → / `MdAv1Dec.Reset: d` | The next picture shown: `d.out_y`, `out_u`, `out_v`, rows `d.ys` and `d.uvs` bytes apart, `d.w` by `d.h`, at `d.out_us`, of `d.out_bit_depth` bits (above 8, `u16` samples) (good until the next `Take` or `Decode`) / before a seek (decoding goes on from a key frame) |
 | `d.run_jobs` | The program's threads, if it gives them: a `method<ptr<u8> int>` that calls `MdAv1Dec.Job: ctx i` for every `i` below `n`, on any threads at once, and returns when all are done. With it, tiles, the loop filter and the motion field are done at once; without it (0), all on the caller's thread. `MdVideo`'s decoder is `v.av1` |
 | `MdOpus.New` → / `MdOpus.Free: d` | An Opus decoder by itself (every stream of a file: SILK's, CELT's and the state between packets) |
