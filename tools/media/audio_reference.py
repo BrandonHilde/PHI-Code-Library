@@ -130,7 +130,7 @@ dec.flush().then(() => {
   console.log('PCMEND ' + total / 2);
 });
 </script></body></html>''' % (json.dumps(chunks), base64.b64encode(audio.get('priv', b'')).decode(), codec, int(audio['rate']), audio.get('ch', 2))
-d = tempfile.mkdtemp(); page = os.path.join(d, 'p.html'); open(page, 'w').write(html)
+d = tempfile.mkdtemp(); page = os.path.join(d, 'p.html'); open(page, 'w', newline='\n').write(html)
 browser = os.environ.get('REF_BROWSER')
 for c in [browser, '/Applications/Brave Browser.app/Contents/MacOS/Brave Browser', '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome']:
     if c and os.path.exists(c):

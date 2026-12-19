@@ -78,7 +78,7 @@ async function run() {
 run().catch((e) => console.log('RESULT error ' + e));
 </script></body></html>''' % {'w': w, 'h': h, 'n': frames, 'codec': codec, 'br': bitrate, 'accel': accel}
 d = tempfile.mkdtemp()
-page = os.path.join(d, 'p.html'); open(page, 'w').write(html)
+page = os.path.join(d, 'p.html'); open(page, 'w', newline='\n').write(html)
 browser = os.environ.get('REF_BROWSER')
 for c in [browser, '/Applications/Brave Browser.app/Contents/MacOS/Brave Browser', '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome']:
     if c and os.path.exists(c):
@@ -101,6 +101,6 @@ if result is None or result.startswith('error'):
 result = result[:result.rindex('}') + 1]
 r = json.loads(result)
 open(out, 'wb').write(base64.b64decode(r['stream']))
-with open(out + '.crcs', 'w') as f:
+with open(out + '.crcs', 'w', newline='\n') as f:
     for i, c in enumerate(r['crcs']): f.write('frame %d crc %s\n' % (i, c))
 print('%s: %d bytes, %d pictures' % (out, os.path.getsize(out), len(r['crcs'])))

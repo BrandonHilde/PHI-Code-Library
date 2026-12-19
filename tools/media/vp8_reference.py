@@ -60,7 +60,7 @@ for (const [key, data] of frames) {
 dec.flush().then(() => { console.log('CRCS ' + out.join(' ')); });
 </script></body></html>''' % json.dumps(frames)
 d = tempfile.mkdtemp()
-page = os.path.join(d, 'p.html'); open(page, 'w').write(html)
+page = os.path.join(d, 'p.html'); open(page, 'w', newline='\n').write(html)
 brave = os.environ.get('REF_BROWSER')
 for b in [brave, '/Applications/Brave Browser.app/Contents/MacOS/Brave Browser', '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome']:
     if b and os.path.exists(b):

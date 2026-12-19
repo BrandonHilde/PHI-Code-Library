@@ -112,7 +112,7 @@ for (const [key, data] of frames) {
 dec.flush().then(() => { setTimeout(() => console.log('CRCS ' + out.join(' ')), 200); });
 </script></body></html>''' % (json.dumps(frames), json.dumps(sorted(dump)), base64.b64encode(avcc).decode(), codec)
 d = tempfile.mkdtemp()
-page = os.path.join(d, 'p.html'); open(page, 'w').write(html)
+page = os.path.join(d, 'p.html'); open(page, 'w', newline='\n').write(html)
 browser = os.environ.get('REF_BROWSER')
 for c in [browser, '/Applications/Brave Browser.app/Contents/MacOS/Brave Browser', '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome']:
     if c and os.path.exists(c):

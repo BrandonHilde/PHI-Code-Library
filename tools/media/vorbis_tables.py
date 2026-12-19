@@ -38,5 +38,5 @@ for k in range(0, 256, 16):
 out[-1] += ';'
 out.append('}')
 dest = os.path.join(os.path.dirname(__file__), '..', '..', 'libs', 'media', 'medialib', 'vorbistables.phi')
-open(dest, 'w').write('\n'.join(out) + '\n')
+open(dest, 'w', newline='\n').write('\n'.join(out) + '\n')
 print('wrote', os.path.normpath(dest), ': shifts', min(ss), 'to', max(ss))

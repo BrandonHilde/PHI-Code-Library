@@ -217,7 +217,7 @@ def main():
     for n in range(2, 7):
         lines += method(n)
     lines.append('}')
-    with open(path, 'w') as f:
+    with open(path, 'w', newline='\n') as f:
         f.write('\n'.join(lines) + '\n')
     print('wrote', path, len(lines), 'lines')
 

@@ -137,5 +137,5 @@ out.extend(rows(dw, 16)); out[-1] += ';'
 w('}')
 dest = os.path.join(os.path.dirname(__file__), '..', '..', 'libs', 'media', 'medialib', 'mp3tables.phi')
 os.makedirs(os.path.dirname(dest), exist_ok=True)
-open(dest, 'w').write('\n'.join(out) + '\n')
+open(dest, 'w', newline='\n').write('\n'.join(out) + '\n')
 print('wrote', os.path.normpath(dest), ':', len(flat), 'codes in', len(tables), 'tables; window', min(dw), 'to', max(dw))

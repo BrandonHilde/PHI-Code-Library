@@ -143,5 +143,5 @@ out.append('\t# E-AC-3\'s gain-adaptive quantizers, from hebap 8: a for a gain o
 out.append('\t# E-AC-3\'s vectors of six for hebap 1 to 7: where each table starts, and all of them (Q15)\n' + put('vq_start', 'u16', T['vq_start']) + put('vq', 'i16', T['vq']))
 out.append('}\n')
 path = os.path.join(here, '..', '..', 'libs', 'media', 'medialib', 'ac3tables.phi')
-open(path, 'w').write(''.join(out))
+open(path, 'w', newline='\n').write(''.join(out))
 print('wrote', os.path.normpath(path), len(T['vq']), 'vector numbers')

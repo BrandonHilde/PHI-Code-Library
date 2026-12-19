@@ -72,7 +72,7 @@ def main():
         path = os.path.join(here, name)
         open(path, 'wb').write(data())
         sc.reference(path).astype('<i2').tofile(path + '.ref.raw')
-    open(os.path.join(here, 'refs.txt'), 'w').write('\n'.join(lines) + '\n')
+    open(os.path.join(here, 'refs.txt'), 'w', newline='\n').write('\n'.join(lines) + '\n')
     shutil.rmtree(sc.tmp)
 
 

@@ -164,7 +164,7 @@ def copy_methods(lib, src_name, src_cls, out_name, out_cls, names, changes, keep
             'use memory.mem;\nuse medialib.av1tables;\nuse medialib.av1state;\nuse medialib.av1bits;\n\n'
             'phi.%s:Library\n{\n') % (what, src_name, src_name, src_cls, out_cls)
     path = os.path.join(lib, out_name)
-    with open(path, 'w') as f:
+    with open(path, 'w', newline='\n') as f:
         f.write(head + s + '}\n')
     print('wrote', path)
 
@@ -188,7 +188,7 @@ def main():
     k = s.index('use ')
     s = head + s[k:]
     path = os.path.join(lib, 'av1filter16.phi')
-    with open(path, 'w') as f:
+    with open(path, 'w', newline='\n') as f:
         f.write(s)
     print('wrote', path)
     copy_methods(lib, 'av1inter.phi', 'MdAv1Inter', 'av1inter16.phi', 'MdAv1Inter16', INTER_METHODS,

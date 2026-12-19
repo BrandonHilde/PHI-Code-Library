@@ -147,5 +147,5 @@ for k in range(0, len(shorts), 32):
 out[-1] += ';'
 out.append('}')
 dest = os.path.join(os.path.dirname(__file__), '..', '..', 'libs', 'media', 'medialib', 'aactables.phi')
-open(dest, 'w').write('\n'.join(out) + '\n')
+open(dest, 'w', newline='\n').write('\n'.join(out) + '\n')
 print('wrote', os.path.normpath(dest), ':', len(lens), 'codes in 12 books; longest', max(lens))

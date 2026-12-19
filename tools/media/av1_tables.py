@@ -404,7 +404,7 @@ def main():
               '\t[end: m]',
               '}',
               '']
-    with open(OUT, 'w') as f:
+    with open(OUT, 'w', newline='\n') as f:
         f.write('\n'.join(lines))
     print('wrote %s: %d constants, %d tables, %d values (%d of Quantizer_Matrix\'s %d kept)' % (
         os.path.relpath(OUT), len(consts), len(found), sum(len(v) for d, v in found.values()) + len(qm_keep),

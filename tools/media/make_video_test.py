@@ -57,7 +57,7 @@ def switch(name, args):
     path = os.path.join(here, name + '.mp4')
     vc.ff(*args, *EXACT, path)
     ref = vc.reference(path)
-    with open(os.path.join(here, name + '.crcs'), 'w') as f:
+    with open(os.path.join(here, name + '.crcs'), 'w', newline='\n') as f:
         for us, w, h, y, uv in ref:
             f.write('%d %dx%d %d/%d\n' % ((us - ref[0][0] + 500) // 1000, w, h, y, uv))
     subprocess.run([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), 'fragment_mp4.py'), path,
@@ -78,7 +78,7 @@ def main():
         ref = vc.reference(path)
         if (name, args) in NEAR:
             vc.ff('-idct', 'faani', '-i', path, '-map', '0:v:0', '-fps_mode', 'passthrough', '-pix_fmt', 'yuv420p', '-f', 'rawvideo', path + '.yuv')
-        with open(path + '.crcs', 'w') as f:
+        with open(path + '.crcs', 'w', newline='\n') as f:
             for us, w, h, y, uv in ref:
                 f.write('%d %dx%d %d/%d\n' % ((us - ref[0][0] + 500) // 1000, w, h, y, uv))
         print(name, os.path.getsize(path), 'bytes,', len(ref), 'pictures')
