@@ -1,0 +1,430 @@
+# The busiest of VP9's loops for 8-bit video, several samples at a time (PHI's vec), for 64-bit programs: the same numbers
+# as vp9recon.phi's, sooner. 32-bit code has no vec, so medialib.phi doesn't include this: a 64-bit program that decodes
+# VP9 does, and says so once:
+#
+#   use medialib.vp9vec;
+#   call MdVp9Vec.Use;
+#
+# The subpixel filters' sums can pass what 16 bits hold (a sharp filter's, to 41,820), but a sum past 32,767 is a sample
+# of 255 whatever it is, and the six small taps' part is never far from 0: so that part is added first, then the two big
+# taps' (each under 32,768) by additions that stop at the ends, and then what's past them is kept to 0..255 as it should
+# be (libvpx's SSSE3 filters add theirs the same way).
+
+use memory.mem;
+use medialib.vp9tables;
+use medialib.vp9dct;
+use medialib.vp9recon;
+use medialib.vp9loop;
+
+phi.MdVp9Vec:Library
+{
+	[Use]
+		MdVp9Recon.fast_filter is addr Filter;
+		MdVp9Recon.fast_itx is addr Itx;
+		MdVp9Recon.fast_ready is true;
+		MdVp9Loop.fast_horiz is addr Horiz;
+		MdVp9Loop.fast_ready is true;
+	[end]
+
+	# the filter's sums for 16 samples, given their taps' samples a0 to a7 (the big taps' a3 and a4 added last, stopping
+	# at the ends), each rounded and kept to 0..255
+	[Sum: vec<u8> a0; vec<u8> a1; vec<u8> a2; vec<u8> a3; vec<u8> a4; vec<u8> a5; vec<u8> a6; vec<u8> a7; ptr<vec<i16>> k: 0; : vec<u8>]
+		vec<u8> res;
+		unsafe
+			vec<i16> lo: (a0.Widen) as vec<i16> * k:0 + (a1.Widen) as vec<i16> * k:1 + (a2.Widen) as vec<i16> * k:2 + (a5.Widen) as vec<i16> * k:5 + (a6.Widen) as vec<i16> * k:6 + (a7.Widen) as vec<i16> * k:7;
+			lo is (lo.AddSat: (a3.Widen) as vec<i16> * k:3);
+			lo is (lo.AddSat: (a4.Widen) as vec<i16> * k:4);
+			vec<i16> hi: (a0.WidenHigh) as vec<i16> * k:0 + (a1.WidenHigh) as vec<i16> * k:1 + (a2.WidenHigh) as vec<i16> * k:2 + (a5.WidenHigh) as vec<i16> * k:5 + (a6.WidenHigh) as vec<i16> * k:6 + (a7.WidenHigh) as vec<i16> * k:7;
+			hi is (hi.AddSat: (a3.WidenHigh) as vec<i16> * k:3);
+			hi is (hi.AddSat: (a4.WidenHigh) as vec<i16> * k:4);
+			lo is (lo.AddSat: k:8) >> 7;
+			lo is (lo.SubSat: k:9);
+			hi is (hi.AddSat: k:8) >> 7;
+			hi is (hi.SubSat: k:9);
+			vec<i8> n: (lo.Narrow: hi);
+			res is (n as vec<u8>) ^ k:10 as vec<u8>;
+		;;
+	[end: res]
+
+	# a kernel's taps, each in every lane, and the rounding (64), 128, and 0x80 in every byte
+	[Kernel: ptr<i16> k: 0; ptr<vec<i16>> kv: 0;]
+		unsafe
+			while int i: 0; i < 8; i++;
+				kv:i is k:i;
+			;;
+			kv:8 is 64;
+			kv:9 is 128;
+			kv:10 is -32640;
+		;;
+	[end]
+
+	# MdVp9Recon.Filter's: an unscaled prediction of w by h (4 to 64), its 2D form through tmp
+	[Filter: ptr<u8> src: 0; int ss: 0; ptr<u8> dst: 0; int ds: 0; int w: 4; int h: 4; int fx: 0; int fy: 0; ptr<i16> kernel: 0; bln avg: false; ptr<u8> tmp: 0;]
+		if fx is not 0 and fy is not 0
+			call Across: src - 3 * ss - 3 ss tmp 64 w h + 7 kernel + fx * 16 false;
+			call Down: tmp 64 dst ds w h kernel + fy * 16 avg;
+			return;
+		;;
+		if fx is not 0
+			call Across: src - 3 ss dst ds w h kernel + fx * 16 avg;
+			return;
+		;;
+		if fy is not 0
+			call Down: src - 3 * ss ss dst ds w h kernel + fy * 16 avg;
+			return;
+		;;
+		unsafe
+			while int r: 0; r < h; r++;
+				ptr<u8> s: src + r * ss;
+				ptr<u8> o: dst + r * ds;
+				int c: 0;
+				while c < w
+					ptr<vec<u8>> p: (s + c) as ptr<vec<u8>>;
+					call Store: o + c p:0 w - c avg;
+					c++ 16;
+				;;
+			;;
+		;;
+	[end]
+
+	# the filter across: each row of the w by h block from src (its first tap's samples) into dst
+	[Across: ptr<u8> src: 0; int ss: 0; ptr<u8> dst: 0; int ds: 0; int w: 4; int h: 4; ptr<i16> k: 0; bln avg: false;]
+		vec<i16> kv[11];
+		call Kernel: k addr kv;
+		unsafe
+			while int r: 0; r < h; r++;
+				ptr<u8> s: src + r * ss;
+				ptr<u8> o: dst + r * ds;
+				int c: 0;
+				while c < w
+					ptr<vec<u8>> p: (s + c) as ptr<vec<u8>>;
+					ptr<vec<u8>> p1: (s + c + 1) as ptr<vec<u8>>;
+					ptr<vec<u8>> p2: (s + c + 2) as ptr<vec<u8>>;
+					ptr<vec<u8>> p3: (s + c + 3) as ptr<vec<u8>>;
+					ptr<vec<u8>> p4: (s + c + 4) as ptr<vec<u8>>;
+					ptr<vec<u8>> p5: (s + c + 5) as ptr<vec<u8>>;
+					ptr<vec<u8>> p6: (s + c + 6) as ptr<vec<u8>>;
+					ptr<vec<u8>> p7: (s + c + 7) as ptr<vec<u8>>;
+					vec<u8> v: (Sum: p:0 p1:0 p2:0 p3:0 p4:0 p5:0 p6:0 p7:0 addr kv);
+					call Store: o + c v w - c avg;
+					c++ 16;
+				;;
+			;;
+		;;
+	[end]
+
+	# the filter down: each column of 16 from src (its first tap's row) into dst, the rows read once each
+	[Down: ptr<u8> src: 0; int ss: 0; ptr<u8> dst: 0; int ds: 0; int w: 4; int h: 4; ptr<i16> k: 0; bln avg: false;]
+		vec<i16> kv[11];
+		call Kernel: k addr kv;
+		unsafe
+			int c: 0;
+			while c < w
+				ptr<u8> s: src + c;
+				ptr<vec<u8>> q: s as ptr<vec<u8>>;
+				vec<u8> a0: q:0;
+				q is q + ss;
+				vec<u8> a1: q:0;
+				q is q + ss;
+				vec<u8> a2: q:0;
+				q is q + ss;
+				vec<u8> a3: q:0;
+				q is q + ss;
+				vec<u8> a4: q:0;
+				q is q + ss;
+				vec<u8> a5: q:0;
+				q is q + ss;
+				vec<u8> a6: q:0;
+				q is q + ss;
+				ptr<u8> o: dst + c;
+				while int r: 0; r < h; r++;
+					vec<u8> a7: q:0;
+					vec<u8> v: (Sum: a0 a1 a2 a3 a4 a5 a6 a7 addr kv);
+					call Store: o v w - c avg;
+					a0 is a1;
+					a1 is a2;
+					a2 is a3;
+					a3 is a4;
+					a4 is a5;
+					a5 is a6;
+					a6 is a7;
+					q is q + ss;
+					o is o + ds;
+				;;
+				c++ 16;
+			;;
+		;;
+	[end]
+
+	# the first w of v's 16 samples at o, or (avg) their averages with what's there
+	[Store: ptr<u8> o: 0; vec<u8> v; int w: 16; bln avg: false;]
+		unsafe
+			ptr<vec<u8>> q: o as ptr<vec<u8>>;
+			if avg
+				v is (v.Average: q:0);
+			;;
+			if w >= 16
+				q:0 is v;
+			;;
+			elif w is 8
+				ptr<u64> q8: o as ptr<u64>;
+				vec<u64> x: v as vec<u64>;
+				q8:0 is x:0;
+			;;
+			else
+				ptr<u32> q4: o as ptr<u32>;
+				vec<u32> x4: v as vec<u32>;
+				q4:0 is x4:0;
+			;;
+		;;
+	[end]
+
+	# MdVp9Recon.Itx8's: the 2D inverse transform added to dst, four rows (then four columns) at once; the coefficients
+	# left zero
+	[Itx: ptr<int> c: 0; ptr<u8> dst: 0; int stride: 0; int tx: 0; int tx_type: 0; ptr<u8> work: 0; int most: 32;]
+		int n: 4 << tx;
+		int shift: 4;
+		if n is 8
+			shift is 5;
+		;;
+		elif n >= 16
+			shift is 6;
+		;;
+		bln row_adst: (tx_type is 2 or tx_type is 3);
+		bln col_adst: (tx_type is 1 or tx_type is 3);
+		ptr<vec<int>> v: work as ptr<vec<int>>;
+		int rows: 0;
+		unsafe
+			int i: 0;
+			while i < most
+				ptr<int> r0: c + i * n * 4;
+				bln any: false;
+				while int j: 0; j < 4 * n; j++;
+					if r0:j is not 0
+						any is true;
+						break;
+					;;
+				;;
+				if any
+					ptr<int> r1: r0 + n * 4;
+					ptr<int> r2: r1 + n * 4;
+					ptr<int> r3: r2 + n * 4;
+					while int j: 0; j < n; j++;
+						vec<int> x;
+						x:0 is r0:j;
+						x:1 is r1:j;
+						x:2 is r2:j;
+						x:3 is r3:j;
+						v:j is x;
+					;;
+					call OneD: v n row_adst;
+					while int j: 0; j < n; j++;
+						vec<int> x: v:j;
+						r0:j is x:0;
+						r1:j is x:1;
+						r2:j is x:2;
+						r3:j is x:3;
+					;;
+					rows is i + 4;
+				;;
+				i++ 4;
+			;;
+			vec<int> rnd: 1 << (shift - 1);
+			i is 0;
+			while i < n
+				while int j: 0; j < n; j++;
+					ptr<vec<int>> cp: (c + (j * n + i) * 4) as ptr<vec<int>>;
+					v:j is cp:0;
+				;;
+				call OneD: v n col_adst;
+				ptr<u8> o: dst + i;
+				while int j: 0; j < n; j++;
+					vec<int> x: (v:j + rnd) >> shift;
+					o:0 is (Clip: o:0 + x:0) as u8;
+					o:1 is (Clip: o:1 + x:1) as u8;
+					o:2 is (Clip: o:2 + x:2) as u8;
+					o:3 is (Clip: o:3 + x:3) as u8;
+					o is o + stride;
+				;;
+				i++ 4;
+			;;
+		;;
+		call Mem.Fill: c as ptr<u8> 0 rows * n * 4;
+	[end]
+
+	[Clip: int v: 0; : int]
+		if v < 0 return 0;
+		if v > 255 return 255;
+	[end: v]
+
+	[OneD: ptr<vec<int>> v: 0; int n: 4; bln adst: false;]
+		if n is 4
+			if adst
+				call MdVp9Dct.Iadst4<vec<int>>: v;
+				return;
+			;;
+			call MdVp9Dct.Idct4<vec<int>>: v;
+			return;
+		;;
+		if n is 8
+			if adst
+				call MdVp9Dct.Iadst8<vec<int>>: v;
+				return;
+			;;
+			call MdVp9Dct.Idct8<vec<int>>: v;
+			return;
+		;;
+		if n is 16
+			if adst
+				call MdVp9Dct.Iadst16<vec<int>>: v;
+				return;
+			;;
+			call MdVp9Dct.Idct16<vec<int>>: v;
+			return;
+		;;
+		call MdVp9Dct.Idct32<vec<int>>: v;
+	[end]
+
+	# ---------------------------------------------------------------- the loop filter's horizontal edges
+
+	# 8 samples of a row, as i16s
+	[Row: ptr<u8> p: 0; : vec<i16>]
+		vec<i16> v;
+		unsafe
+			ptr<vec<u8>> q: p as ptr<vec<u8>>;
+			vec<u8> b: q:0;
+			v is (b.Widen) as vec<i16>;
+		;;
+	[end: v]
+
+	# a row's 8 samples (each 0..255) put back
+	[Put8: ptr<u8> p: 0; vec<i16> v;]
+		unsafe
+			vec<u16> u: v as vec<u16>;
+			vec<u8> b: (u.Narrow: u);
+			vec<u64> x: b as vec<u64>;
+			ptr<u64> q: p as ptr<u64>;
+			q:0 is x:0;
+		;;
+	[end]
+
+	# |a - b|, and whether it's past lim (a mask)
+	[Ad: vec<i16> a; vec<i16> b; : vec<i16>]
+		vec<i16> d: a - b;
+		d is (d.Abs);
+	[end: d]
+
+	[Gt: vec<i16> a; vec<i16> b; vec<i16> lim; : vec<i16>]
+		vec<i16> d: a - b;
+		d is (d.Abs);
+		d is (d.Greater: lim);
+	[end: d]
+
+	[C8: vec<i16> v; : vec<i16>]
+		vec<i16> lo: -128;
+		vec<i16> hi: 127;
+		v is (v.Max: lo);
+		v is (v.Min: hi);
+	[end: v]
+
+	# MdVp9Loop.Edge's for a horizontal edge (the samples across it a row apart): n (8 or 16) samples along it, 8 at a
+	# time, each lane doing what libvpx's filter4, filter8 or filter16 does to its column
+	[Horiz: ptr<u8> s: 0; int p: 0; int n: 8; int kind: 4; int limit: 0; int blimit: 0; int thresh: 0;]
+		vec<i16> lim: limit as i16;
+		vec<i16> blim: blimit as i16;
+		vec<i16> th: thresh as i16;
+		vec<i16> one: 1;
+		vec<i16> k128: 128;
+		vec<i16> k3: 3;
+		vec<i16> k4: 4;
+		unsafe
+			int g: 0;
+			while g < n
+				ptr<u8> q: s + g;
+				g++ 8;
+				vec<i16> p3: (Row: q - 4 * p);
+				vec<i16> p2: (Row: q - 3 * p);
+				vec<i16> p1: (Row: q - 2 * p);
+				vec<i16> p0: (Row: q - p);
+				vec<i16> q0: (Row: q);
+				vec<i16> q1: (Row: q + p);
+				vec<i16> q2: (Row: q + 2 * p);
+				vec<i16> q3: (Row: q + 3 * p);
+				vec<i16> ap1: (Ad: p1 p0);
+				vec<i16> aq1: (Ad: q1 q0);
+				vec<i16> bad: (Gt: p3 p2 lim) | (Gt: p2 p1 lim) | (ap1.Greater: lim) | (aq1.Greater: lim);
+				bad is bad | (Gt: q2 q1 lim) | (Gt: q3 q2 lim);
+				vec<i16> edge: (Ad: p0 q0) * 2 + ((Ad: p1 q1) >> 1);
+				bad is bad | (edge.Greater: blim);
+				vec<i16> mask: ~bad;
+				if not (mask.Any)
+					continue;
+				;;
+				vec<i16> hev: (ap1.Greater: th) | (aq1.Greater: th);
+				vec<i16> ps1: p1 - k128;
+				vec<i16> ps0: p0 - k128;
+				vec<i16> qs0: q0 - k128;
+				vec<i16> qs1: q1 - k128;
+				vec<i16> f: (C8: ps1 - qs1) & hev;
+				f is (C8: f + (qs0 - ps0) * 3) & mask;
+				vec<i16> f1: (C8: f + k4) >> 3;
+				vec<i16> f2: (C8: f + k3) >> 3;
+				vec<i16> nq0: (C8: qs0 - f1) + k128;
+				vec<i16> np0: (C8: ps0 + f2) + k128;
+				f is ((f1 + one) >> 1) & ~hev;
+				vec<i16> nq1: (C8: qs1 - f) + k128;
+				vec<i16> np1: (C8: ps1 + f) + k128;
+				if kind >= 8
+					vec<i16> notflat: (ap1.Greater: one) | (aq1.Greater: one) | (Gt: p2 p0 one) | (Gt: q2 q0 one);
+					notflat is notflat | (Gt: p3 p0 one) | (Gt: q3 q0 one);
+					vec<i16> flat: ~notflat & mask;
+					if (flat.Any)
+						vec<i16> r4: k4;
+						vec<i16> np2: (flat.Pick: (p3 * 3 + p2 * 2 + p1 + p0 + q0 + r4) >> 3 p2);
+						np1 is (flat.Pick: (p3 * 2 + p2 + p1 * 2 + p0 + q0 + q1 + r4) >> 3 np1);
+						np0 is (flat.Pick: (p3 + p2 + p1 + p0 * 2 + q0 + q1 + q2 + r4) >> 3 np0);
+						nq0 is (flat.Pick: (p2 + p1 + p0 + q0 * 2 + q1 + q2 + q3 + r4) >> 3 nq0);
+						nq1 is (flat.Pick: (p1 + p0 + q0 + q1 * 2 + q2 + q3 * 2 + r4) >> 3 nq1);
+						vec<i16> nq2: (flat.Pick: (p0 + q0 + q1 + q2 * 2 + q3 * 3 + r4) >> 3 q2);
+						if kind is 16
+							vec<i16> p7: (Row: q - 8 * p);
+							vec<i16> p6: (Row: q - 7 * p);
+							vec<i16> p5: (Row: q - 6 * p);
+							vec<i16> p4: (Row: q - 5 * p);
+							vec<i16> q4: (Row: q + 4 * p);
+							vec<i16> q5: (Row: q + 5 * p);
+							vec<i16> q6: (Row: q + 6 * p);
+							vec<i16> q7: (Row: q + 7 * p);
+							vec<i16> nf2: (Gt: p4 p0 one) | (Gt: p5 p0 one) | (Gt: p6 p0 one) | (Gt: p7 p0 one);
+							nf2 is nf2 | (Gt: q4 q0 one) | (Gt: q5 q0 one) | (Gt: q6 q0 one) | (Gt: q7 q0 one);
+							vec<i16> flat2: ~nf2 & flat;
+							if (flat2.Any)
+								vec<i16> r8: 8;
+								call Put8: q - 7 * p (flat2.Pick: (p7 * 7 + p6 * 2 + p5 + p4 + p3 + p2 + p1 + p0 + q0 + r8) >> 4 p6);
+								call Put8: q - 6 * p (flat2.Pick: (p7 * 6 + p6 + p5 * 2 + p4 + p3 + p2 + p1 + p0 + q0 + q1 + r8) >> 4 p5);
+								call Put8: q - 5 * p (flat2.Pick: (p7 * 5 + p6 + p5 + p4 * 2 + p3 + p2 + p1 + p0 + q0 + q1 + q2 + r8) >> 4 p4);
+								call Put8: q - 4 * p (flat2.Pick: (p7 * 4 + p6 + p5 + p4 + p3 * 2 + p2 + p1 + p0 + q0 + q1 + q2 + q3 + r8) >> 4 p3);
+								np2 is (flat2.Pick: (p7 * 3 + p6 + p5 + p4 + p3 + p2 * 2 + p1 + p0 + q0 + q1 + q2 + q3 + q4 + r8) >> 4 np2);
+								np1 is (flat2.Pick: (p7 * 2 + p6 + p5 + p4 + p3 + p2 + p1 * 2 + p0 + q0 + q1 + q2 + q3 + q4 + q5 + r8) >> 4 np1);
+								np0 is (flat2.Pick: (p7 + p6 + p5 + p4 + p3 + p2 + p1 + p0 * 2 + q0 + q1 + q2 + q3 + q4 + q5 + q6 + r8) >> 4 np0);
+								nq0 is (flat2.Pick: (p6 + p5 + p4 + p3 + p2 + p1 + p0 + q0 * 2 + q1 + q2 + q3 + q4 + q5 + q6 + q7 + r8) >> 4 nq0);
+								nq1 is (flat2.Pick: (p5 + p4 + p3 + p2 + p1 + p0 + q0 + q1 * 2 + q2 + q3 + q4 + q5 + q6 + q7 * 2 + r8) >> 4 nq1);
+								nq2 is (flat2.Pick: (p4 + p3 + p2 + p1 + p0 + q0 + q1 + q2 * 2 + q3 + q4 + q5 + q6 + q7 * 3 + r8) >> 4 nq2);
+								call Put8: q + 3 * p (flat2.Pick: (p3 + p2 + p1 + p0 + q0 + q1 + q2 + q3 * 2 + q4 + q5 + q6 + q7 * 4 + r8) >> 4 q3);
+								call Put8: q + 4 * p (flat2.Pick: (p2 + p1 + p0 + q0 + q1 + q2 + q3 + q4 * 2 + q5 + q6 + q7 * 5 + r8) >> 4 q4);
+								call Put8: q + 5 * p (flat2.Pick: (p1 + p0 + q0 + q1 + q2 + q3 + q4 + q5 * 2 + q6 + q7 * 6 + r8) >> 4 q5);
+								call Put8: q + 6 * p (flat2.Pick: (p0 + q0 + q1 + q2 + q3 + q4 + q5 + q6 * 2 + q7 * 7 + r8) >> 4 q6);
+							;;
+						;;
+						call Put8: q - 3 * p np2;
+						call Put8: q + 2 * p nq2;
+					;;
+				;;
+				call Put8: q - 2 * p np1;
+				call Put8: q - p np0;
+				call Put8: q nq0;
+				call Put8: q + p nq1;
+			;;
+		;;
+	[end]
+}

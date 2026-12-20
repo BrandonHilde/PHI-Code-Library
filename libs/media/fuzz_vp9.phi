@@ -1,0 +1,449 @@
+# VP9's crash fuzzer, shared by test_vp9_fuzz (a few dozen cases, every day) and longer runs (thousands,
+# with and without threads, on the checking heap, as fuzz_av1.phi says of AV1's). Each case is one of
+# tests/media/vp9's streams, its packets changed at random by the case's own seed (so a case is repeated
+# by its number alone): bits flipped (in the first 48 bytes of a packet, where the frame headers are, or
+# anywhere, or one late in it), a byte set, a troublesome 32-bit number, cut short, a byte put in or
+# taken out, a run zeroed, packets dropped, repeated or swapped, a superframe index made up and put on a
+# packet's end (its sizes random, or the packet's own frames'), and another stream's packets put in
+# (frames of other sizes, depths and references). Each packet goes to MdVideo.Decode at the very end of
+# a block of its own, and every picture is read. Every case must end in pictures, errors that are the
+# decoder's own (MdVideo.Decode below 0, v.error saying why), or the end: an error PHI raised (an index
+# out of range, a null pointer, memory that isn't there: Decode catches those too) is WRONG, and a crash
+# or a hang stops the run.
+#
+#   use fuzz_vp9;
+#   call MediaLib.Start;
+#   call MdVp9Fuzz.Load: 'DIR';                 # tests/media/vp9
+#   MdVp9Fuzz.run_jobs is addr RunJobs;         # with threads: as test_vp9.phi's pool
+#   while ... call MdVp9Fuzz.Case: c;
+# This is test code, which medialib.phi doesn't use, so it's no part of the library.
+use medialib;
+use memory.mem;
+
+phi.MdVp9Fuzz:Library
+{
+	# the streams, from DIR
+	[Load: str dir;]
+		str names: 'intra' 'inter' 'odd' 'lossless' 'tiles' 'seg' 'varaq' 'errres' 'parallel' 'hbd' 'hbd12' 'resize_a' 'resize_b' 'intra_only' 'show_existing';
+		while int s: 0; s < names.len; s++;
+			file_data:s is (LoadFile: (dir '/' names:s '.webm') addr file_len:s);
+			file_name:s is names:s;
+		;;
+		nfiles is names.len;
+	[end]
+
+	str file_name[16];
+	int last_stream: 0;
+	int last_pictures: 0;
+	int last_errors: 0;
+	int verbose: 0;
+	method<ptr<u8> int> run_jobs: 0;   # the decoder's, if the program gives threads
+	int nfiles: 0;
+	ptr<u8> file_data[16];
+	int file_len[16];
+	int pictures: 0;
+	int errors: 0;
+	int refused: 0;
+	int wrong: 0;
+	u32 seed: 1;
+
+	# packets of the case: each its own block
+	ptr<u8> pk_data[256];
+	int pk_len[256];
+	i64 pk_us[256];
+	u32 pk_flags[256];
+	int pk_n: 0;
+
+	[Next: : u32]
+		seed is seed ^ (seed << 13);
+		seed is seed ^ (seed >> 17);
+		seed is seed ^ (seed << 5);
+	[end: seed]
+
+	[R: int n: 1; : int]
+		if n <= 1 return 0;
+	[end: ((Next) % n as u32) as int]
+
+	[Trouble: : u32]
+		u32 values: 0 1 2 7 8 0xFF 0xFFFF 0x10000 0x7FFFFFFF 0x80000000 0xFFFFFFF8 0xFFFFFFFF 0x7F 0x80 3 4;
+	[end: values:((Next) % 16)]
+
+	[Add: ptr<u8> src: 0; int n: 0; i64 us: 0; u32 flags: 0;]
+		if pk_n >= 256 return;
+		ptr<u8> b: new u8[n + 1];
+		if n > 0
+			call Mem.Copy: b src n as u32;
+		;;
+		pk_data:pk_n is b;
+		pk_len:pk_n is n;
+		pk_us:pk_n is us;
+		pk_flags:pk_n is flags;
+		pk_n++;
+	[end]
+
+	[Drop: int k: 0;]
+		free pk_data:k;
+		while int j: k; j < pk_n - 1; j++;
+			pk_data:j is pk_data:(j + 1);
+			pk_len:j is pk_len:(j + 1);
+			pk_us:j is pk_us:(j + 1);
+			pk_flags:j is pk_flags:(j + 1);
+		;;
+		pk_n--;
+	[end]
+
+	# a byte place in packet k: half the time in its first 48 bytes (the frame's headers)
+	[Place: int k: 0; : int]
+		int n: pk_len:k;
+		if n <= 0 return -1;
+		if (R: 2) is 0 and n > 48
+			return (R: 48);
+		;;
+	[end: (R: n)]
+
+	[Mutate: int how: 0;]
+		if pk_n is 0 return;
+		int k: (R: pk_n);
+		if (R: 3) is 0
+			k is 0;
+		;;
+		when how
+			is 0
+				# bits flipped
+				int flips: 1 + (R: 4);
+				while int f: 0; f < flips; f++;
+					int at_: (Place: k);
+					if at_ >= 0
+						pk_data:k:at_ is (pk_data:k:at_ ^ (1 << (R: 8))) as u8;
+					;;
+				;;
+			;;
+			is 1
+				int at_: (Place: k);
+				if at_ >= 0
+					pk_data:k:at_ is (R: 256) as u8;
+				;;
+			;;
+			is 2
+				# cut short
+				if pk_len:k > 0
+					pk_len:k is (R: pk_len:k);
+				;;
+			;;
+			is 3
+				call Drop: k;
+			;;
+			is 4
+				# repeated
+				if pk_n < 256
+					call Add: pk_data:k pk_len:k pk_us:k pk_flags:k;
+					# moved to just after k
+					ptr<u8> b: pk_data:(pk_n - 1);
+					int l: pk_len:(pk_n - 1);
+					while int j: pk_n - 1; j > k + 1; j--;
+						pk_data:j is pk_data:(j - 1);
+						pk_len:j is pk_len:(j - 1);
+						pk_us:j is pk_us:(j - 1);
+						pk_flags:j is pk_flags:(j - 1);
+					;;
+					if k + 1 < pk_n
+						pk_data:(k + 1) is b;
+						pk_len:(k + 1) is l;
+						pk_us:(k + 1) is pk_us:k;
+						pk_flags:(k + 1) is pk_flags:k;
+					;;
+				;;
+			;;
+			is 5
+				# a zeroed (or 0xFF) run
+				int at_: (Place: k);
+				if at_ >= 0
+					int run: 1 + (R: 64);
+					u8 v: 0;
+					if (R: 4) is 0
+						v is 0xFF;
+					;;
+					while int j: 0; j < run and at_ + j < pk_len:k; j++;
+						pk_data:k:(at_ + j) is v;
+					;;
+				;;
+			;;
+			is 6
+				# a superframe index made up
+				call Index: k;
+			;;
+			is 7
+				# two packets swapped
+				int k2: (R: pk_n);
+				ptr<u8> b: pk_data:k;
+				int l: pk_len:k;
+				pk_data:k is pk_data:k2;
+				pk_len:k is pk_len:k2;
+				pk_data:k2 is b;
+				pk_len:k2 is l;
+			;;
+			is 8
+				# a troublesome number
+				if pk_len:k >= 4
+					int at_: (Place: k);
+					if at_ > pk_len:k - 4
+						at_ is pk_len:k - 4;
+					;;
+					u32 v: (Trouble);
+					pk_data:k:at_ is (v >> 24) as u8;
+					pk_data:k:(at_ + 1) is ((v >> 16) & 255) as u8;
+					pk_data:k:(at_ + 2) is ((v >> 8) & 255) as u8;
+					pk_data:k:(at_ + 3) is (v & 255) as u8;
+				;;
+			;;
+			is 9
+				# a byte put in or taken out
+				int at_: (Place: k);
+				if at_ >= 0
+					int n: pk_len:k;
+					ptr<u8> b: new u8[n + 2];
+					if (R: 2) is 0
+						call Mem.Copy: b pk_data:k at_ as u32;
+						b:at_ is (R: 256) as u8;
+						call Mem.Copy: b + at_ + 1 pk_data:k + at_ (n - at_) as u32;
+						n++;
+					;;
+					else
+						call Mem.Copy: b pk_data:k at_ as u32;
+						call Mem.Copy: b + at_ pk_data:k + at_ + 1 (n - at_ - 1) as u32;
+						n--;
+					;;
+					free pk_data:k;
+					pk_data:k is b;
+					pk_len:k is n;
+				;;
+			;;
+			is 11
+				# packets of another stream put in (frames of other sizes, depths and references)
+				call Splice;
+			;;
+			is 12
+				# one bit flipped late in a packet (its headers whole: the blocks after it damaged)
+				int n: pk_len:k;
+				if n > 4
+					int at_: n / 2 + (R: n - n / 2);
+					pk_data:k:at_ is (pk_data:k:at_ ^ (1 << (R: 8))) as u8;
+				;;
+			;;
+			else
+				# many bits flipped anywhere in the packet
+				int flips: 1 + (R: 40);
+				while int f: 0; f < flips; f++;
+					if pk_len:k > 0
+						int at_: (R: pk_len:k);
+						pk_data:k:at_ is (pk_data:k:at_ ^ (1 << (R: 8))) as u8;
+					;;
+				;;
+			;;
+		;;
+	[end]
+
+	[Splice:]
+		int other: (R: nfiles);
+		ptr<MdMedia> o: (MdMedia.Open: file_data:other file_len:other as u32);
+		if o is 0 return;
+		int from: 0;
+		if (R: 2) is 0 and o.vcount > 1
+			from is (R: o.vcount as int);
+		;;
+		int many: 1 + (R: o.vcount as int - from);
+		int where_: (R: pk_n + 1);
+		while int j: 0; j < many and pk_n < 255; j++;
+			ptr<MdPacket> p: o.vpackets + (from + j) * sizeof MdPacket;
+			call Add: o.data + p.pos p.size as int p.us p.flags;
+			# moved to where_ + j
+			ptr<u8> b: pk_data:(pk_n - 1);
+			int l: pk_len:(pk_n - 1);
+			while int q: pk_n - 1; q > where_ + j; q--;
+				pk_data:q is pk_data:(q - 1);
+				pk_len:q is pk_len:(q - 1);
+			;;
+			pk_data:(where_ + j) is b;
+			pk_len:(where_ + j) is l;
+		;;
+		call MdMedia.Close: o;
+	[end]
+
+	# a superframe index put on packet k's end: 1 to 8 frames of 1 to 4 bytes' sizes, random, or adding up to the
+	# packet (each frame the packet's whole, or its parts), its marker now and then wrong
+	[Index: int k: 0;]
+		int n: pk_len:k;
+		int frames: 1 + (R: 8);
+		int mag: 1 + (R: 4);
+		int marker: 0xC0 | ((mag - 1) << 3) | (frames - 1);
+		int size: 2 + mag * frames;
+		ptr<u8> b: new u8[n + size + 1];
+		if n > 0
+			call Mem.Copy: b pk_data:k n as u32;
+		;;
+		ptr<u8> x: b + n;
+		x:0 is marker as u8;
+		int left: n;
+		while int f: 0; f < frames; f++;
+			int v: (R: 65536);
+			if (R: 2) is 0
+				v is left / (frames - f);
+				if f is frames - 1
+					v is left;
+				;;
+			;;
+			elif (R: 4) is 0
+				v is (Trouble) as int;
+			;;
+			left-- v;
+			while int j: 0; j < mag; j++;
+				x:(1 + f * mag + j) is ((v >> (j * 8)) & 255) as u8;
+			;;
+		;;
+		x:(size - 1) is marker as u8;
+		if (R: 6) is 0
+			x:0 is (R: 256) as u8;
+		;;
+		free pk_data:k;
+		pk_data:k is b;
+		pk_len:k is n + size;
+	[end]
+
+	[Case: int c: 0;]
+		seed is (c as u32) * 0x9E3779B1 + 0x2545F491;
+		if seed is 0
+			seed is 1;
+		;;
+		u32 x: (Next);
+		x is (Next);
+		int which: (R: nfiles);
+		last_stream is which;
+		int pictures_was: pictures;
+		int errors_was: errors;
+		ptr<u8> bytes: file_data:which;
+		int len: file_len:which;
+		ptr<MdMedia> m: (MdMedia.Open: bytes len as u32);
+		if m is 0
+			log 'WRONG: case ' c ': the stream itself: ' MdMedia.error '\n';
+			wrong++;
+			return;
+		;;
+		pk_n is 0;
+		while u32 k: 0; k < m.vcount; k++;
+			ptr<MdPacket> p: m.vpackets + k * sizeof MdPacket;
+			call Add: m.data + p.pos p.size as int p.us p.flags;
+		;;
+		int muts: 1 + (R: 3);
+		if (R: 5) is 0
+			muts is muts + (R: 8);
+		;;
+		while int t: 0; t < muts; t++;
+			call Mutate: (R: 14);
+		;;
+		ptr<MdVideo> v: (MdVideo.Open: m);
+		if v is 0
+			call Check: c MdMedia.error;
+			refused++;
+		;;
+		else
+			if run_jobs is not 0 and v.vp9 is not 0
+				v.vp9.run_jobs is run_jobs;
+			;;
+			ptr<u8> data_was: m.data;
+			MdPacket pk;
+			while int k: 0; k < pk_n; k++;
+				# the packet at the very end of a block of its own
+				int n: pk_len:k;
+				int size: (n + 7) & 0x7FFFFFF8;
+				if size is 0
+					size is 8;
+				;;
+				ptr<u8> block: new u8[size];
+				ptr<u8> start: block + size - n;
+				if n > 0
+					call Mem.Copy: start pk_data:k n as u32;
+				;;
+				m.data is start;
+				pk.pos is 0;
+				pk.size is n as u32;
+				pk.us is pk_us:k;
+				pk.flags is pk_flags:k;
+				int r: (v.Decode: addr pk);
+				m.data is data_was;
+				if r < 0
+					call Check: c v.error;
+					errors++;
+				;;
+				while (v.Peek)
+					bln took: (v.Take);
+					if v.w <= 0 or v.h <= 0 or v.out_y is 0
+						log 'WRONG: case ' c ': a picture of ' v.w ' by ' v.h '\n';
+						wrong++;
+					;;
+					else
+						# each row's ends read (a picture smaller than it says it is stops the checking heap)
+						u32 sum: 0;
+						while int y: 0; y < v.h; y++;
+							ptr<u8> row: v.out_y + y * v.ys;
+							sum is sum + row:0 + row:(v.w - 1);
+						;;
+						int ch: (v.h + 1) >> 1;
+						int cw: (v.w + 1) >> 1;
+						while int y: 0; y < ch; y++;
+							ptr<u8> ru: v.out_u + y * v.uvs;
+							ptr<u8> rv: v.out_v + y * v.uvs;
+							sum is sum + ru:(cw - 1) + rv:(cw - 1);
+						;;
+					;;
+					pictures++;
+				;;
+				free block;
+			;;
+			call v.Flush;
+			while (v.Peek)
+				bln took2: (v.Take);
+				pictures++;
+			;;
+			call MdVideo.Free: v;
+		;;
+		while int k: 0; k < pk_n; k++;
+			free pk_data:k;
+		;;
+		pk_n is 0;
+		call MdMedia.Close: m;
+		last_pictures is pictures - pictures_was;
+		last_errors is errors - errors_was;
+	[end]
+
+	# an error must be one of the decoder's own
+	[Check: int c: 0; str e;]
+		if verbose > 1
+			log 'case ' c ': ' e '\n';
+		;;
+		if e.len is 0
+			log 'WRONG: case ' c ': an error with no reason\n';
+			wrong++;
+			return;
+		;;
+		if (Starts: e 'VP9: ') return;
+		log 'WRONG: case ' c ': ' e '\n';
+		wrong++;
+	[end]
+
+	[Starts: str e; str p; : bln]
+		if e.len < p.len return false;
+		while int i: 0; i < p.len; i++;
+			if e:i is not p:i return false;
+		;;
+	[end: true]
+
+	[LoadFile: str path; ptr<int> n: 0; : ptr<u8>]
+		i64 size: (OS.FileSize: path);
+		if size < 0
+			log 'no file: ' path '\n';
+			exit 1;
+		;;
+		ptr<u8> b: new u8[size as int + 1];
+		n:0 is (OS.ReadFile: path b size as int);
+	[end: b]
+}

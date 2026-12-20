@@ -27,7 +27,8 @@ phi.MdVp9Recon:Library
 	const int SCRATCH: 79616;
 
 	# fast loops, where the program has them (64-bit: vp9vec.phi's)
-	method<ptr<u8> int ptr<u8> int int int int int ptr<i16> bln> fast_filter;
+	method<ptr<u8> int ptr<u8> int int int int int ptr<i16> bln ptr<u8>> fast_filter;
+	method<ptr<int> ptr<u8> int int int ptr<u8> int> fast_itx;
 	bln fast_ready;
 
 	# ---------------------------------------------------------------- intra
@@ -502,8 +503,13 @@ phi.MdVp9Recon:Library
 			c:0 is 0;
 			return;
 		;;
-		# (it leaves the coefficients zero)
-		call Itx8: t c dst stride tx tx_type;
+		# (it leaves the coefficients zero; rows past the furthest coefficient's are zero)
+		int rows: (t.max_pos >> (2 + tx)) + 1;
+		if fast_ready
+			call fast_itx: c dst stride tx tx_type t.scratch + IDCT rows;
+			return;
+		;;
+		call Itx8: t c dst stride tx tx_type rows;
 	[end]
 
 	[Clip8: int v: 0;]
@@ -610,7 +616,7 @@ phi.MdVp9Recon:Library
 
 	# the 2D inverse transform (libvpx's vp9_iht*_add_c and vpx_idct*_add_c): rows, then columns, each column rounded
 	# and added
-	[Itx8: ptr<MdVp9Tile> t: 0; ptr<int> c: 0; ptr<u8> dst: 0; int stride: 0; int tx: 0; int tx_type: 0;]
+	[Itx8: ptr<MdVp9Tile> t: 0; ptr<int> c: 0; ptr<u8> dst: 0; int stride: 0; int tx: 0; int tx_type: 0; int most: 32;]
 		int n: 4 << tx;
 		int shift: 4;
 		if n is 8
@@ -626,7 +632,7 @@ phi.MdVp9Recon:Library
 		ptr<int> tmp: (t.scratch + IDCT) as ptr<int>;
 		int rows: 0;
 		unsafe
-			while int i: 0; i < n; i++;
+			while int i: 0; i < most; i++;
 				ptr<int> rw: c + i * n * 4;
 				bln any: false;
 				while int j: 0; j < n; j++;
@@ -866,7 +872,7 @@ phi.MdVp9Recon:Library
 		;;
 		if xs is 16 and ys is 16
 			if fast_ready
-				call fast_filter: src sstride dst dstride w h fx fy kernel avg;
+				call fast_filter: src sstride dst dstride w h fx fy kernel avg t.scratch + TMP;
 				return;
 			;;
 			call Filter: t src sstride dst dstride w h fx fy kernel avg;

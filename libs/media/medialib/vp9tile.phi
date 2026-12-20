@@ -48,6 +48,7 @@ struct.MdVp9Tile
 	int bmode_wl;
 	int bmode_hl;
 	int eobtotal;
+	int max_pos;                # (the last transform block's coefficients: the furthest place one is at)
 	int mv_list[2];
 	int mv_count;
 	int best[2];                # (the motion vector a new one is coded against)
@@ -1839,7 +1840,18 @@ struct.MdVp9Tile
 			cat6 is addr MdVp9Tables.cat6_high12;
 		;;
 		int c: 0;
+		int mp: 0;
 		int dqv: dqdc;
+		# (the bool decoder's state held here, Read written out for the four reads every coefficient has; the rarer
+		# reads are Read's, with the state given back to it and taken again)
+		u64 val: value;
+		int bc: count;
+		int rng: range;
+		int split: 0;
+		u64 big: 0;
+		int bit: 0;
+		int sh: 0;
+		ptr<u8> norm: addr MdVp9Tables.norm;
 		unsafe
 			while c < most
 				int band: bands:c;
@@ -1847,59 +1859,140 @@ struct.MdVp9Tile
 				if cnt
 					eb:(band * 6 + ctx)++;
 				;;
-				if (Read: p:0) is 0
+				int pr: p:0;
+				split is (rng * pr + (256 - pr)) >> 8;
+				if bc < 0
+					value is val;
+					count is bc;
+					call Fill;
+					val is value;
+					bc is count;
+				;;
+				big is (split as u64) << 56;
+				if val >= big
+					rng is rng - split;
+					val is val - big;
+					bit is 1;
+				;;
+				else
+					rng is split;
+					bit is 0;
+				;;
+				sh is norm:rng;
+				rng is rng << sh;
+				val is val << sh;
+				bc-- sh;
+				if bit is 0
 					if cnt
 						cc:((band * 6 + ctx) * 4 + 3)++;
 					;;
 					break;
 				;;
-				while (Read: p:1) is 0
+				while true
+					pr is p:1;
+					split is (rng * pr + (256 - pr)) >> 8;
+					if bc < 0
+						value is val;
+						count is bc;
+						call Fill;
+						val is value;
+						bc is count;
+					;;
+					big is (split as u64) << 56;
+					if val >= big
+						rng is rng - split;
+						val is val - big;
+						bit is 1;
+					;;
+					else
+						rng is split;
+						bit is 0;
+					;;
+					sh is norm:rng;
+					rng is rng << sh;
+					val is val << sh;
+					bc-- sh;
+					if bit is 1
+						break;
+					;;
 					if cnt
 						cc:((band * 6 + ctx) * 4)++;
 					;;
 					dqv is dqac;
 					cache:(scan:c) is 0;
 					c++;
-					if c >= most return c;
+					if c >= most
+						max_pos is mp;
+						value is val;
+						count is bc;
+						range is rng;
+						return c;
+					;;
 					ctx is (1 + cache:(nb:(c * 2)) + cache:(nb:(c * 2 + 1))) >> 1;
 					band is bands:c;
 					p is probs + (band * 6 + ctx) * 3;
 				;;
 				int v: 0;
-				if (Read: p:2) is 1
+				pr is p:2;
+				split is (rng * pr + (256 - pr)) >> 8;
+				if bc < 0
+					value is val;
+					count is bc;
+					call Fill;
+					val is value;
+					bc is count;
+				;;
+				big is (split as u64) << 56;
+				if val >= big
+					rng is rng - split;
+					val is val - big;
+					bit is 1;
+				;;
+				else
+					rng is split;
+					bit is 0;
+				;;
+				sh is norm:rng;
+				rng is rng << sh;
+				val is val << sh;
+				bc-- sh;
+				if bit is 1
 					ptr<u8> pp: (addr MdVp9Tables.pareto) + (p:2 - 1) * 8;
 					if cnt
 						cc:((band * 6 + ctx) * 4 + 2)++;
 					;;
+					value is val;
+					count is bc;
+					range is rng;
 					if (Read: pp:0) is 1
-						int val: 0;
+						int vl: 0;
 						if (Read: pp:3) is 1
 							cache:(scan:c) is 5;
 							if (Read: pp:5) is 1
 								if (Read: pp:7) is 1
-									val is 67 + (Bits: cat6 cat6_bits);
+									vl is 67 + (Bits: cat6 cat6_bits);
 								;;
 								else
-									val is 35 + (Bits: (addr MdVp9Tables.cat_probs) + 10 5);
+									vl is 35 + (Bits: (addr MdVp9Tables.cat_probs) + 10 5);
 								;;
 							;;
 							elif (Read: pp:6) is 1
-								val is 19 + (Bits: (addr MdVp9Tables.cat_probs) + 6 4);
+								vl is 19 + (Bits: (addr MdVp9Tables.cat_probs) + 6 4);
 							;;
 							else
-								val is 11 + (Bits: (addr MdVp9Tables.cat_probs) + 3 3);
+								vl is 11 + (Bits: (addr MdVp9Tables.cat_probs) + 3 3);
 							;;
 						;;
 						else
 							cache:(scan:c) is 4;
 							if (Read: pp:4) is 1
-								val is 7 + (Bits: (addr MdVp9Tables.cat_probs) + 1 2);
+								vl is 7 + (Bits: (addr MdVp9Tables.cat_probs) + 1 2);
 							;;
 							else
-								val is 5 + (Read: MdVp9Tables.cat_probs:0);
+								vl is 5 + (Read: MdVp9Tables.cat_probs:0);
 							;;
 						;;
-						v is ((val as i64 * dqv) >> dq_shift) as int;
+						v is ((vl as i64 * dqv) >> dq_shift) as int;
 					;;
 					elif (Read: pp:1) is 1
 						cache:(scan:c) is 3;
@@ -1909,6 +2002,9 @@ struct.MdVp9Tile
 						cache:(scan:c) is 2;
 						v is (2 * dqv) >> dq_shift;
 					;;
+					val is value;
+					bc is count;
+					rng is range;
 				;;
 				else
 					if cnt
@@ -1917,15 +2013,42 @@ struct.MdVp9Tile
 					cache:(scan:c) is 1;
 					v is dqv >> dq_shift;
 				;;
-				if (Read: 128) is 1
+				# (the sign, even: split is (range + 1) / 2)
+				split is (rng + 1) >> 1;
+				if bc < 0
+					value is val;
+					count is bc;
+					call Fill;
+					val is value;
+					bc is count;
+				;;
+				big is (split as u64) << 56;
+				if val >= big
+					rng is rng - split;
+					val is val - big;
 					v is 0 - v;
 				;;
-				dq_out:(scan:c) is v;
+				else
+					rng is split;
+				;;
+				sh is norm:rng;
+				rng is rng << sh;
+				val is val << sh;
+				bc-- sh;
+				int pos: scan:c;
+				dq_out:pos is v;
+				if pos > mp
+					mp is pos;
+				;;
 				c++;
 				ctx is (1 + cache:(nb:(c * 2)) + cache:(nb:(c * 2 + 1))) >> 1;
 				dqv is dqac;
 			;;
 		;;
+		max_pos is mp;
+		value is val;
+		count is bc;
+		range is rng;
 	[end: c]
 
 	[Bits: ptr<u8> probs: 0; int n: 0; : int]
