@@ -1374,8 +1374,30 @@ phi.PageMedia:Library
 	# it's sound, 2 if it's video. For a Media Source (stream), not AV1: a site that's told yes sends
 	# it in place of H.264 (YouTube does), and medialib's AV1 on one thread makes 26 pictures a second
 	# of 720p on an M1 (H.264 250, HEVC 246; 2026-12-17), so a video would stutter that H.264 plays.
-	# A file plays it all the same, slowly or not, as nothing else is offered.
+	# A file plays it all the same, slowly or not, as nothing else is offered. VP9 (profiles 0 and 2)
+	# is said yes to everywhere: 1080p on one thread of an M2 is 44 pictures a second, 69 with
+	# vp9vec.phi's loops, and 122 with those and four threads (2026-12-19).
 	[Codec: ptr<u8> c: 0; u32 len: 0; int box: 0; bln stream: false;]
+		# VP9: vp09.PP.LL.DD (RFC 6381's form, in MP4 and WebM) of profile 0 or 2 and 8, 10 or 12 bits; WebM's vp9,
+		# vp9.0 and vp9.2
+		if (Starts: c len 'vp09')
+			if box is PageMedia.OGG return 0;
+			if len is 4 return 2;
+			if len < 7 or c:4 is not '.' or c:5 is not '0' or (c:6 is not '0' and c:6 is not '2') return 0;
+			if len is 7 return 2;
+			if c:7 is not '.' return 0;
+			# (the level, then the bits, if it says)
+			u32 k: 8;
+			while k < len and c:k is not '.'
+				k++;
+			;;
+			if k >= len return 2;
+			if (Starts: c + k len - k '.08') or (Starts: c + k len - k '.10') or (Starts: c + k len - k '.12') return 2;
+			return 0;
+		;;
+		if box is PageMedia.WEBM and ((Is: c len 'vp9') or (Is: c len 'vp9.0') or (Is: c len 'vp9.2'))
+			return 2;
+		;;
 		# AV1's Main profile, 8 or 10 bits (av01.0.04M.08), in MP4 and WebM
 		if (Starts: c len 'av01')
 			if box is PageMedia.OGG or stream return 0;
