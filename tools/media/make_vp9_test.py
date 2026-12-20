@@ -58,6 +58,9 @@ STREAMS = [
      'frame parallel mode (no backward adaptation), loop filter sharpness 5'),
     ('hbd', flower(1, 8, '192:112', *VPX, '-g', '30', '-crf', '34', '-b:v', '0', '-pix_fmt', 'yuv420p10le', '-profile:v', '2'),
      'profile 2: 10 bits'),
+    ('hbd12', flower(3, 6, '176:100', *VPX, '-g', '30', '-crf', '30', '-b:v', '0', '-pix_fmt', 'yuv420p12le', '-profile:v', '2',
+                     '-auto-alt-ref', '1', '-lag-in-frames', '8'),
+     'profile 2: 12 bits, an odd size (176x100 is 22 by 12.5 8x8s), hidden frames'),
 ]
 # libvpx's own test vectors (BSD, as libvpx), each checked against libvpx's MD5s
 DOWNLOADS = [
@@ -73,7 +76,7 @@ def pictures(path, *before):
     r = subprocess.run(['ffprobe', '-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=pix_fmt', '-of', 'csv=p=0', path],
                        capture_output=True, text=True)
     deep = '10' in r.stdout or '12' in r.stdout
-    fmt = 'yuv420p10le' if deep else 'yuv420p'
+    fmt = ('yuv420p12le' if '12' in r.stdout else 'yuv420p10le') if deep else 'yuv420p'
     raw = tempfile.mktemp(suffix='.yuv')
     r = subprocess.run(['ffmpeg', '-v', 'info', '-nostdin', '-y', *before, '-i', path, '-map', '0:v:0', '-fps_mode', 'passthrough',
                         '-noautoscale', '-vf', 'showinfo', '-pix_fmt', fmt, '-f', 'rawvideo', raw], capture_output=True, text=True)

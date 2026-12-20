@@ -1,27 +1,753 @@
-# VP9's samples of more than 8 bits (profile 2's 10 and 12): vp9recon.phi's and vp9loop.phi's work on
-# u16 samples.
+# VP9's samples of more than 8 bits (profile 2's 10 and 12; profile 3's too): vp9recon.phi's and
+# vp9loop.phi's work for u16 samples, as libvpx's highbd functions do it (vp9_reconintra.c's
+# build_intra_predictors_high, vpx_dsp's highbd intra predictors, convolutions, inverse transforms
+# and loop filters). The transforms' numbers are i64s: a 10-bit stream's products pass 32 bits.
 
 use memory.mem;
 use medialib.vp9tables;
 use medialib.vp9state;
 use medialib.vp9dct;
 use medialib.vp9tile;
+use medialib.vp9recon;
 
 phi.MdVp9Hbd:Library
 {
+	[Fill16: ptr<u16> p: 0; int v: 0; int n: 0;]
+		unsafe
+			while int i: 0; i < n; i++;
+				p:i is v as u16;
+			;;
+		;;
+	[end]
+
+	[Clip: int v: 0; int most: 1023; : int]
+		if v < 0 return 0;
+		if v > most return most;
+	[end: v]
+
+	[Avg2: int a: 0; int b: 0; : int]
+	[end: (a + b + 1) >> 1]
+
+	[Avg3: int a: 0; int b: 0; int c: 0; : int]
+	[end: (a + 2 * b + c + 2) >> 2]
+
+	# ---------------------------------------------------------------- intra
+
 	[Intra: ptr<MdVp9Tile> t: 0; int plane: 0; int col: 0; int row: 0; int tx: 0; int mode: 0; int n4wl: 0;]
-		throw 'VP9: more than 8 bits isn\'t decoded yet';
+		ptr<MdVp9> d: t.d;
+		ptr<MdVp9Pic> pic: d.cur;
+		int bd: d.bit_depth;
+		int base: 128 << (bd - 8);
+		int most: (1 << bd) - 1;
+		int ssx: 0;
+		int ssy: 0;
+		if plane > 0
+			ssx is d.ss_x;
+			ssy is d.ss_y;
+		;;
+		int x0: ((t.mi_col * 8) >> ssx) + col * 4;
+		int y0: ((t.mi_row * 8) >> ssy) + row * 4;
+		int stride: pic.stride:plane;
+		int ss: stride >> 1;
+		ptr<u16> dst: (pic.plane:plane + y0 * stride + x0 * 2) as ptr<u16>;
+		int bs: 4 << tx;
+		bln have_top: (row > 0 or t.up is not 0);
+		bln have_left: (col > 0 or t.left is not 0);
+		bln have_right: ((col + (1 << tx)) < (1 << n4wl));
+		int fw: (d.mi_cols * 8) >> ssx;
+		int fh: (d.mi_rows * 8) >> ssy;
+		ptr<u16> up: (t.scratch + MdVp9Recon.ABOVE) as ptr<u16>;
+		ptr<u16> left: (t.scratch + MdVp9Recon.LEFT) as ptr<u16>;
+		unsafe
+			bln need_left: (mode is not 1 and mode is not 3 and mode is not 8);
+			bln need_above: (mode is 0 or mode is 1 or mode is 4 or mode is 5 or mode is 6 or mode is 9);
+			bln need_right: (mode is 3 or mode is 8);
+			if need_left
+				if have_left
+					int n: bs;
+					if t.to_bottom < 0 and y0 + bs > fh
+						n is fh - y0;
+					;;
+					while int i: 0; i < n; i++;
+						left:i is dst:(i * ss - 1);
+					;;
+					while int i: n; i < bs; i++;
+						left:i is left:(n - 1);
+					;;
+				;;
+				else
+					call Fill16: left base + 1 bs;
+				;;
+			;;
+			if need_above
+				if have_top
+					ptr<u16> s: dst - stride;
+					int n: bs;
+					if t.to_right < 0 and x0 + bs > fw
+						n is fw - x0;
+					;;
+					call Mem.Copy: up s n * 2;
+					while int i: n; i < bs; i++;
+						up:i is up:(n - 1);
+					;;
+					up:(-1) is (base + 1) as u16;
+					if have_left
+						up:(-1) is s:(-1);
+					;;
+				;;
+				else
+					call Fill16: up - 2 base - 1 bs + 1;
+				;;
+			;;
+			if need_right
+				if have_top
+					ptr<u16> s: dst - stride;
+					int n: bs;
+					if t.to_right < 0
+						if x0 + 2 * bs <= fw
+							if have_right and bs is 4
+								n is 2 * bs;
+							;;
+						;;
+						elif x0 + bs <= fw
+							if have_right and bs is 4
+								n is fw - x0;
+							;;
+						;;
+						else
+							n is fw - x0;
+						;;
+					;;
+					elif have_right and bs is 4
+						n is 8;
+					;;
+					call Mem.Copy: up s n * 2;
+					while int i: n; i < 2 * bs; i++;
+						up:i is up:(n - 1);
+					;;
+				;;
+				else
+					call Fill16: up base - 1 2 * bs;
+				;;
+			;;
+			if mode is 0
+				int v: base;
+				if have_left and have_top
+					int sum: 0;
+					while int i: 0; i < bs; i++;
+						sum++ up:i + left:i;
+					;;
+					v is (sum + bs) / (2 * bs);
+				;;
+				elif have_left
+					int sum: 0;
+					while int i: 0; i < bs; i++;
+						sum++ left:i;
+					;;
+					v is (sum + (bs >> 1)) / bs;
+				;;
+				elif have_top
+					int sum: 0;
+					while int i: 0; i < bs; i++;
+						sum++ up:i;
+					;;
+					v is (sum + (bs >> 1)) / bs;
+				;;
+				while int r: 0; r < bs; r++;
+					call Fill16: dst + r * stride v bs;
+				;;
+			;;
+			elif mode is 1
+				while int r: 0; r < bs; r++;
+					call Mem.Copy: dst + r * stride up bs * 2;
+				;;
+			;;
+			elif mode is 2
+				while int r: 0; r < bs; r++;
+					call Fill16: dst + r * stride left:r bs;
+				;;
+			;;
+			elif mode is 9
+				int tl: up:(-1);
+				while int r: 0; r < bs; r++;
+					ptr<u16> o: dst + r * stride;
+					int lr: left:r - tl;
+					while int c: 0; c < bs; c++;
+						o:c is (Clip: lr + up:c most) as u16;
+					;;
+				;;
+			;;
+			elif bs is 4
+				call Dir4: dst ss mode up left;
+			;;
+			else
+				call Dir: dst ss bs mode up left (t.scratch + MdVp9Recon.BORDER) as ptr<u16>;
+			;;
+		;;
 	[end]
 
-	[Residual: ptr<MdVp9Tile> t: 0; ptr<u8> dst: 0; int stride: 0; int tx: 0; int tx_type: 0; int eob: 0;]
-		throw 'VP9: more than 8 bits isn\'t decoded yet';
+	# (libvpx's vpx_highbd_*_predictor_4x4_c; s in samples)
+	[Dir4: ptr<u16> d: 0; int s: 0; int mode: 0; ptr<u16> up: 0; ptr<u16> left: 0;]
+		unsafe
+			int A: up:0;
+			int B: up:1;
+			int C: up:2;
+			int D: up:3;
+			int E: up:4;
+			int F: up:5;
+			int G: up:6;
+			int H: up:7;
+			int I: left:0;
+			int J: left:1;
+			int K: left:2;
+			int L: left:3;
+			int X: up:(-1);
+			int s2: 2 * s;
+			int s3: 3 * s;
+			if mode is 3
+				d:0 is (Avg3: A B C) as u16;
+				d:1 is (Avg3: B C D) as u16;
+				d:s is d:1;
+				d:2 is (Avg3: C D E) as u16;
+				d:(s + 1) is d:2;
+				d:s2 is d:2;
+				d:3 is (Avg3: D E F) as u16;
+				d:(s + 2) is d:3;
+				d:(s2 + 1) is d:3;
+				d:s3 is d:3;
+				d:(s + 3) is (Avg3: E F G) as u16;
+				d:(s2 + 2) is d:(s + 3);
+				d:(s3 + 1) is d:(s + 3);
+				d:(s2 + 3) is (Avg3: F G H) as u16;
+				d:(s3 + 2) is d:(s2 + 3);
+				d:(s3 + 3) is H as u16;
+			;;
+			elif mode is 8
+				d:0 is (Avg2: A B) as u16;
+				d:1 is (Avg2: B C) as u16;
+				d:s2 is d:1;
+				d:2 is (Avg2: C D) as u16;
+				d:(s2 + 1) is d:2;
+				d:3 is (Avg2: D E) as u16;
+				d:(s2 + 2) is d:3;
+				d:(s2 + 3) is (Avg2: E F) as u16;
+				d:s is (Avg3: A B C) as u16;
+				d:(s + 1) is (Avg3: B C D) as u16;
+				d:s3 is d:(s + 1);
+				d:(s + 2) is (Avg3: C D E) as u16;
+				d:(s3 + 1) is d:(s + 2);
+				d:(s + 3) is (Avg3: D E F) as u16;
+				d:(s3 + 2) is d:(s + 3);
+				d:(s3 + 3) is (Avg3: E F G) as u16;
+			;;
+			elif mode is 7
+				d:0 is (Avg2: I J) as u16;
+				d:2 is (Avg2: J K) as u16;
+				d:s is d:2;
+				d:(s + 2) is (Avg2: K L) as u16;
+				d:s2 is d:(s + 2);
+				d:1 is (Avg3: I J K) as u16;
+				d:3 is (Avg3: J K L) as u16;
+				d:(s + 1) is d:3;
+				d:(s + 3) is (Avg3: K L L) as u16;
+				d:(s2 + 1) is d:(s + 3);
+				d:(s2 + 3) is L as u16;
+				d:(s2 + 2) is L as u16;
+				d:s3 is L as u16;
+				d:(s3 + 1) is L as u16;
+				d:(s3 + 2) is L as u16;
+				d:(s3 + 3) is L as u16;
+			;;
+			elif mode is 5
+				d:0 is (Avg2: X A) as u16;
+				d:(s2 + 1) is d:0;
+				d:1 is (Avg2: A B) as u16;
+				d:(s2 + 2) is d:1;
+				d:2 is (Avg2: B C) as u16;
+				d:(s2 + 3) is d:2;
+				d:3 is (Avg2: C D) as u16;
+				d:s3 is (Avg3: K J I) as u16;
+				d:s2 is (Avg3: J I X) as u16;
+				d:s is (Avg3: I X A) as u16;
+				d:(s3 + 1) is d:s;
+				d:(s + 1) is (Avg3: X A B) as u16;
+				d:(s3 + 2) is d:(s + 1);
+				d:(s + 2) is (Avg3: A B C) as u16;
+				d:(s3 + 3) is d:(s + 2);
+				d:(s + 3) is (Avg3: B C D) as u16;
+			;;
+			elif mode is 4
+				d:s3 is (Avg3: J K L) as u16;
+				d:(s3 + 1) is (Avg3: I J K) as u16;
+				d:s2 is d:(s3 + 1);
+				d:(s3 + 2) is (Avg3: X I J) as u16;
+				d:(s2 + 1) is d:(s3 + 2);
+				d:s is d:(s3 + 2);
+				d:(s3 + 3) is (Avg3: A X I) as u16;
+				d:(s2 + 2) is d:(s3 + 3);
+				d:(s + 1) is d:(s3 + 3);
+				d:0 is d:(s3 + 3);
+				d:(s2 + 3) is (Avg3: B A X) as u16;
+				d:(s + 2) is d:(s2 + 3);
+				d:1 is d:(s2 + 3);
+				d:(s + 3) is (Avg3: C B A) as u16;
+				d:2 is d:(s + 3);
+				d:3 is (Avg3: D C B) as u16;
+			;;
+			else
+				d:0 is (Avg2: I X) as u16;
+				d:(s + 2) is d:0;
+				d:s is (Avg2: J I) as u16;
+				d:(s2 + 2) is d:s;
+				d:s2 is (Avg2: K J) as u16;
+				d:(s3 + 2) is d:s2;
+				d:s3 is (Avg2: L K) as u16;
+				d:3 is (Avg3: A B C) as u16;
+				d:2 is (Avg3: X A B) as u16;
+				d:1 is (Avg3: I X A) as u16;
+				d:(s + 3) is d:1;
+				d:(s + 1) is (Avg3: J I X) as u16;
+				d:(s2 + 3) is d:(s + 1);
+				d:(s2 + 1) is (Avg3: K J I) as u16;
+				d:(s3 + 3) is d:(s2 + 1);
+				d:(s3 + 1) is (Avg3: L K J) as u16;
+			;;
+		;;
 	[end]
 
-	[Filter: ptr<MdVp9Tile> t: 0; ptr<u8> src: 0; int ss: 0; ptr<u8> dst: 0; int ds: 0; int w: 4; int h: 4; int fx: 0; int xs: 16; int fy: 0; int ys: 16; ptr<i16> kernel: 0; bln avg: false; int bd: 10;]
-		throw 'VP9: more than 8 bits isn\'t decoded yet';
+	# (libvpx's highbd_d*_predictor; s in samples)
+	[Dir: ptr<u16> d: 0; int s: 0; int bs: 8; int mode: 0; ptr<u16> up: 0; ptr<u16> left: 0; ptr<u16> work: 0;]
+		unsafe
+			if mode is 3
+				int ar: up:(bs - 1);
+				while int r: 0; r < bs; r++;
+					while int c: 0; c < bs; c++;
+						if r + c < bs - 1
+							d:(r * s + c) is (Avg3: up:(r + c) up:(r + c + 1) up:(r + c + 2)) as u16;
+						;;
+						else
+							d:(r * s + c) is ar as u16;
+						;;
+					;;
+				;;
+			;;
+			elif mode is 8
+				while int c: 0; c < bs; c++;
+					d:c is (Avg2: up:c up:(c + 1)) as u16;
+					d:(s + c) is (Avg3: up:c up:(c + 1) up:(c + 2)) as u16;
+				;;
+				int size: bs - 2;
+				int r: 2;
+				while r < bs
+					while int c: 0; c < bs; c++;
+						if c < size
+							d:(r * s + c) is d:((r >> 1) + c);
+							d:((r + 1) * s + c) is d:(s + (r >> 1) + c);
+						;;
+						else
+							d:(r * s + c) is up:(bs - 1);
+							d:((r + 1) * s + c) is up:(bs - 1);
+						;;
+					;;
+					r++ 2;
+					size--;
+				;;
+			;;
+			elif mode is 7
+				while int r: 0; r < bs - 1; r++;
+					d:(r * s) is (Avg2: left:r left:(r + 1)) as u16;
+				;;
+				d:((bs - 1) * s) is left:(bs - 1);
+				while int r: 0; r < bs - 2; r++;
+					d:(r * s + 1) is (Avg3: left:r left:(r + 1) left:(r + 2)) as u16;
+				;;
+				d:((bs - 2) * s + 1) is (Avg3: left:(bs - 2) left:(bs - 1) left:(bs - 1)) as u16;
+				d:((bs - 1) * s + 1) is left:(bs - 1);
+				while int c: 0; c < bs - 2; c++;
+					d:((bs - 1) * s + 2 + c) is left:(bs - 1);
+				;;
+				int r: bs - 2;
+				while r >= 0
+					while int c: 0; c < bs - 2; c++;
+						d:(r * s + 2 + c) is d:((r + 1) * s + c);
+					;;
+					r--;
+				;;
+			;;
+			elif mode is 5
+				while int c: 0; c < bs; c++;
+					d:c is (Avg2: up:(c - 1) up:c) as u16;
+				;;
+				d:s is (Avg3: left:0 up:(-1) up:0) as u16;
+				while int c: 1; c < bs; c++;
+					d:(s + c) is (Avg3: up:(c - 2) up:(c - 1) up:c) as u16;
+				;;
+				d:(2 * s) is (Avg3: up:(-1) left:0 left:1) as u16;
+				while int r: 3; r < bs; r++;
+					d:(r * s) is (Avg3: left:(r - 3) left:(r - 2) left:(r - 1)) as u16;
+				;;
+				while int r: 2; r < bs; r++;
+					while int c: 1; c < bs; c++;
+						d:(r * s + c) is d:((r - 2) * s + c - 1);
+					;;
+				;;
+			;;
+			elif mode is 4
+				while int i: 0; i < bs - 2; i++;
+					work:i is (Avg3: left:(bs - 3 - i) left:(bs - 2 - i) left:(bs - 1 - i)) as u16;
+				;;
+				work:(bs - 2) is (Avg3: up:(-1) left:0 left:1) as u16;
+				work:(bs - 1) is (Avg3: left:0 up:(-1) up:0) as u16;
+				work:bs is (Avg3: up:(-1) up:0 up:1) as u16;
+				while int i: 0; i < bs - 2; i++;
+					work:(bs + 1 + i) is (Avg3: up:i up:(i + 1) up:(i + 2)) as u16;
+				;;
+				while int i: 0; i < bs; i++;
+					while int c: 0; c < bs; c++;
+						d:(i * s + c) is work:(bs - 1 - i + c);
+					;;
+				;;
+			;;
+			else
+				d:0 is (Avg2: up:(-1) left:0) as u16;
+				while int r: 1; r < bs; r++;
+					d:(r * s) is (Avg2: left:(r - 1) left:r) as u16;
+				;;
+				d:1 is (Avg3: left:0 up:(-1) up:0) as u16;
+				d:(s + 1) is (Avg3: up:(-1) left:0 left:1) as u16;
+				while int r: 2; r < bs; r++;
+					d:(r * s + 1) is (Avg3: left:(r - 2) left:(r - 1) left:r) as u16;
+				;;
+				while int c: 0; c < bs - 2; c++;
+					d:(2 + c) is (Avg3: up:(c - 1) up:c up:(c + 1)) as u16;
+				;;
+				while int r: 1; r < bs; r++;
+					while int c: 0; c < bs - 2; c++;
+						d:(r * s + 2 + c) is d:((r - 1) * s + c);
+					;;
+				;;
+			;;
+		;;
 	[end]
 
+	# ---------------------------------------------------------------- inverse transforms
+
+	[Residual: ptr<MdVp9Tile> t: 0; ptr<u8> dst8: 0; int stride: 0; int tx: 0; int tx_type: 0; int eob: 0;]
+		ptr<MdVp9> d: t.d;
+		int most: (1 << d.bit_depth) - 1;
+		ptr<u16> dst: dst8 as ptr<u16>;
+		int ss: stride >> 1;
+		ptr<int> c: t.coefs;
+		int n: 4 << tx;
+		unsafe
+			if d.lossless
+				# (libvpx's vpx_highbd_iwht4x4_16_add_c)
+				ptr<i64> w: (t.scratch + MdVp9Recon.IDCT) as ptr<i64>;
+				while int i: 0; i < 4; i++;
+					i64 a1: c:(i * 4) >> 2;
+					i64 c1: c:(i * 4 + 1) >> 2;
+					i64 d1: c:(i * 4 + 2) >> 2;
+					i64 b1: c:(i * 4 + 3) >> 2;
+					a1++ c1;
+					d1-- b1;
+					i64 e1: (a1 - d1) >> 1;
+					b1 is e1 - b1;
+					c1 is e1 - c1;
+					a1-- b1;
+					d1++ c1;
+					w:(i * 4) is a1;
+					w:(i * 4 + 1) is b1;
+					w:(i * 4 + 2) is c1;
+					w:(i * 4 + 3) is d1;
+				;;
+				while int i: 0; i < 4; i++;
+					i64 a1: w:i;
+					i64 c1: w:(4 + i);
+					i64 d1: w:(8 + i);
+					i64 b1: w:(12 + i);
+					a1++ c1;
+					d1-- b1;
+					i64 e1: (a1 - d1) >> 1;
+					b1 is e1 - b1;
+					c1 is e1 - c1;
+					a1-- b1;
+					d1++ c1;
+					dst:i is (Clip: dst:i + a1 as int most) as u16;
+					dst:(ss + i) is (Clip: dst:(ss + i) + b1 as int most) as u16;
+					dst:(2 * ss + i) is (Clip: dst:(2 * ss + i) + c1 as int most) as u16;
+					dst:(3 * ss + i) is (Clip: dst:(3 * ss + i) + d1 as int most) as u16;
+				;;
+				call Mem.Fill: c as ptr<u8> 0 64;
+				return;
+			;;
+			int shift: 4;
+			if n is 8
+				shift is 5;
+			;;
+			elif n >= 16
+				shift is 6;
+			;;
+			if tx_type is 0 and eob is 1
+				i64 dc: c:0;
+				i64 o: (dc * 11585 + 8192) >> 14;
+				o is (o * 11585 + 8192) >> 14;
+				i64 half: (1 << (shift - 1)) as i64;
+				int a: ((o + half) >> shift) as int;
+				while int r: 0; r < n; r++;
+					while int i: 0; i < n; i++;
+						dst:(r * ss + i) is (Clip: dst:(r * ss + i) + a most) as u16;
+					;;
+				;;
+				c:0 is 0;
+				return;
+			;;
+			bln row_adst: (tx_type is 2 or tx_type is 3);
+			bln col_adst: (tx_type is 1 or tx_type is 3);
+			ptr<i64> b: (t.scratch + MdVp9Recon.IDCT) as ptr<i64>;
+			ptr<i64> col: b + 8192;
+			int rows: 0;
+			while int i: 0; i < n; i++;
+				bln any: false;
+				while int j: 0; j < n; j++;
+					b:(i * n + j) is c:(i * n + j);
+					if c:(i * n + j) is not 0
+						any is true;
+					;;
+				;;
+				if any
+					call OneD: b + i * n * 8 n row_adst;
+					rows is i + 1;
+				;;
+			;;
+			i64 rnd: (1 << (shift - 1)) as i64;
+			while int i: 0; i < n; i++;
+				while int j: 0; j < n; j++;
+					col:j is b:(j * n + i);
+				;;
+				call OneD: col n col_adst;
+				while int j: 0; j < n; j++;
+					dst:(j * ss + i) is (Clip: dst:(j * ss + i) + ((col:j + rnd) >> shift) as int most) as u16;
+				;;
+			;;
+			call Mem.Fill: c as ptr<u8> 0 rows * n * 4;
+		;;
+	[end]
+
+	[OneD: ptr<i64> v: 0; int n: 4; bln adst: false;]
+		if n is 4
+			if adst
+				call MdVp9Dct.Iadst4<i64>: v;
+				return;
+			;;
+			call MdVp9Dct.Idct4<i64>: v;
+			return;
+		;;
+		if n is 8
+			if adst
+				call MdVp9Dct.Iadst8<i64>: v;
+				return;
+			;;
+			call MdVp9Dct.Idct8<i64>: v;
+			return;
+		;;
+		if n is 16
+			if adst
+				call MdVp9Dct.Iadst16<i64>: v;
+				return;
+			;;
+			call MdVp9Dct.Idct16<i64>: v;
+			return;
+		;;
+		call MdVp9Dct.Idct32<i64>: v;
+	[end]
+
+	# ---------------------------------------------------------------- inter
+
+	# A prediction (libvpx's vpx_highbd_convolve8 and its scaled form, the same numbers): across into rows, each
+	# sample kept to bd bits, then down; fx and fy where the first sample is in sixteenths, xs and ys the steps
+	[Filter: ptr<MdVp9Tile> t: 0; ptr<u8> src8: 0; int ss: 0; ptr<u8> dst8: 0; int ds: 0; int w: 4; int h: 4; int fx: 0; int xs: 16; int fy: 0; int ys: 16; ptr<i16> kernel: 0; bln avg: false; int bd: 10;]
+		int most: (1 << bd) - 1;
+		ptr<u16> tmp: (t.scratch + MdVp9Recon.TMP) as ptr<u16>;
+		int rows: (((h - 1) * ys + fy) >> 4) + 8;
+		unsafe
+			while int r: 0; r < rows; r++;
+				ptr<u16> s: (src8 + (r - 3) * ss) as ptr<u16>;
+				ptr<u16> o: tmp + r * 128;
+				int xq: fx;
+				while int c: 0; c < w; c++;
+					ptr<u16> q: s + ((xq >> 4) - 3) * 2;
+					ptr<i16> k: kernel + (xq & 15) * 16;
+					int sum: q:0 * k:0 + q:1 * k:1 + q:2 * k:2 + q:3 * k:3 + q:4 * k:4 + q:5 * k:5 + q:6 * k:6 + q:7 * k:7;
+					o:c is (Clip: (sum + 64) >> 7 most) as u16;
+					xq++ xs;
+				;;
+			;;
+			while int c: 0; c < w; c++;
+				int yq: fy;
+				ptr<u16> o: (dst8 as ptr<u16>) + c * 2;
+				while int r: 0; r < h; r++;
+					ptr<u16> q: tmp + (yq >> 4) * 128 + c * 2;
+					ptr<i16> k: kernel + (yq & 15) * 16;
+					int sum: q:0 * k:0 + q:64 * k:1 + q:128 * k:2 + q:192 * k:3 + q:256 * k:4 + q:320 * k:5 + q:384 * k:6 + q:448 * k:7;
+					int v: (Clip: (sum + 64) >> 7 most);
+					if avg
+						v is (o:0 + v + 1) >> 1;
+					;;
+					o:0 is v as u16;
+					o is o + ds;
+					yq++ ys;
+				;;
+			;;
+		;;
+	[end]
+
+	# ---------------------------------------------------------------- the loop filter
+
+	# (vp9loop.phi's Filter, for u16 samples: libvpx's vpx_highbd_lpf_*: thresholds shifted up by bd - 8)
 	[LoopFilter: ptr<MdVp9> d: 0; ptr<u8> s: 0; int step: 1; int along: 0; int kind: 4; int l: 0; int n: 8;]
-		throw 'VP9: more than 8 bits isn\'t decoded yet';
+		int sh: d.bit_depth - 8;
+		int limit: 0;
+		int blimit: 0;
+		int thresh: 0;
+		unsafe
+			limit is d.lim:l << sh;
+			blimit is d.mblim:l << sh;
+			thresh is d.hev:l << sh;
+		;;
+		int flat: 1 << sh;
+		int st: step >> 1;
+		while int i: 0; i < n; i++;
+			ptr<u16> q: (s + i * along) as ptr<u16>;
+			if (Mask4: q st limit blimit)
+				if kind >= 8 and (Flat: q st 1 3 flat)
+					if kind is 16 and (Flat: q st 4 7 flat)
+						call Fifteen: q st;
+					;;
+					else
+						call Seven: q st;
+					;;
+				;;
+				else
+					call Four: q st thresh sh;
+				;;
+			;;
+		;;
+	[end]
+
+	[Abs: int v: 0; : int]
+		if v < 0 return 0 - v;
+	[end: v]
+
+	[Mask4: ptr<u16> q: 0; int st: 1; int limit: 0; int blimit: 0; : bln]
+		unsafe
+			int p3: q:(0 - 4 * st);
+			int p2: q:(0 - 3 * st);
+			int p1: q:(0 - 2 * st);
+			int p0: q:(0 - st);
+			int q0: q:0;
+			int q1: q:st;
+			int q2: q:(2 * st);
+			int q3: q:(3 * st);
+			if (Abs: p3 - p2) > limit or (Abs: p2 - p1) > limit or (Abs: p1 - p0) > limit return false;
+			if (Abs: q1 - q0) > limit or (Abs: q2 - q1) > limit or (Abs: q3 - q2) > limit return false;
+			if (Abs: p0 - q0) * 2 + (Abs: p1 - q1) / 2 > blimit return false;
+		;;
+	[end: true]
+
+	[Flat: ptr<u16> q: 0; int st: 1; int from: 1; int to: 3; int thresh: 1; : bln]
+		unsafe
+			int p0: q:(0 - st);
+			int q0: q:0;
+			while int k: from; k <= to; k++;
+				if (Abs: q:(0 - (k + 1) * st) - p0) > thresh or (Abs: q:(k * st) - q0) > thresh return false;
+			;;
+		;;
+	[end: true]
+
+	[C: int v: 0; int sh: 2; : int]
+		int lo: -128 << sh;
+		int hi: (128 << sh) - 1;
+		if v < lo return lo;
+		if v > hi return hi;
+	[end: v]
+
+	# (libvpx's highbd_filter4)
+	[Four: ptr<u16> q: 0; int st: 1; int thresh: 0; int sh: 2;]
+		int off: 128 << sh;
+		unsafe
+			int ps1: q:(0 - 2 * st) - off;
+			int ps0: q:(0 - st) - off;
+			int qs0: q:0 - off;
+			int qs1: q:st - off;
+			bln hev: ((Abs: ps1 - ps0) > thresh or (Abs: qs1 - qs0) > thresh);
+			int f: 0;
+			if hev
+				f is (C: ps1 - qs1 sh);
+			;;
+			f is (C: f + 3 * (qs0 - ps0) sh);
+			int f1: (C: f + 4 sh) >> 3;
+			int f2: (C: f + 3 sh) >> 3;
+			q:0 is ((C: qs0 - f1 sh) + off) as u16;
+			q:(0 - st) is ((C: ps0 + f2 sh) + off) as u16;
+			if not hev
+				f is (f1 + 1) >> 1;
+				q:st is ((C: qs1 - f sh) + off) as u16;
+				q:(0 - 2 * st) is ((C: ps1 + f sh) + off) as u16;
+			;;
+		;;
+	[end]
+
+	[Seven: ptr<u16> q: 0; int st: 1;]
+		unsafe
+			int p3: q:(0 - 4 * st);
+			int p2: q:(0 - 3 * st);
+			int p1: q:(0 - 2 * st);
+			int p0: q:(0 - st);
+			int q0: q:0;
+			int q1: q:st;
+			int q2: q:(2 * st);
+			int q3: q:(3 * st);
+			q:(0 - 3 * st) is ((p3 + p3 + p3 + 2 * p2 + p1 + p0 + q0 + 4) >> 3) as u16;
+			q:(0 - 2 * st) is ((p3 + p3 + p2 + 2 * p1 + p0 + q0 + q1 + 4) >> 3) as u16;
+			q:(0 - st) is ((p3 + p2 + p1 + 2 * p0 + q0 + q1 + q2 + 4) >> 3) as u16;
+			q:0 is ((p2 + p1 + p0 + 2 * q0 + q1 + q2 + q3 + 4) >> 3) as u16;
+			q:st is ((p1 + p0 + q0 + 2 * q1 + q2 + q3 + q3 + 4) >> 3) as u16;
+			q:(2 * st) is ((p0 + q0 + q1 + 2 * q2 + q3 + q3 + q3 + 4) >> 3) as u16;
+		;;
+	[end]
+
+	[Fifteen: ptr<u16> q: 0; int st: 1;]
+		unsafe
+			int p7: q:(0 - 8 * st);
+			int p6: q:(0 - 7 * st);
+			int p5: q:(0 - 6 * st);
+			int p4: q:(0 - 5 * st);
+			int p3: q:(0 - 4 * st);
+			int p2: q:(0 - 3 * st);
+			int p1: q:(0 - 2 * st);
+			int p0: q:(0 - st);
+			int q0: q:0;
+			int q1: q:st;
+			int q2: q:(2 * st);
+			int q3: q:(3 * st);
+			int q4: q:(4 * st);
+			int q5: q:(5 * st);
+			int q6: q:(6 * st);
+			int q7: q:(7 * st);
+			q:(0 - 7 * st) is ((p7 * 7 + p6 * 2 + p5 + p4 + p3 + p2 + p1 + p0 + q0 + 8) >> 4) as u16;
+			q:(0 - 6 * st) is ((p7 * 6 + p6 + p5 * 2 + p4 + p3 + p2 + p1 + p0 + q0 + q1 + 8) >> 4) as u16;
+			q:(0 - 5 * st) is ((p7 * 5 + p6 + p5 + p4 * 2 + p3 + p2 + p1 + p0 + q0 + q1 + q2 + 8) >> 4) as u16;
+			q:(0 - 4 * st) is ((p7 * 4 + p6 + p5 + p4 + p3 * 2 + p2 + p1 + p0 + q0 + q1 + q2 + q3 + 8) >> 4) as u16;
+			q:(0 - 3 * st) is ((p7 * 3 + p6 + p5 + p4 + p3 + p2 * 2 + p1 + p0 + q0 + q1 + q2 + q3 + q4 + 8) >> 4) as u16;
+			q:(0 - 2 * st) is ((p7 * 2 + p6 + p5 + p4 + p3 + p2 + p1 * 2 + p0 + q0 + q1 + q2 + q3 + q4 + q5 + 8) >> 4) as u16;
+			q:(0 - st) is ((p7 + p6 + p5 + p4 + p3 + p2 + p1 + p0 * 2 + q0 + q1 + q2 + q3 + q4 + q5 + q6 + 8) >> 4) as u16;
+			q:0 is ((p6 + p5 + p4 + p3 + p2 + p1 + p0 + q0 * 2 + q1 + q2 + q3 + q4 + q5 + q6 + q7 + 8) >> 4) as u16;
+			q:st is ((p5 + p4 + p3 + p2 + p1 + p0 + q0 + q1 * 2 + q2 + q3 + q4 + q5 + q6 + q7 * 2 + 8) >> 4) as u16;
+			q:(2 * st) is ((p4 + p3 + p2 + p1 + p0 + q0 + q1 + q2 * 2 + q3 + q4 + q5 + q6 + q7 * 3 + 8) >> 4) as u16;
+			q:(3 * st) is ((p3 + p2 + p1 + p0 + q0 + q1 + q2 + q3 * 2 + q4 + q5 + q6 + q7 * 4 + 8) >> 4) as u16;
+			q:(4 * st) is ((p2 + p1 + p0 + q0 + q1 + q2 + q3 + q4 * 2 + q5 + q6 + q7 * 5 + 8) >> 4) as u16;
+			q:(5 * st) is ((p1 + p0 + q0 + q1 + q2 + q3 + q4 + q5 * 2 + q6 + q7 * 6 + 8) >> 4) as u16;
+			q:(6 * st) is ((p0 + q0 + q1 + q2 + q3 + q4 + q5 + q6 * 2 + q7 * 7 + 8) >> 4) as u16;
+		;;
 	[end]
 }
