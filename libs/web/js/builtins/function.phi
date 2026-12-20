@@ -176,16 +176,30 @@ phi.JsFunctionBuiltins:Library
 		u64 t: args:(-1);
 		if (JsV.IsObj: t)
 			ptr<JsObj> o: (JsV.AsObj: t);
+			bln internal: false;
 			if o.kind is JsGc.K_FUNCTION
 				ptr<JsFn> f: o as ptr<JsFn>;
 				ptr<JsCode> c: f.code;
-				if c.src is not 0 and c.src_stop > c.src_start
+				# (a builtin written in JavaScript, Intl's or Temporal's, is a built-in function: its text
+				# is the standard's NativeFunction, not its source)
+				internal is (c.flags & JsCodes.F_INTERNAL) is not 0;
+				if not internal and c.src is not 0 and c.src_stop > c.src_start
 					return (JsV.Str: (JsStrs.FromUtf8: c.src.text + c.src_start c.src_stop - c.src_start));
 				;;
 			;;
 			if (o.flags & JsObjs.F_CALLABLE) is not 0
 				WlBuf b;
 				call b.AddZ: 'function ';
+				if internal
+					# its name, as its own name property has it ("get year" for a getter), if that can be one
+					ptr<JsProp> np: (JsObjs.Find: o JsRt.A.name as ptr<u8>);
+					if np is not 0 and (JsV.IsStr: np.value)
+						ptr<JsStr> flat: (JsStrs.Flat: (JsV.AsStr: np.value));
+						if (IsNativeName: flat.data flat.bytes)
+							call b.AddN: flat.data flat.bytes;
+						;;
+					;;
+				;;
 				if o.kind is JsGc.K_NATIVE
 					ptr<JsNativeFn> n: o as ptr<JsNativeFn>;
 					if n.name is not 0
@@ -203,6 +217,21 @@ phi.JsFunctionBuiltins:Library
 		;;
 		call JsErr.Type: 'Function.prototype.toString requires that this be a function';
 	[end: JsV.UNDEF]
+
+	# a name NativeFunction's grammar takes: letters, digits, _ and $, perhaps after "get " or "set "
+	[IsNativeName: ptr<u8> p: 0; u32 n: 0;]
+		u32 i: 0;
+		if n > 4 and (p:3 is 32) and ((p:0 is 'g') or (p:0 is 's')) and p:1 is 'e' and p:2 is 't'
+			i is 4;
+		;;
+		if i >= n return false;
+		if p:i >= '0' and p:i <= '9' return false;
+		while i < n
+			u32 c: p:i;
+			if not ((WlText.IsAlnum: c) or c is '_' or c is '$') return false;
+			i++;
+		;;
+	[end: true]
 
 	[HasInstance: ptr<u64> args: 0; int argc: 0;]
 	[end: (JsV.Bool: (JsOps.OrdinaryHasInstance: args:(-1) (Js.Arg: args argc 0)))]

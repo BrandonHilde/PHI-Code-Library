@@ -658,3 +658,29 @@ No compiler bugs; these cost time porting some 6,000 lines of libopus's C:
   `MdOpusSilkChannel ch[2];`), `addr` of their elements, recursion (libopus's `opus_decode_frame`
   calls itself for concealment), and arithmetic shifts and truncating division matching C's, so
   fixed-point macros such as `MULT16_32_Q15` are `((a as i64) * b) >> 15`.
+
+## A float of 2^63 or more turns into 2^63 as a `u64` (2026-12-19, phi 1.2.1)
+
+Found by test262's Temporal tests through weblib: `BigInt(1.5 * 2 ** 63)` was `9223372036854775808n`.
+weblib's `JsBig.FromDouble` took every whole float below 2^64 through `x as u64`, and PHI turns a
+float into a whole number as a signed one, whatever the type it goes to, the way x86's `cvttsd2si`
+does: anything from 2^63 up (or not a number) comes out as the smallest `i64`, whose bits as a `u64`
+are 2^63. It's on purpose and the same on ARM (`A64Generator.Emit.cs`, `ToWholeI`: `fcvtzs`, then
+the x86 answer where ARM's would differ), so the two systems agree to the bit. With phi 1.2.1 on
+macOS:
+
+```
+phi.F2u:Program
+{
+	f64 a: 13835058055282163712.0;      # 1.5 * 2^63
+	u64 ua: a as u64;
+	log 'a ' ua '\n';                   # a 9223372036854775808
+	exit 0;
+}
+```
+
+**Here:** `FromDouble` converts only floats below 2^63 that way, and bigger ones from their bits
+(weblib, `d48e53e`). **For PHI:** the language reference doesn't say what `as` does with a float
+too big for the type; a line there (or an error, as for a whole number that changes on its way
+into a type) would have saved the search. Other code that turns floats of 2^63 or more into `u64`
+has the same trap.

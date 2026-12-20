@@ -99,9 +99,9 @@ var ZONE_NAMES = (
   "Australia/Melbourne:33 Australia/NSW=33 Australia/North=67 Australia/Perth:70 Australia/Queensland=66 " +
   "Australia/South=65 Australia/Sydney:33 Australia/Tasmania=33 Australia/Victoria=33 Australia/West=70 " +
   "Australia/Yancowinna=65 Brazil/Acre=17 Brazil/DeNoronha=27 Brazil/East=13 Brazil/West=16 CET=7 " +
-  "CST6CDT:19 Canada/Atlantic=23 Canada/Central=14 Canada/Eastern=21 Canada/Mountain=15 Canada/Newfoundland=29 " +
+  "CST6CDT=19 Canada/Atlantic=23 Canada/Central=14 Canada/Eastern=21 Canada/Mountain=15 Canada/Newfoundland=29 " +
   "Canada/Pacific=20 Canada/Saskatchewan=15 Canada/Yukon=20 Chile/Continental=28 Chile/EasterIsland=71 " +
-  "Cuba=25 EET=46 EST=14 EST5EDT:21 Egypt=5 Eire=72 Etc/GMT=0 Etc/GMT+0=0 Etc/GMT+1:64 Etc/GMT+10:73 " +
+  "Cuba=25 EET=46 EST=14 EST5EDT=21 Egypt=5 Eire=72 Etc/GMT=0 Etc/GMT+0=0 Etc/GMT+1:64 Etc/GMT+10:73 " +
   "Etc/GMT+11:74 Etc/GMT+12:75 Etc/GMT+2:27 Etc/GMT+3:13 Etc/GMT+4:16 Etc/GMT+5:17 Etc/GMT+6:76 " +
   "Etc/GMT+7:77 Etc/GMT+8:78 Etc/GMT+9:79 Etc/GMT-0=0 Etc/GMT-1:80 Etc/GMT-10:32 Etc/GMT-11:55 " +
   "Etc/GMT-12:38 Etc/GMT-13:81 Etc/GMT-14:82 Etc/GMT-2:83 Etc/GMT-3:36 Etc/GMT-4:39 Etc/GMT-5:34 " +
@@ -121,8 +121,8 @@ var ZONE_NAMES = (
   "GMT0=0 Greenwich=0 HST=87 Hongkong=48 Iceland=0 Indian/Antananarivo=1 Indian/Chagos:41 Indian/Christmas=31 " +
   "Indian/Cocos=59 Indian/Comoro=1 Indian/Kerguelen=34 Indian/Mahe=39 Indian/Maldives:34 Indian/Mauritius:39 " +
   "Indian/Mayotte=1 Indian/Reunion=39 Iran=60 Israel=51 Jamaica=14 Japan=61 Kwajalein=38 Libya=9 " +
-  "MET=7 MST=20 MST7MDT:18 Mexico/BajaNorte=22 Mexico/BajaSur=20 Mexico/General=15 NZ=35 NZ-CHAT=88 " +
-  "Navajo=18 PRC=44 PST8PDT:22 Pacific/Apia:81 Pacific/Auckland:35 Pacific/Bougainville:55 Pacific/Chatham:88 " +
+  "MET=7 MST=20 MST7MDT=18 Mexico/BajaNorte=22 Mexico/BajaSur=20 Mexico/General=15 NZ=35 NZ-CHAT=88 " +
+  "Navajo=18 PRC=44 PST8PDT=22 Pacific/Apia:81 Pacific/Auckland:35 Pacific/Bougainville:55 Pacific/Chatham:88 " +
   "Pacific/Chuuk=32 Pacific/Easter:71 Pacific/Efate:55 Pacific/Enderbury=81 Pacific/Fakaofo:81 " +
   "Pacific/Fiji:38 Pacific/Funafuti=38 Pacific/Galapagos:76 Pacific/Gambier:79 Pacific/Guadalcanal:55 " +
   "Pacific/Guam:89 Pacific/Honolulu:87 Pacific/Johnston=87 Pacific/Kanton:81 Pacific/Kiritimati:82 " +

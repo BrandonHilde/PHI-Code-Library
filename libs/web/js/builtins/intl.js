@@ -1,5 +1,7 @@
-// Intl (ECMA-402) for the engine, run once when it starts (js/builtins/intl.phi; intljs.phi holds it,
-// made by tools/web/make_intl.py, with intl_data.js put in at the "@data" line).
+// Intl (ECMA-402) for the engine, run the first time a script needs it (js/builtins/intl.phi; intljs.phi
+// holds it, made by tools/web/make_intl.py, with intl_data.js put in at the "@data" line). It's a function
+// given the global object and the object the builtins written in JavaScript share (JsLazy's exports),
+// through which it and Temporal (temporal.js) find each other.
 //
 // There is one locale, English as the United States writes it: any locale asked for is taken,
 // checked and tidied as the standard has it, and then formats as "en-US" does (or "en", if that was
@@ -10,7 +12,7 @@
 // short table of likely subtags), Segmenter (graphemes, words and sentences by simple rules); and
 // toLocaleString on numbers, BigInts, dates and arrays, localeCompare, and the locale case changes.
 // Also DurationFormat. Not here: calendars or numbering systems other than Gregorian and Latin digits.
-(function (global) {
+(function (global, exports) {
   "use strict";
 
   // @data
@@ -1657,6 +1659,7 @@
   };
 
   function gmtText(secs, long) {
+    if (secs === 0) return "GMT";
     var mins = secs / 60;
     var sign = mins < 0 ? "-" : "+";
     mins = abs(mins);
@@ -1783,7 +1786,8 @@
   ];
 
   var DATE_KEYS = ["ca", "hc", "nu"];
-  var DATE_DATA = { ca: ["gregory"], hc: [null, "h11", "h12", "h23", "h24"], nu: ["latn"] };
+  // (the ISO 8601 calendar formats as the Gregorian one does, as ICU has it: there for Temporal's values)
+  var DATE_DATA = { ca: ["gregory", "iso8601"], hc: [null, "h11", "h12", "h23", "h24"], nu: ["latn"] };
 
   function DateTimeFormat() {
     var locales = arguments[0], options = arguments[1];
@@ -1798,8 +1802,9 @@
     return dtf;
   }
 
-  // CreateDateTimeFormat: required is "any", "date" or "time"; defaults "date", "time" or "all"
-  function dateSetup(o, locales, options, required, defaults) {
+  // CreateDateTimeFormat: required is "any", "date" or "time"; defaults "date", "time" or "all"; zoneOf (for
+  // a ZonedDateTime's toLocaleString) the time zone to use, when the options may not name one
+  function dateSetup(o, locales, options, required, defaults, zoneOf) {
     var requested = localeList(locales);
     options = coerceOptions(options);
     var opt = create(null);
@@ -1820,7 +1825,11 @@
     o.numberingSystem = r.nu;
     var tz = options.timeZone;
     var zone;
-    if (tz === undefined) {
+    if (zoneOf !== undefined) {
+      if (tz !== undefined) throw new TypeErr("A ZonedDateTime is formatted in its own time zone: no timeZone option");
+      zone = findZone(zoneOf);
+      if (zone === undefined) zone = findZone("UTC");
+    } else if (tz === undefined) {
       zone = defaultZone();
     } else {
       tz = toStr(tz);
@@ -1850,6 +1859,10 @@
     var hc = r.hc;
     if (hour12 !== undefined) hc = hour12 ? "h12" : "h23";
     if (hc === null || hc === undefined) hc = "h12";
+    // (what was asked for, from which each kind of Temporal value has its format: temporalFields)
+    o.hc = hc;
+    o.requested = create(null);
+    for (var k = 0; k < DATE_FIELDS.length; k++) o.requested[DATE_FIELDS[k][0]] = f[DATE_FIELDS[k][0]];
     if (dateStyle !== undefined || timeStyle !== undefined) {
       if (any) throw new TypeErr("Can't set option " + "dateStyle or timeStyle with other date and time options");
       if (required === "date" && timeStyle !== undefined) throw new TypeErr("Invalid option : timeStyle");
@@ -1875,16 +1888,154 @@
     if (needDefaults && (defaults === "time" || defaults === "all")) {
       f.hour = f.minute = f.second = "numeric";
     }
-    // what en-US's patterns make of them
+    if (f.hour !== undefined) o.hourCycle = hc;
+    o.fields = patternFields(f, hc);
+    o.styled = false;
+  }
+
+  // what en-US's patterns make of the fields asked for
+  function patternFields(f, hc) {
     if (f.hour !== undefined) {
-      o.hourCycle = hc;
       if (hc === "h23" || hc === "h24") f.hour = "2-digit";
       if (f.minute !== undefined) f.minute = "2-digit";
     }
     if (f.second !== undefined && (f.minute !== undefined || f.hour !== undefined)) f.second = "2-digit";
     if (f.minute !== undefined && f.hour === undefined && f.second !== undefined) f.minute = "2-digit";
-    o.fields = f;
-    o.styled = false;
+    return f;
+  }
+
+  // ---- Temporal's values (temporal.js's exports["%temporalValue"] says what one is) ----
+
+  // {kind, cal, wall: its date and time as ms since 1970 as if in UTC, epochMs, tz}, or undefined
+  function temporalOf(x) {
+    var f = exports["%temporalValue"];
+    if (typeof f !== "function" || !isObject(x)) return undefined;
+    return f(x);
+  }
+
+  // what each kind is formatted as when the options don't say: [required, defaults]
+  var TEMPORAL_KINDS = {
+    PlainDate: ["date", "date"], PlainYearMonth: ["year-month", "year-month"], PlainMonthDay: ["month-day", "month-day"],
+    PlainTime: ["time", "time"], PlainDateTime: ["any", "all"], Instant: ["any", "all"], ZonedDateTime: ["any", "all"]
+  };
+  var REQUIRED_FIELDS = {
+    date: ["weekday", "year", "month", "day"], time: ["dayPeriod", "hour", "minute", "second", "fractionalSecondDigits"],
+    "year-month": ["year", "month"], "month-day": ["month", "day"],
+    any: ["weekday", "year", "month", "day", "dayPeriod", "hour", "minute", "second", "fractionalSecondDigits"]
+  };
+  var DEFAULT_FIELDS = {
+    date: ["year", "month", "day"], time: ["hour", "minute", "second"], "year-month": ["year", "month"],
+    "month-day": ["month", "day"], all: ["year", "month", "day", "hour", "minute", "second"]
+  };
+
+  // GetDateTimeFormat: a format (o's, with the fields this kind of value shows), or null if the options
+  // ask only for fields it hasn't
+  function temporalFormat(o, kind) {
+    if (o.temporal === undefined) o.temporal = create(null);
+    if (o.temporal[kind] !== undefined) return o.temporal[kind];
+    var required = TEMPORAL_KINDS[kind][0], defaults = TEMPORAL_KINDS[kind][1];
+    var exact = kind === "Instant" || kind === "ZonedDateTime";
+    var req = o.requested;
+    var f = create(null);
+    var result = f;
+    var i;
+    if (o.dateStyle !== undefined || o.timeStyle !== undefined) {
+      var ds = o.dateStyle, ts = o.timeStyle;
+      if (required === "time") {
+        if (ts === undefined) result = null;
+        ds = undefined;
+      } else if (required !== "any") {
+        if (ds === undefined) result = null;
+        ts = undefined;
+      }
+      if (result !== null) {
+        f = styleFields(ds, ts);
+        if (!exact) f.timeZoneName = undefined;
+        if (required === "year-month") f.day = f.weekday = undefined;
+        if (required === "month-day") f.year = f.weekday = undefined;
+        result = f;
+      }
+    } else {
+      if (exact) {
+        for (i = 0; i < DATE_FIELDS.length; i++) f[DATE_FIELDS[i][0]] = req[DATE_FIELDS[i][0]];
+      } else if (required !== "time" && required !== "month-day") {
+        f.era = req.era;
+      }
+      var anyPresent = false;
+      var list = REQUIRED_FIELDS.any;
+      for (i = 0; i < list.length; i++) {
+        if (req[list[i]] !== undefined) anyPresent = true;
+      }
+      var needDefaults = true;
+      list = REQUIRED_FIELDS[required];
+      for (i = 0; i < list.length; i++) {
+        if (req[list[i]] !== undefined) {
+          f[list[i]] = req[list[i]];
+          needDefaults = false;
+        }
+      }
+      if (needDefaults) {
+        if (anyPresent && !exact) {
+          result = null;
+        } else {
+          list = DEFAULT_FIELDS[defaults];
+          for (i = 0; i < list.length; i++) f[list[i]] = "numeric";
+          // (a ZonedDateTime says its time zone when nothing else was asked for)
+          if (kind === "ZonedDateTime" && f.timeZoneName === undefined) f.timeZoneName = "short";
+        }
+      }
+      if (result !== null) result = patternFields(f, o.hc);
+    }
+    var out = null;
+    if (result !== null) {
+      out = create(null);
+      var keys = keysOf(o);
+      for (i = 0; i < keys.length; i++) out[keys[i]] = o[keys[i]];
+      out.fields = result;
+      out.styled = o.styled;
+      out.hourCycle = result.hour !== undefined ? o.hc : undefined;
+      if (!exact) out.zone = findZone("UTC");
+    }
+    o.temporal[kind] = out;
+    return out;
+  }
+
+  // HandleDateTimeValue's checks, then the format and the time to give dateParts: [format, t, wall]
+  function temporalFormatFor(o, v, toLocale) {
+    if (v.kind === "ZonedDateTime" && !toLocale) throw new TypeErr("Format a ZonedDateTime with its toLocaleString");
+    if (v.cal !== undefined) {
+      var strict = v.kind === "PlainYearMonth" || v.kind === "PlainMonthDay";
+      if (v.cal !== o.calendar && (strict || v.cal !== "iso8601")) {
+        throw new RangeErr("The calendar " + v.cal + " isn't the format's (" + o.calendar + ")");
+      }
+    }
+    var f = temporalFormat(o, v.kind);
+    if (f === null) throw new TypeErr("The format has no fields a Temporal." + v.kind + " has");
+    if (v.kind === "Instant") return [f, v.epochMs, undefined];
+    if (v.kind === "ZonedDateTime") return [f, v.epochMs, v.wall];
+    return [f, v.wall, undefined];
+  }
+
+  function temporalParts(o, v, toLocale) {
+    var r = temporalFormatFor(o, v, toLocale);
+    return dateParts(r[0], r[1], r[2]);
+  }
+
+  // toLocaleString of a Temporal value (temporal.js calls it)
+  exports["%formatTemporal"] = function (v, locales, options) {
+    var o = create(null);
+    var kind = TEMPORAL_KINDS[v.kind];
+    var required = kind[0] === "year-month" || kind[0] === "month-day" ? "date" : kind[0];
+    var defaults = kind[1] === "year-month" || kind[1] === "month-day" ? "date" : kind[1];
+    dateSetup(o, locales, options, required, defaults, v.kind === "ZonedDateTime" ? v.tz : undefined);
+    return joinParts(temporalParts(o, v, true));
+  };
+
+  // a value DateTimeFormat's format and the like take: a Temporal one, or a time value
+  function formatValue(o, x) {
+    var v = temporalOf(x);
+    if (v !== undefined) return temporalParts(o, v, false);
+    return dateParts(o, timeValue(x));
   }
 
   function styleFields(dateStyle, timeStyle) {
@@ -1919,10 +2070,11 @@
   }
 
   // the parts of a time (ms since 1970, UTC) as the format has it
-  function dateParts(o, t) {
+  // (wall, if given, is the date and time to show, as ms as if in UTC: a ZonedDateTime's, whose own time
+  // zone data has its offset; t is then only for the time zone's name)
+  function dateParts(o, t, wall) {
     var f = o.fields;
-    var off = zoneOffset(o.zone, t);
-    var c = civil(t + off[0] * 1000);
+    var c = wall !== undefined ? civil(wall) : civil(t + zoneOffset(o.zone, t)[0] * 1000);
     var date = newList(), time = newList();
     var year = c.year <= 0 ? 1 - c.year : c.year;
     var yearText = f.year === "2-digit" ? pad(year % 100, 2) : toStr(year);
@@ -2102,9 +2254,19 @@
     return out;
   }
 
-  function dateRangeValues(start, end) {
+  // the two times a range is of, and the format to use: [t1, t2, format]
+  function dateRangeValues(o, start, end) {
     if (start === undefined || end === undefined) throw new TypeErr("startDate and endDate are required");
-    return [timeValue(start), timeValue(end)];
+    // (ToDateTimeFormattable: a value that isn't a Temporal one is a number first)
+    var a = temporalOf(start), b = temporalOf(end);
+    var x = a === undefined ? toNum(start) : undefined;
+    var y = b === undefined ? toNum(end) : undefined;
+    if (a === undefined && b === undefined) return [timeValue(x), timeValue(y), o];
+    if (a === undefined || b === undefined || a.kind !== b.kind) {
+      throw new TypeErr("A range is of two values of the same kind");
+    }
+    var ra = temporalFormatFor(o, a, false), rb = temporalFormatFor(o, b, false);
+    return [ra[1], rb[1], ra[0]];
   }
 
   var DateTimeFormatProto = {};
@@ -2113,23 +2275,23 @@
       var dtf = unwrapDateTimeFormat(this);
       var o = slotsOf(dtf, "DateTimeFormat", "get Intl.DateTimeFormat.prototype.format");
       if (o.bound === undefined) {
-        o.bound = (0, (date) => joinParts(dateParts(o, timeValue(date))));
+        o.bound = (0, (date) => joinParts(formatValue(o, date)));
       }
       return o.bound;
     },
     formatToParts(date) {
       var o = slotsOf(this, "DateTimeFormat", "Intl.DateTimeFormat.prototype.formatToParts");
-      return partsArray(dateParts(o, timeValue(date)));
+      return partsArray(formatValue(o, date));
     },
     formatRange(startDate, endDate) {
       var o = slotsOf(this, "DateTimeFormat", "Intl.DateTimeFormat.prototype.formatRange");
-      var v = dateRangeValues(startDate, endDate);
-      return joinParts(dateRangeParts(o, v[0], v[1]));
+      var v = dateRangeValues(o, startDate, endDate);
+      return joinParts(dateRangeParts(v[2], v[0], v[1]));
     },
     formatRangeToParts(startDate, endDate) {
       var o = slotsOf(this, "DateTimeFormat", "Intl.DateTimeFormat.prototype.formatRangeToParts");
-      var v = dateRangeValues(startDate, endDate);
-      return partsArray(dateRangeParts(o, v[0], v[1]), ["source", "shared"]);
+      var v = dateRangeValues(o, startDate, endDate);
+      return partsArray(dateRangeParts(v[2], v[0], v[1]), ["source", "shared"]);
     },
     resolvedOptions() {
       var dtf = unwrapDateTimeFormat(this);
@@ -3297,17 +3459,30 @@
     }
   }
   var DurationFormatProto = DurationFormat.prototype;
+  exports["%DurationFormat"] = DurationFormat;
 
   // ToDurationRecord, and IsValidDuration
   function durationRecord(input) {
-    if (!isObject(input)) {
+    // (a Temporal.Duration, or a duration string, as temporal.js reads them; Temporal may not be loaded)
+    var temporal = exports["%temporalDuration"];
+    if (typeof input === "string" && typeof temporal !== "function") {
+      var stub = global["%temporalStub"];
+      if (isObject(stub)) stub.Duration;
+      temporal = exports["%temporalDuration"];
+    }
+    var given = typeof temporal === "function" ? temporal(input) : undefined;
+    if (given === undefined && !isObject(input)) {
       if (typeof input === "string") throw new RangeErr("A duration as a string isn't taken here");
       throw new TypeErr("A duration must be an object");
     }
     var fields = ["days", "hours", "microseconds", "milliseconds", "minutes", "months", "nanoseconds", "seconds", "weeks", "years"];
     var d = create(null);
-    var any = false;
+    var any = given !== undefined;
     for (var i = 0; i < fields.length; i++) {
+      if (given !== undefined) {
+        d[fields[i]] = given[fields[i]];
+        continue;
+      }
       var v = input[fields[i]];
       if (v === undefined) {
         v = 0;
@@ -3496,7 +3671,7 @@
     supportedValuesOf(key) {
       key = toStr(key);
       var list;
-      if (key === "calendar") list = ["gregory"];
+      if (key === "calendar") list = ["gregory", "iso8601"];
       else if (key === "collation") list = ["emoji", "eor"];
       else if (key === "currency") {
         list = keysOf(CURRENCIES);
@@ -3646,4 +3821,4 @@
       return out;
     }
   });
-})(globalThis);
+})

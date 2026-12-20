@@ -11,6 +11,7 @@
 # builtins they replaced.
 
 use js.builtins.intljs;
+use js.builtins.temporal;
 
 phi.JsIntl:Library
 {
@@ -55,12 +56,17 @@ phi.JsIntl:Library
 		;;
 	[end: (Js.CallThrowing: fn this_val argc)]
 
-	# the lazy Intl was looked at
+	# a lazy object was looked at: the global Intl, or the global Temporal (js/builtins/temporal.phi)
 	[Materialized: ptr<JsObj> o: 0;]
+		if (JsTemporal.IsStub: o)
+			call JsTemporal.Load;
+			return;
+		;;
 		call Load;
 	[end]
 
-	# compiles and runs intl.js, once per runtime: '%intlStub' (the lazy Intl) is there until it has
+	# compiles and runs intl.js (a function, given the global object and JsLazy's exports, which Temporal
+	# shares), once per runtime: '%intlStub' (the lazy Intl) is there until it has
 	[Load]
 		if loading return;
 		ptr<JsObj> g: JsRt.r.global;
@@ -77,8 +83,13 @@ phi.JsIntl:Library
 		u64 exception_before: Js.exception;
 		str js: (JsIntlJs.Source);
 		JsCompile.internal is true;
-		u64 ignored: (Js.Eval: addr js:0 js.len as u32 'intl');
+		u64 f: (Js.Eval: addr js:0 js.len as u32 'intl');
 		JsCompile.internal is false;
+		if not Js.failed and (JsOps.IsCallable: f)
+			call Js.Push: (JsV.Obj: g);
+			call Js.Push: (JsV.Obj: JsRt.P.lazy_exports);
+			call Js.Call: f JsV.UNDEF 2;
+		;;
 		Js.failed is failed_before;
 		Js.exception is exception_before;
 		JsGc.no_gc--;
