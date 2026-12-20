@@ -5147,6 +5147,9 @@
         var endNs = startOfDay(s.tz, addDaysToISODate(dt.isoDate, 1));
         var dayLength = endNs - startNs;
         var progress = s.ns - startNs;
+        // (where clocks went back across midnight, a time on the date can come after the next day has
+        // started: it's still on its date, and rounds as its last moment)
+        if (progress >= dayLength) progress = dayLength - 1n;
         ns = roundTimeDurationToIncrement(progress, dayLength, mode) + startNs;
       } else {
         var r = roundISODateTime(dt, increment, smallestUnit, mode);
