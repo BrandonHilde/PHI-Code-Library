@@ -49,12 +49,13 @@ call MdMedia.Close: m;
 | AVIF | Pictures: 8, 10 and 12 bits, 4:2:0, 4:2:2, 4:4:4 and gray, lossless, alpha, grids, cropped, turned and mirrored | libavif 1's `avifdec` | 53 made with `avifenc` (`tools/media/avif_check.py`): the decoded planes exact in all; pixels within 2, which is each decoder's own way of bringing up colours kept at half size. ICC profiles and HDR's curves aren't applied |
 | HEIC | Pictures, as phones take them: every depth and chroma above, grids, alpha, cropped, turned and mirrored, made from one another | libheif | The format's conformance pictures that have a still HEVC picture, and 28 made here: the planes exactly (`tools/media/heic_check.py`) |
 | MPEG TS and PS (VOB), MP4, QuickTime, Matroska, AVI, and streams by themselves (`.m2v`, `.m1v`) | MPEG-2 and MPEG-1 video: frame and field pictures, every kind of prediction, interlaced blocks, 4:2:0 and 4:2:2 (given out as 4:2:0) | ffmpeg's decoder, with its floating point inverse DCT (decoders may round theirs differently) | 21 made files and ten of ffmpeg's test clips (DVD, HDV, XDCAM, broadcasts in field pictures): every picture there, on time, the worst 57 dB from ffmpeg's. Frame dual prime is the one kind no clip had. 1920x1080 at 20 Mbit/s: about 74 pictures a second on one thread |
+| AVI, MP4, Matroska, MPEG TS, streams by themselves (`.m4v`) | MPEG-4 Part 2 video (DivX 4 and later, Xvid, ffmpeg's `mpeg4`, the `mp4v` of old MP4 and 3GP files): the Simple and Advanced Simple profiles: I-, P- and B-VOPs (direct prediction too), AC/DC prediction, H.263's and MPEG's quantisers (with matrices of their own), four vectors, unrestricted vectors, quarter samples, global motion (GMC, by any of 0 to 3 points, as Xvid makes it), not-coded VOPs, resync markers, DivX's and Xvid's packed B-VOPs (two VOPs in an AVI chunk) | ffmpeg's decoder, told to use the inverse DCT medialib's is (`-idct simple`: the standard leaves each decoder its own, to IEEE 1180's accuracy), `tools/media/make_mpeg4_test.py`, `video_check.py`'s `mpeg4` set | Every picture the same to the bit (2026-12-19): the seven files `test_mpeg4` checks and the 18 of `video_check.py mpeg4` (ffmpeg's encoder with B-VOPs, quarter samples, four vectors, MPEG's quantiser, resync markers, a size that isn't whole macroblocks, in AVI, MP4, Matroska, TS and alone; libxvid's with B-VOPs, quarter samples, global motion and MPEG's quantiser, packed in AVI), and 300 pictures at 1280x720 of each, ffmpeg's and libxvid's. One more picture than ffmpeg where a packed AVI ends with its pair (ffmpeg drops the B-VOP it held back). Against ffmpeg's decoding as it is by default (`-idct auto`: its NEON one on this Mac, and Xvid's own for an Xvid stream), the pictures drift by a step here and there until the next I-VOP: over 300 pictures at 1280x720 with I-VOPs 250 apart, libxvid's stream 54.5 dB at worst (57.6 dB on average), ffmpeg's 57.9 (66.5) |
 | AAC (ADTS and LATM), MP4, Matroska, AVI, MPEG TS and PS | HE-AAC, versions 1 and 2 (SBR and parametric stereo, said in any of the ways a stream can say it), and AAC of up to 8 channels, mixed to two | ffmpeg's decoder, and through it the standard's test streams | The standard's SBR and PS streams: 69 to 79 dB; random streams of every grid, coupling and header (`tools/media/sbr_streams.py`): 71 to 73 dB for SBR and 51 to 69 with parametric stereo, whose blocks that go between 20 and 34 bands decoders each do in their own way; 3 to 8 channels: 85 dB |
 | Ogg, WebM, MP4 | Opus: SILK, CELT and hybrid, every bandwidth, frame length (2.5 to 60 ms) and packet code (0 to 3), mono and stereo, changes of mode (with their redundant CELT frames); channel mapping family 1 (up to 8 channels, several streams) mixed to two | libopus 1.5.2 (ffmpeg's `-c:a libopus`), `tools/media/make_opus_test.py` | Files made by libopus's encoder (2026-12-14): SILK (narrow, medium and wide band; 10 to 60 ms; mono and stereo; in-band FEC data; a stream switching between all of them) the same to the bit; hybrid 97 to 98 dB, within 1; CELT 80 to 83 dB, within 2 (libopus's float build is the reference: against its float output before rounding, 87 to 89 dB); streams changing between hybrid and CELT 84 and 88 dB; 5.1 mixed to two 79 dB; every length the reference's (pre-skip, and the end by Ogg's granule position, WebM's DiscardPadding or MP4's edit) |
 
 The everyday test (`test_media`) checks VP8 and H.264 to the bit, MP3's length and samples, and
 Vorbis and AAC against those references (`tests/media/*.ref.raw`); `test_opus` checks a file of
-each Opus mode in each container (and 5.1); `test_sound` a file of each other sound codec, and `test_video` of each other container and video codec; all of them seeking, damaged files and headers it must refuse.
+each Opus mode in each container (and 5.1); `test_sound` a file of each other sound codec, and `test_video` of each other container and video codec; `test_mpeg4` of each kind of MPEG-4 Part 2; all of them seeking, damaged files and headers it must refuse.
 
 Opus is decoded at 200 to 600 times real time on a 64-bit Linux PC (2026-12-14: CELT stereo at
 128 kbit/s about 225 times, hybrid about 200, SILK about 600). A seek decodes from 80 ms before the
@@ -107,7 +108,22 @@ loops done eight samples at a time, with the same results: `use medialib.hevcvec
 a compiled medialib, which is for 32 bits too, hasn't it). 4K at 25 Mbit/s takes about 23 ms a picture so on a Core Ultra 9
 185H, and 1080p under 7. 4:2:2 and 4:4:4 video is given as 4:2:0 (`MdHevc.native` gives it as it's coded).
 
-Not yet: VP9; MPEG-4 Part 2 (DivX, Xvid); interlaced video shown as anything but whole frames; AV1's High and
+MPEG-4 Part 2 is written from the standard (ISO/IEC 14496-2) in `mpeg4.phi`. Its inverse DCT is ffmpeg's "simple" one
+(Michael Niedermayer's: its constants, cos(k pi / 16) times 2^14 with W4 one less, and its rounding, written here from that
+description), and where the standard leaves room or encoders went their own way it does as ffmpeg's decoder does, so that
+the two are the same to the bit: how far past the picture a reference reaches (its macroblocks' edge, or its own for Xvid
+before build 13, DivX before 5 and old ffmpeg), the DC kept for prediction (clipped, but for old Xvid and ffmpeg), the
+quarter sample filter's steps, global motion by more than one point (ffmpeg's way of putting the standard's warping in
+powers of two), and DivX's packed B-VOPs (told by its user data, "DivX503b1393p"; Xvid writes it too). 1280x720 from
+libxvid at 3 Mbit/s with two B-VOPs decodes at about 280 pictures a second on one thread of this Mac (an M-series, 2026-12-19,
+`tools/media/vbench.phi`), and 1920x1080 at 6 Mbit/s at about 125; ffmpeg's encoder's with quarter samples, four vectors
+and two B-VOPs at 1280x720, about 100 (quarter samples' filter is most of it). Not yet, each refused by name: interlaced
+video, data partitioning (and its reversible codes), static sprites and perspective global motion (4 points), shapes,
+scalability, NEWPRED, reduced resolution VOPs, complexity estimation headers, studio profiles, more than 8 bits, and
+H.263's "short video header" streams; nor what ffmpeg does for old DivX 5 builds' quarter sample chroma and DivX 5.00's
+global motion. A damaged video packet shows the picture before's where it was, and decoding goes on at the next resync marker.
+
+Not yet: VP9; interlaced video shown as anything but whole frames; AV1's High and
 Professional profiles (12 bits, 4:2:2 and 4:4:4) and its large scale tiles and spatial layers; H.264's interlacing (fields, MBAFF), 4:2:2, 4:4:4 and more than 8 bits,
 and Baseline's slice groups (FMO); AAC's other profiles (Main,
 LTP, LD, xHE-AAC), its coupling channels (left out of the sound) and its blocks of 960 samples;
@@ -154,8 +170,8 @@ file opens with `MdSource.OpenFile`.
 | `MdVp8.New` → / `MdVp8.Free: d` | A VP8 decoder, which keeps the frames a stream's next frames are made from |
 | `d.Decode: frame length` → | 1: a picture (`d.out_y`, `out_u`, `out_v`, rows `d.ys` and `d.uvs` apart, `d.w` by `d.h`); 0: a frame not to show; -1: `d.error` says why |
 | `d.ToArgb: pixels` | The picture as `0xAARRGGBB` (BT.601, as libwebp converts) |
-| `MdVideo.Open: m` → / `MdVideo.Free: v` | A decoder for `m`'s video, whatever its codec (VP8, H.264, AV1), or 0 (`MdMedia.error`) |
-| `v.Decode: packet` → | A packet of `m.vpackets`, in order: how many pictures are ready, or -1 (`v.error` says why: each decoder has its own, as `MdH264`'s, `MdHevc`'s, `MdAv1`'s, `MdVp8`'s and `MdMpeg2`'s do, so threads that each decode a video don't share one), or `MdVideo.AGAIN`: the packet's of another setup than the last (a Media Source that changed quality) and pictures of the one before are still to take; take them and give it again |
+| `MdVideo.Open: m` → / `MdVideo.Free: v` | A decoder for `m`'s video, whatever its codec (VP8, H.264, HEVC, AV1, MPEG-1 and 2, MPEG-4 Part 2: `MdMedia.CODEC_MPEG4`), or 0 (`MdMedia.error`) |
+| `v.Decode: packet` → | A packet of `m.vpackets`, in order: how many pictures are ready, or -1 (`v.error` says why: each decoder has its own, as `MdH264`'s, `MdHevc`'s, `MdAv1`'s, `MdVp8`'s, `MdMpeg2`'s and `MdMpeg4`'s do, so threads that each decode a video don't share one), or `MdVideo.AGAIN`: the packet's of another setup than the last (a Media Source that changed quality) and pictures of the one before are still to take; take them and give it again |
 | `v.Setup: config n` → | Another setup (H.264's avcC, HEVC's hvcC, AV1's av1C) for the packets from now on, for a caller that has no `m.v_setups` (a decoder fed copies of packets on another thread): false while pictures of the one before are still to take |
 | `v.Peek` → / `v.Take` → | Whether a picture is ready (shown at `v.ahead_us`); taking it: `v.out_y`, `out_u`, `out_v`, rows `v.ys` and `v.uvs` apart, `v.w` by `v.h`, shown at `v.us`, good until the next `Decode`. Pictures come in the order they're shown. `v.bit_depth` is 8 (a byte a sample) or, for 10-bit AV1, 10: each sample a `u16`, and `ys` and `uvs` still count bytes |
 | `v.Flush` / `v.Reset` | After the last packet (what the decoder holds back is ready) / before a seek (it goes on from a key frame; a stream that stopped at a packet it couldn't decode starts again too) |
@@ -185,7 +201,7 @@ file opens with `MdSource.OpenFile`.
 
 Everything else (`MdMp3Math`, `MdMp3Tables`, `MdMp3Bands`, `MdWebm`, `MdOgg`, `MdMp4`, `MdMdct`,
 `MdVp8Tables`, `MdVp8Bool`, `MdVp8Frame`, `MdVp8Mb`, `MdVorbisTables`, `MdVorbisBook`, `MdVorbisFloor`,
-`MdVorbisResidue`, `MdVorbisMapping`, `MdAacTables`, `MdSbr`, `MdPs`, `MdSbrTables`, `MdLatm`, `MdMpeg2`, `MdMpeg2Tables`, `MdOpusStream`, `MdOpusRange`, `MdOpusSilk`,
+`MdVorbisResidue`, `MdVorbisMapping`, `MdAacTables`, `MdSbr`, `MdPs`, `MdSbrTables`, `MdLatm`, `MdMpeg2`, `MdMpeg2Tables`, `MdMpeg4`, `MdMpeg4Pic`, `MdMpeg4Tables`, `MdOpusStream`, `MdOpusRange`, `MdOpusSilk`,
 `MdOpusCelt` and the rest of `MdOpus*`, `MdAv1` (the decoder's state) and the rest of `MdAv1*`, `MdH264Tables`, `MdH264Bits`, `MdH264Cabac`,
 `MdH264Sps`, `MdH264Pps`, `MdH264Pic`, `MdH264Rec`, `MdH264Loop`, `MdH264Cavlc`) is how it works, and
 may change.
@@ -200,6 +216,7 @@ so that a small file can't ask for gigabytes:
 |---|---|---|
 | VP8 | 16384 by 16384 (the most VP8's 14-bit sizes give) | |
 | H.264 | 8192 by 4352 (35,651,584) | at most 1024 macroblocks each way |
+| MPEG-4 Part 2 (`MdMpeg4.MOST_PIXELS`; `v.mpeg4.limit`) | 8192 by 4352 (35,651,584), from its video object layer's size | |
 | AV1 (`MdAv1Dec.MOST_PIXELS`) | 8192 by 4352 (35,651,584: AV1's levels 6 to 6.3) | at most 16384 by 9216 (`MOST_WIDE`, `MOST_HIGH`) and 4096 tiles (`MOST_TILES`, the specification's most); the widest of the frame's coded and upscaled (superres) widths counts |
 
 A frame past them is refused with a reason (the decoder's `Decode` answers -1) before anything its
@@ -220,6 +237,10 @@ size sets is made.
   PacketVideo AAC decoder in Android's source and Ittiam's libxaac (both Apache 2.0); the Huffman
   codebooks, the filter bank's window and the noise, which no formula gives, are read from those two by
   `tools/media/sbr_tables.py`. In floating point, unlike the rest.
+- MPEG-4 Part 2: written from the standard (ISO/IEC 14496-2), its code tables read by `tools/media/mpeg4_tables.py`
+  from the PacketVideo MPEG-4 decoder in Android's source (Apache 2.0), which checks each set of codes is whole and the
+  escapes' largest levels and runs are what the codes give. Where it does as ffmpeg's decoder does (above), that's from
+  comparing the two, picture by picture; no ffmpeg code is in it.
 - AC-3 and E-AC-3: written from ATSC A/52B (the 2005 edition, as the FreeBSD project's
   people.freebsd.org has it), its tables read from its text by `tools/media/ac3_tables.py`, which
   checks each against what's known of it.
@@ -261,7 +282,8 @@ size sets is made.
   `sound/`, made sounds in the other sound codecs (`tools/media/make_sound_test.py`).
   `sound/` and `video/` aren't in the repository: make them with that and
   `tools/media/make_video_test.py` (they need ffmpeg; another version of it than 7.1's may make them a
-  little differently) before running `test_sound` and `test_video`, which stop without them.
+  little differently) before running `test_sound` and `test_video`, which stop without them; and
+  `video/`'s MPEG-4 Part 2 files with `tools/media/make_mpeg4_test.py` (ffmpeg with libxvid) before `test_mpeg4`.
 
 The AV1 and Opus test files aren't in the repository, which keeps to code and documents: `test_opus`
 needs `make_opus_test.py` run first (with ffmpeg), and `test_av1` and `test_av1_fuzz` need the files

@@ -1,0 +1,2911 @@
+# MPEG-4 Part 2 video (ISO/IEC 14496-2): DivX, Xvid, and the "mp4v" of old MP4 and 3GP files, in
+# the Simple and Advanced Simple profiles. A VOP's start code to the next goes in (or a packet with
+# several, as DivX's "packed" AVI files have); pictures come out in the order they're shown.
+#
+#   ptr<MdMpeg4> d: (MdMpeg4.New);
+#   int n: (d.Decode: bytes length us);     # how many are ready, or -1 (d.error)
+#   while (d.Take) ...                      # out_y, out_u, out_v, w by h, out_us
+#   call d.Flush;                           # after the last: the one that's waited
+#
+# A VOP (a picture) is macroblocks of 16 by 16, each intra (its DC and first row or column predicted
+# from its neighbours'), or predicted from the picture before (P) or the ones each side (B: forward,
+# backward, both, or "direct", by the next picture's own vectors scaled by time), by one vector or
+# four, to half or a quarter of a sample, or by the picture's global motion (S, GMC). The difference
+# is in 8 by 8 blocks of DCT coefficients, quantised the H.263 way or MPEG's (with matrices).
+#
+# Its inverse DCT is ffmpeg's "simple" one, which the standard allows (it asks only for IEEE 1180's
+# accuracy): written here from its published constants, so the pictures are ffmpeg's to the bit
+# when ffmpeg is asked for it (-idct simple), and drift from other decoders' by a step here and there
+# until the next I-VOP. Not here: interlaced video (refused by name), sprites other than GMC by one
+# point, data partitioning, reversible codes, NEWPRED, reduced resolution, scalability, shapes.
+# A damaged packet shows the picture before's where it was.
+
+use memory.mem;
+use medialib.mpeg4tables;
+
+phi.MdMpeg4:Library
+{
+	const int MOST_PIXELS: 35651584;   # (8192 by 4352, as H.264's)
+
+	[New]
+		ptr<MdMpeg4> d: new MdMpeg4;
+		if d is 0 return 0 as ptr<MdMpeg4>;
+		call Mem.Fill: d as ptr<u8> 0 sizeof MdMpeg4;
+		d.limit is MOST_PIXELS;
+		call d.Start;
+		d.divx_version is -1;
+		d.xvid_build is -1;
+		d.lavc_build is -1;
+	[end: d]
+
+	[Free: ptr<MdMpeg4> d: 0;]
+		if d is 0 return;
+		call d.Drop;
+		free d;
+	[end]
+}
+
+struct.MdMpeg4Pic
+{
+	ptr<u8> y;                  # (the three planes are one block)
+	ptr<u8> u;
+	ptr<u8> v;
+	int ys;
+	int uvs;
+	int rows;                   # of samples, a whole number of macroblocks
+	int w;
+	int h;
+	i64 us;
+	bln held;                   # another picture may be predicted from it, or it's being made
+	bln queued;                 # it's to be taken
+}
+
+struct.MdMpeg4
+{
+	str error: [100];           # why its last call failed (each decoder its own)
+	str refusal: [100];         # why its video object layer wasn't taken, if it wasn't
+	bln headers_only;
+	int limit;                  # the most pixels a picture may have
+	# the video object layer
+	bln have_vol;
+	int verid;
+	int width;
+	int height;
+	int mb_w;
+	int mb_h;
+	int mb_n;
+	int mb_bits;                # (a video packet's macroblock number)
+	int time_res;
+	int time_bits;
+	int fixed_inc;               # (its pictures' times, if they're steady: in ticks of time_res)
+	bln interlaced;
+	int sprite;                 # 0 none, 1 static, 2 GMC
+	int sprite_points;
+	int sprite_acc;
+	int quant_bits;
+	bln mpeg_quant;
+	u8 w_intra[64];             # the matrices, by place in the block
+	u8 w_inter[64];
+	bln qpel;
+	bln partitioned;
+	bln low_delay;
+	bln vol_control;
+	int par_w;
+	int par_h;
+	int matrix;                 # its colours', as H.264's numbers: 2 is it doesn't say
+	# who made it (its user data): ffmpeg's way of telling encoders' bugs apart
+	int divx_version;
+	int divx_build;
+	int xvid_build;
+	int lavc_build;
+	bln packed;                 # DivX's: a P and a B VOP in one packet
+	bln edge_bug;               # references padded from the picture's own edges, not its macroblocks'
+	bln dc_clip_bug;
+	bln saw_b;
+	# times, in the layer's ticks, for direct prediction
+	i64 time_base;
+	i64 last_time_base;
+	i64 time_;
+	i64 last_non_b;
+	i64 pp_time;
+	i64 pb_time;
+	# the VOP
+	int type;                   # 1 I, 2 P, 3 B, 4 S
+	bln no_rnd;
+	int dc_thr;
+	bln alternate;
+	int qscale;
+	int f_code;
+	int b_code;
+	int sprite_off[4];          # global motion: luma's offset across and down, chroma's
+	int sprite_delta[4];        # (by more than one point) how it changes across and down: x by x, x by y, y by x, y by y
+	int sprite_real;            # 1: a translation (sprite_off in 1 / (2 << sprite_acc) of a sample); else 16.16
+	i64 now_us;
+	int vops;                   # in the packet decoded last
+	int skipped;                # of them not coded (no picture: but for DivX's packed place holders)
+	# pictures
+	MdMpeg4Pic pics[6];
+	int cur;                    # (numbers in pics; -1 none)
+	int old;                    # the two it's predicted from: shown before it, or (B) around it
+	int new_;
+	int wait_;                  # decoded, to be shown once the next I or P comes
+	int last_taken;
+	int queue[8];
+	int ready_n;
+	int edge_w;                 # where references end (MdMpeg4's padding beyond them repeats their edges)
+	int edge_h;
+	# for each macroblock (mb_n of each)
+	int mb_alloc;
+	ptr<i16> mv_cur;            # its four vectors, across and down (the picture being decoded)
+	ptr<i16> mv_next;           # the same, of the last I or P decoded (B's direct prediction)
+	ptr<u8> kind_cur;           # 0 one vector, 1 four, 2 intra, 3 skipped, 4 global motion
+	ptr<u8> kind_next;
+	ptr<i16> slice_of;          # which video packet of the VOP it's in (-1 none yet)
+	ptr<u8> q_of;               # its quantiser, if it's intra
+	ptr<u8> intra_of;
+	ptr<i16> pred;              # each block's DC (as it's predicted from) and AC's first column and row
+	# the bits
+	ptr<u8> data;
+	int at_;
+	int stop;
+	u64 cache;
+	int cached;
+	bln over;
+	# the macroblock
+	int mb_x;
+	int mb_y;
+	int slice;
+	int mb_i;
+	bln ac_pred;
+	bln dc_vlc;
+	int last_mv[4];             # B's predictors: forward across, down, backward across, down
+	int mv[16];                 # [forward, backward][block][across, down]
+	int block[64];
+	ptr<u8> dst_y;
+	ptr<u8> dst_u;
+	ptr<u8> dst_v;
+	u8 edge[1024];              # a reference's area past its edges, made from its nearest samples
+	int area_s;
+	u8 half_h[288];             # quarter sample interpolation's steps
+	u8 half_v[288];
+	u8 half_hv[288];
+	u8 row_[32];
+	# the picture taken
+	ptr<u8> out_y;
+	ptr<u8> out_u;
+	ptr<u8> out_v;
+	int ys;
+	int uvs;
+	int w;
+	int h;
+	i64 out_us;
+	int aspect_w;               # how it's to be shown: its whole width to its height, or 0 (square samples)
+	int aspect_h;
+
+	[Start]
+		cur is -1;
+		old is -1;
+		new_ is -1;
+		wait_ is -1;
+		last_taken is -1;
+		ready_n is 0;
+		matrix is 2;
+	[end]
+
+	[Drop]
+		while int i: 0; i < 6; i++;
+			ptr<MdMpeg4Pic> p: (Pic: i);
+			if p.y is not 0
+				free p.y;
+				p.y is 0;
+			;;
+		;;
+		call FreeMbs;
+	[end]
+
+	[FreeMbs]
+		if mv_cur is not 0
+			free mv_cur;
+		;;
+		if mv_next is not 0
+			free mv_next;
+		;;
+		if kind_cur is not 0
+			free kind_cur;
+		;;
+		if kind_next is not 0
+			free kind_next;
+		;;
+		if slice_of is not 0
+			free slice_of;
+		;;
+		if q_of is not 0
+			free q_of;
+		;;
+		if intra_of is not 0
+			free intra_of;
+		;;
+		if pred is not 0
+			free pred;
+		;;
+		mv_cur is 0;
+		mv_next is 0;
+		kind_cur is 0;
+		kind_next is 0;
+		slice_of is 0;
+		q_of is 0;
+		intra_of is 0;
+		pred is 0;
+		mb_alloc is 0;
+	[end]
+
+	[Pic: int i: 0; : ptr<MdMpeg4Pic>]
+	[end: (addr pics) as ptr<MdMpeg4Pic> + i * sizeof MdMpeg4Pic]
+
+	# before a seek: goes on from an I-VOP
+	[Reset]
+		while int i: 0; i < 6; i++;
+			ptr<MdMpeg4Pic> p: (Pic: i);
+			p.held is false;
+			p.queued is false;
+		;;
+		call Start;
+	[end]
+
+	# ---- pictures in the order they're shown
+
+	[Queue: int i: 0;]
+		if i < 0 or ready_n >= 8 return;
+		ptr<MdMpeg4Pic> p: (Pic: i);
+		p.queued is true;
+		queue:ready_n is i;
+		ready_n++;
+	[end]
+
+	[Ahead: : i64]
+		ptr<MdMpeg4Pic> p: (Pic: queue:0);
+	[end: p.us]
+
+	[Take: : bln]
+		if ready_n is 0 return false;
+		if last_taken >= 0
+			ptr<MdMpeg4Pic> b: (Pic: last_taken);
+			b.queued is false;
+		;;
+		int i: queue:0;
+		ready_n--;
+		while int k: 0; k < ready_n; k++;
+			queue:k is queue:(k + 1);
+		;;
+		last_taken is i;
+		ptr<MdMpeg4Pic> p: (Pic: i);
+		out_y is p.y;
+		out_u is p.u;
+		out_v is p.v;
+		ys is p.ys;
+		uvs is p.uvs;
+		w is p.w;
+		h is p.h;
+		out_us is p.us;
+		aspect_w is 0;
+		aspect_h is 0;
+		if par_w > 0 and par_h > 0 and par_w is not par_h
+			aspect_w is par_w * w;
+			aspect_h is par_h * h;
+		;;
+	[end: true]
+
+	[Flush]
+		call Queue: wait_;
+		wait_ is -1;
+	[end]
+
+	# ---- start codes
+
+	[Decode: ptr<u8> bytes: 0; u32 n: 0; i64 us: 0;]
+		if last_taken >= 0
+			ptr<MdMpeg4Pic> b: (Pic: last_taken);
+			b.queued is false;
+			last_taken is -1;
+		;;
+		now_us is us;
+		bln good: true;
+		if n > 0x7FFFFFF0
+			error is 'an MPEG-4 picture too big';
+			return -1;
+		;;
+		vops is 0;
+		skipped is 0;
+		if call good is Units: bytes n as int throws err
+			error is err.text;
+			good is false;
+			if cur >= 0
+				# (a VOP that stopped in its header: nothing of it is shown)
+				ptr<MdMpeg4Pic> p: (Pic: cur);
+				p.held is false;
+				cur is -1;
+			;;
+		;;
+		if not good and ready_n is 0 return -1;
+	[end: ready_n]
+
+	# a packet's headers, before its first VOP (a container that keeps none apart: AVI's first chunk)
+	[Headers: ptr<u8> bytes: 0; u32 n: 0;]
+		headers_only is true;
+		int r: (Decode: bytes n 0);
+		headers_only is false;
+	[end]
+
+	[Units: ptr<u8> d: 0; int n: 0; : bln]
+		data is d;
+		int q: (NextCode: 0 n);
+		if q >= n and n > 0
+			throw 'MPEG-4 video with no start code';
+		;;
+		while q + 4 <= n
+			int code: d:(q + 3);
+			int next_: (NextCode: q + 4 n);
+			if code is 0xB6 and headers_only
+				break;
+			;;
+			if code is 0xB6
+				# (a VOP's data runs to the next start code: resync markers aren't ones)
+				call Bytes: q + 4 next_;
+				call Vop;
+				vops++;
+			;;
+			else
+				call Bytes: q + 4 next_;
+				if code >= 0x20 and code <= 0x2F
+					if call Vol throws err
+						# (what it was is half changed: nothing's decoded until one's whole)
+						refusal is err.text;
+						have_vol is false;
+						throw err.text;
+					;;
+				;;
+				elif code is 0xB2
+					call UserData;
+				;;
+				elif code is 0xB3
+					call Gov;
+				;;
+				elif code is 0xB5
+					call VisualObject;
+				;;
+			;;
+			q is next_;
+		;;
+	[end: true]
+
+	# where the next start code is (00 00 01), or n
+	[NextCode: int q: 0; int n: 0; : int]
+		ptr<u8> d: data;
+		unsafe
+			while q + 4 <= n
+				int c: d:(q + 2);
+				if c > 1
+					q++ 3;
+				;;
+				elif c is 1
+					if d:q is 0 and d:(q + 1) is 0 return q;
+					q++ 3;
+				;;
+				else
+					q++;
+				;;
+			;;
+		;;
+	[end: n]
+
+	# ---- headers
+
+	[VisualObject]
+		if (Get: 1) is 1
+			call Skip: 7;           # (verid and priority)
+		;;
+		int kind: (Get: 4);
+		if kind is not 1 return;    # (not video)
+		if (Get: 1) is 1
+			call Skip: 3 + 1;       # (video_format, video_range)
+			if (Get: 1) is 1
+				call Skip: 16;      # (colour_primaries, transfer_characteristics)
+				int m: (Get: 8);
+				matrix is 5;
+				if m is 1
+					matrix is 1;
+				;;
+			;;
+		;;
+	[end]
+
+	[Gov]
+		if (Peek: 23) is 0 return;
+		int hours: (Get: 5);
+		int minutes: (Get: 6);
+		call Skip: 1;
+		int seconds: (Get: 6);
+		time_base is (seconds + 60 * (minutes + 60 * hours)) as i64;
+	[end]
+
+	# who made it: "DivX503b1393p" (p: packed), "XviD0050", "Lavc52.20.0"
+	[UserData]
+		str t: '';
+		while int i: 0; i < 64 and not over; i++;
+			if (Peek: 23) is 0
+				break;
+			;;
+			int c: (Get: 8);
+			if c < 32 or c > 126
+				break;
+			;;
+			t++ c as chr;
+		;;
+		if t.len > 4 and t:0 is 'D' and t:1 is 'i' and t:2 is 'v' and t:3 is 'X'
+			int k: 4;
+			int ver: (Digits: t addr k);
+			if k is 4 return;
+			if t:k is 'b'
+				k++;
+			;;
+			elif t:k is 'B' and t:(k + 1) is 'u' and t:(k + 2) is 'i' and t:(k + 3) is 'l' and t:(k + 4) is 'd'
+				k++ 5;
+			;;
+			else
+				return;
+			;;
+			int at0: k;
+			int build: (Digits: t addr k);
+			if k is at0 return;
+			divx_version is ver;
+			divx_build is build;
+			packed is (k < t.len and t:k is 'p');
+		;;
+		elif t.len > 4 and t:0 is 'X' and t:1 is 'v' and t:2 is 'i' and t:3 is 'D'
+			int k: 4;
+			int build: (Digits: t addr k);
+			if k > 4
+				xvid_build is build;
+			;;
+		;;
+		elif t.len > 4 and t:0 is 'L' and t:1 is 'a' and t:2 is 'v' and t:3 is 'c'
+			int k: 4;
+			int a: (Digits: t addr k);
+			if k is 4 or t:k is not '.' return;
+			k++;
+			int b: (Digits: t addr k);
+			if t:k is not '.' return;
+			k++;
+			int c: (Digits: t addr k);
+			if a < 256 and b < 256 and c < 256
+				lavc_build is (a << 16) + (b << 8) + c;
+			;;
+		;;
+		call Bugs;
+	[end]
+
+	[Digits: str t: ''; ptr<int> k: 0; : int]
+		int v: 0;
+		int i: k:0;
+		while i < t.len and t:i >= '0' and t:i <= '9' and v < 100000000
+			v is v * 10 + (t:i - '0') as int;
+			i++;
+		;;
+		k:0 is i;
+	[end: v]
+
+	# the encoders' bugs that change what's decoded, as ffmpeg tells them apart
+	[Bugs]
+		if xvid_build >= 0 and divx_version >= 0
+			divx_version is -1;
+			divx_build is -1;
+		;;
+		edge_bug is (xvid_build >= 0 and xvid_build <= 12) or (divx_version >= 0 and divx_version < 500) or
+			(lavc_build >= 0 and lavc_build < 4670);
+		dc_clip_bug is (xvid_build >= 0 and xvid_build <= 32) or (lavc_build >= 0 and lavc_build <= 4712);
+	[end]
+
+	[Vol]
+		call Skip: 1;               # random_accessible_vol
+		int object: (Get: 8);
+		verid is 1;
+		if (Get: 1) is 1
+			verid is (Get: 4);
+			call Skip: 3;
+		;;
+		if object is 18 or object is 19 or object is 20
+			# (fine granularity scalable, studio)
+			throw 'MPEG-4 Part 2 of a kind (object type ' object ') that isn\'t played yet';
+		;;
+		int aspect: (Get: 4);
+		par_w is 0;
+		par_h is 0;
+		if aspect is 15
+			par_w is (Get: 8);
+			par_h is (Get: 8);
+		;;
+		elif aspect >= 1 and aspect <= 5
+			int pw: 1 12 10 16 40;
+			int ph: 1 11 11 11 33;
+			par_w is pw:(aspect - 1);
+			par_h is ph:(aspect - 1);
+		;;
+		vol_control is ((Get: 1) is 1);
+		low_delay is false;
+		if vol_control
+			int chroma: (Get: 2);
+			if chroma is not 1
+				throw 'MPEG-4 Part 2 video that isn\'t 4:2:0';
+			;;
+			low_delay is ((Get: 1) is 1);
+			if (Get: 1) is 1
+				call Skip: 15 + 1 + 15 + 1 + 15 + 1 + 3 + 11 + 1 + 15 + 1;
+			;;
+		;;
+		int shape: (Get: 2);
+		if shape is not 0
+			throw 'MPEG-4 Part 2 with shapes (not a rectangle) isn\'t played yet';
+		;;
+		call Marker;
+		time_res is (Get: 16);
+		if time_res is 0
+			throw 'a damaged MPEG-4 video object layer (no time resolution)';
+		;;
+		time_bits is 1;
+		while (1 << time_bits) < time_res and time_bits < 16
+			time_bits++;
+		;;
+		call Marker;
+		fixed_inc is 0;
+		if (Get: 1) is 1
+			fixed_inc is (Get: time_bits);
+		;;
+		call Marker;
+		int nw: (Get: 13);
+		call Marker;
+		int nh: (Get: 13);
+		call Marker;
+		interlaced is ((Get: 1) is 1);
+		if (Get: 1) is 0
+			throw 'MPEG-4 Part 2 with overlapped motion compensation isn\'t played yet';
+		;;
+		if verid is 1
+			sprite is (Get: 1);
+		;;
+		else
+			sprite is (Get: 2);
+		;;
+		sprite_points is 0;
+		sprite_acc is 0;
+		if sprite is 1 or sprite is 2
+			if sprite is 1
+				throw 'MPEG-4 Part 2 with static sprites isn\'t played yet';
+			;;
+			sprite_points is (Get: 6);
+			sprite_acc is (Get: 2);
+			if (Get: 1) is 1
+				throw 'MPEG-4 Part 2 with sprite brightness changes isn\'t played yet';
+			;;
+			if sprite_points > 4
+				throw 'a damaged MPEG-4 video object layer (sprite warping points)';
+			;;
+		;;
+		elif sprite is 3
+			throw 'a damaged MPEG-4 video object layer (sprite_enable)';
+		;;
+		quant_bits is 5;
+		if (Get: 1) is 1
+			quant_bits is (Get: 4);
+			int depth: (Get: 4);
+			if depth is not 8 or quant_bits < 3 or quant_bits > 9
+				throw 'MPEG-4 Part 2 of more than 8 bits isn\'t played yet';
+			;;
+		;;
+		mpeg_quant is ((Get: 1) is 1);
+		call Mem.Copy: addr w_intra addr MdMpeg4Tables.matrix_intra 64;
+		call Mem.Copy: addr w_inter addr MdMpeg4Tables.matrix_inter 64;
+		if mpeg_quant
+			if (Get: 1) is 1
+				call Matrix: addr w_intra;
+			;;
+			if (Get: 1) is 1
+				call Matrix: addr w_inter;
+			;;
+		;;
+		qpel is false;
+		if verid is not 1
+			qpel is ((Get: 1) is 1);
+		;;
+		if (Get: 1) is 0
+			throw 'MPEG-4 Part 2 with complexity estimation headers isn\'t played yet';
+		;;
+		call Skip: 1;               # resync_marker_disable (they're looked for anyway)
+		partitioned is ((Get: 1) is 1);
+		if partitioned
+			throw 'MPEG-4 Part 2 with data partitioning isn\'t played yet';
+		;;
+		if verid is not 1
+			if (Get: 1) is 1
+				throw 'MPEG-4 Part 2 with NEWPRED isn\'t played yet';
+			;;
+			if (Get: 1) is 1
+				throw 'MPEG-4 Part 2 with reduced resolution VOPs isn\'t played yet';
+			;;
+		;;
+		if (Get: 1) is 1
+			throw 'scalable MPEG-4 Part 2 isn\'t played yet';
+		;;
+		if over
+			throw 'a damaged MPEG-4 video object layer';
+		;;
+		if interlaced
+			throw 'interlaced MPEG-4 Part 2 isn\'t played yet';
+		;;
+		if nw < 1 or nh < 1
+			throw 'a damaged MPEG-4 video object layer (its size)';
+		;;
+		if nw * nh > limit
+			throw 'an MPEG-4 picture bigger than the decoder\'s limit';
+		;;
+		if nw is not width or nh is not height or not have_vol
+			width is nw;
+			height is nh;
+			call Size;
+		;;
+		have_vol is true;
+		call Bugs;
+	[end]
+
+	# a matrix in the zigzag's order, ended by a 0 (the rest are its last)
+	[Matrix: ptr<u8> m: 0;]
+		int last: 0;
+		int i: 0;
+		while i < 64
+			int v: (Get: 8);
+			if v is 0
+				break;
+			;;
+			last is v;
+			m:(MdMpeg4Tables.zigzag:i) is v as u8;
+			i++;
+		;;
+		if i is 0
+			throw 'a damaged MPEG-4 quantiser matrix';
+		;;
+		while i < 64
+			m:(MdMpeg4Tables.zigzag:i) is last as u8;
+			i++;
+		;;
+	[end]
+
+	[Marker]
+		if (Get: 1) is not 1
+			throw 'a damaged MPEG-4 header (a marker bit)';
+		;;
+	[end]
+
+	# a new size: the pictures, and what's kept for each macroblock
+	[Size]
+		while int i: 0; i < 6; i++;
+			ptr<MdMpeg4Pic> p: (Pic: i);
+			if p.y is not 0
+				free p.y;
+				p.y is 0;
+			;;
+			p.held is false;
+			p.queued is false;
+		;;
+		call FreeMbs;
+		call Start;
+		mb_w is (width + 15) >> 4;
+		mb_h is (height + 15) >> 4;
+		mb_n is mb_w * mb_h;
+		mb_bits is 1;
+		while (1 << mb_bits) < mb_n
+			mb_bits++;
+		;;
+		mv_cur is new i16[mb_n * 8];
+		mv_next is new i16[mb_n * 8];
+		kind_cur is new u8[mb_n];
+		kind_next is new u8[mb_n];
+		slice_of is new i16[mb_n];
+		q_of is new u8[mb_n];
+		intra_of is new u8[mb_n];
+		pred is new i16[mb_n * 96];
+		if mv_cur is 0 or mv_next is 0 or kind_cur is 0 or kind_next is 0 or slice_of is 0 or q_of is 0 or intra_of is 0 or pred is 0
+			call FreeMbs;
+			have_vol is false;
+			width is 0;
+			throw 'out of memory';
+		;;
+		mb_alloc is mb_n;
+		call Mem.Fill: kind_next 2 mb_n as u32;
+		call Mem.Fill: mv_next as ptr<u8> 0 (mb_n * 16) as u32;
+	[end]
+
+	# ---- a VOP
+
+	[Vop]
+		if not have_vol
+			if refusal.len > 0
+				throw refusal;
+			;;
+			throw 'MPEG-4 video without its video object layer header';
+		;;
+		type is (Get: 2) + 1;
+		int incr: 0;
+		while (Get: 1) is 1 and incr < 64
+			incr++;
+		;;
+		call Marker;
+		int tick: (Get: time_bits);
+		call Marker;
+		bln coded: ((Get: 1) is 1);
+		if over
+			throw 'a damaged MPEG-4 VOP header';
+		;;
+		if not coded and packed
+			# (DivX's place holder after a packed pair: as if it weren't there)
+			return;
+		;;
+		if type is not 3
+			last_time_base is time_base;
+			time_base++ incr as i64;
+			time_ is time_base * time_res as i64 + tick as i64;
+			pp_time is time_ - last_non_b;
+			last_non_b is time_;
+		;;
+		else
+			time_ is (last_time_base + incr as i64) * time_res as i64 + tick as i64;
+			pb_time is pp_time - (last_non_b - time_);
+		;;
+		if not coded
+			skipped++;
+			return;
+		;;
+		if type is 3
+			saw_b is true;
+			if old < 0 or new_ < 0
+				throw 'an MPEG-4 B-VOP whose references aren\'t there';
+			;;
+			if pp_time <= pb_time or pp_time <= pp_time - pb_time or pp_time <= 0
+				throw 'an MPEG-4 B-VOP out of order';
+			;;
+		;;
+		no_rnd is false;
+		if type is 2 or (type is 4 and sprite is 2)
+			no_rnd is ((Get: 1) is 1);
+		;;
+		int thr: 99 13 15 17 19 21 23 0;
+		dc_thr is thr:(Get: 3);
+		alternate is false;
+		if type is 4
+			if sprite is not 2
+				throw 'an MPEG-4 S-VOP without global motion';
+			;;
+			call Trajectory;
+		;;
+		qscale is (Get: quant_bits);
+		if qscale is 0
+			throw 'a damaged MPEG-4 VOP header (its quantiser)';
+		;;
+		f_code is 1;
+		b_code is 1;
+		if type is not 1
+			f_code is (Get: 3);
+			if f_code is 0
+				throw 'a damaged MPEG-4 VOP header (f_code)';
+			;;
+		;;
+		if type is 3
+			b_code is (Get: 3);
+			if b_code is 0
+				throw 'a damaged MPEG-4 VOP header (b_code)';
+			;;
+		;;
+		if over
+			throw 'a damaged MPEG-4 VOP header';
+		;;
+		if (type is 2 or type is 4 or type is 3) and new_ < 0
+			throw 'an MPEG-4 VOP whose reference isn\'t there';
+		;;
+		edge_w is mb_w * 16;
+		edge_h is mb_h * 16;
+		if edge_bug
+			edge_w is width;
+			edge_h is height;
+		;;
+		cur is (Frame);
+		ptr<MdMpeg4Pic> p: (Pic: cur);
+		p.held is true;
+		p.us is now_us;
+		call Macroblocks;
+		call Finish;
+	[end]
+
+	# a frame nobody needs, of this size
+	[Frame: : int]
+		int i: 0;
+		while i < 6
+			ptr<MdMpeg4Pic> t: (Pic: i);
+			if not t.held and not t.queued
+				break;
+			;;
+			i++;
+		;;
+		if i is 6
+			throw 'too many MPEG-4 pictures at once';
+		;;
+		ptr<MdMpeg4Pic> p: (Pic: i);
+		int stride: mb_w * 16;
+		int rows: mb_h * 16;
+		if p.y is 0 or p.ys is not stride or p.rows is not rows
+			if p.y is not 0
+				free p.y;
+				p.y is 0;
+			;;
+			u32 size: (stride * rows + (stride / 2) * (rows / 2) * 2) as u32;
+			p.y is new u8[size];
+			if p.y is 0
+				throw 'out of memory';
+			;;
+			call Mem.Fill: p.y 128 size;
+			p.u is p.y + stride * rows;
+			p.v is p.u + (stride / 2) * (rows / 2);
+			p.ys is stride;
+			p.uvs is stride / 2;
+			p.rows is rows;
+		;;
+		p.w is width;
+		p.h is height;
+	[end: i]
+
+	# the picture's over: what can be shown now queued
+	[Finish]
+		if cur < 0 return;
+		ptr<MdMpeg4Pic> p: (Pic: cur);
+		if type is 3
+			p.held is false;
+			call Queue: cur;
+		;;
+		else
+			if old >= 0
+				ptr<MdMpeg4Pic> o: (Pic: old);
+				o.held is false;
+			;;
+			old is new_;
+			new_ is cur;
+			# (its vectors are the next B's)
+			ptr<i16> t: mv_next;
+			mv_next is mv_cur;
+			mv_cur is t;
+			ptr<u8> k: kind_next;
+			kind_next is kind_cur;
+			kind_cur is k;
+			if low_delay and not saw_b
+				call Queue: cur;
+			;;
+			else
+				call Queue: wait_;
+				wait_ is cur;
+			;;
+		;;
+		cur is -1;
+	[end]
+
+	# ---- global motion: a VOP's points' trajectories, made offsets and how they change (as ffmpeg's
+	# mpeg4_decode_sprite_trajectory sets the standard's warping out, in powers of two)
+
+	[Trajectory]
+		i64 d[8];
+		while int i: 0; i < 8; i++;
+			d:i is 0;
+		;;
+		if sprite_points > 3
+			throw 'MPEG-4 Part 2 with perspective global motion (4 points) isn\'t played yet';
+		;;
+		while int i: 0; i < sprite_points; i++;
+			d:(i * 2) is (Dmv) as i64;
+			call Marker;
+			d:(i * 2 + 1) is (Dmv) as i64;
+			call Marker;
+		;;
+		i64 a: (2 << sprite_acc) as i64;
+		int rho: 3 - sprite_acc;
+		i64 r: 16 / a;
+		i64 w: width as i64;
+		i64 h: height as i64;
+		int alpha: 1;
+		int beta: 0;
+		while ((1 as i64) << alpha) < w
+			alpha++;
+		;;
+		while ((1 as i64) << beta) < h
+			beta++;
+		;;
+		i64 w2: (1 as i64) << alpha;
+		i64 h2: (1 as i64) << beta;
+		i64 half_a: a >> 1;
+		i64 s00: half_a * d:0;
+		i64 s01: half_a * d:1;
+		i64 s10: half_a * (2 * w + d:0 + d:2);
+		i64 s11: half_a * (d:1 + d:3);
+		i64 s20: half_a * (d:0 + d:4);
+		i64 s21: half_a * (2 * h + d:1 + d:5);
+		i64 v00: 16 * w2 + (RoundDiv: (w - w2) * (r * s00) + w2 * (r * s10 - 16 * w) w);
+		i64 v01: (RoundDiv: (w - w2) * (r * s01) + w2 * (r * s11) w);
+		i64 v10: (RoundDiv: (h - h2) * (r * s00) + h2 * (r * s20) h);
+		i64 v11: 16 * h2 + (RoundDiv: (h - h2) * (r * s01) + h2 * (r * s21 - 16 * h) h);
+		i64 o00: 0;
+		i64 o01: 0;
+		i64 o10: 0;
+		i64 o11: 0;
+		i64 dl00: a;
+		i64 dl01: 0;
+		i64 dl10: 0;
+		i64 dl11: a;
+		int sh0: 0;
+		int sh1: 0;
+		if sprite_points is 1
+			o00 is s00;
+			o01 is s01;
+			o10 is (s00 >> 1) | (s00 & 1);
+			o11 is (s01 >> 1) | (s01 & 1);
+		;;
+		elif sprite_points is 2
+			sh0 is alpha + rho;
+			sh1 is alpha + rho + 2;
+			o00 is (s00 << sh0) + ((1 as i64) << (sh0 - 1));
+			o01 is (s01 << sh0) + ((1 as i64) << (sh0 - 1));
+			o10 is (v00 - r * s00) + (r * s01 - v01) + 2 * w2 * r * s00 - 16 * w2 + ((1 as i64) << (sh0 + 1));
+			o11 is (v01 - r * s01) + (v00 - r * s00) + 2 * w2 * r * s01 - 16 * w2 + ((1 as i64) << (sh0 + 1));
+			dl00 is v00 - r * s00;
+			dl01 is r * s01 - v01;
+			dl10 is v01 - r * s01;
+			dl11 is v00 - r * s00;
+		;;
+		elif sprite_points is 3
+			int least: alpha;
+			if beta < least
+				least is beta;
+			;;
+			i64 w3: w2 >> least;
+			i64 h3: h2 >> least;
+			sh0 is alpha + beta + rho - least;
+			sh1 is sh0 + 2;
+			o00 is (s00 << sh0) + ((1 as i64) << (sh0 - 1));
+			o01 is (s01 << sh0) + ((1 as i64) << (sh0 - 1));
+			o10 is (v00 - r * s00) * h3 + (v10 - r * s00) * w3 + 2 * w2 * h3 * r * s00 - 16 * w2 * h3 + ((1 as i64) << (sh0 + 1));
+			o11 is (v01 - r * s01) * h3 + (v11 - r * s01) * w3 + 2 * w2 * h3 * r * s01 - 16 * w2 * h3 + ((1 as i64) << (sh0 + 1));
+			dl00 is (v00 - r * s00) * h3;
+			dl01 is (v10 - r * s00) * w3;
+			dl10 is (v01 - r * s01) * h3;
+			dl11 is (v11 - r * s01) * w3;
+		;;
+		if dl00 is a << sh0 and dl01 is 0 and dl10 is 0 and dl11 is a << sh0
+			# (a translation after all)
+			sprite_off:0 is (o00 >> sh0) as int;
+			sprite_off:1 is (o01 >> sh0) as int;
+			sprite_off:2 is (o10 >> sh1) as int;
+			sprite_off:3 is (o11 >> sh1) as int;
+			sprite_real is 1;
+			return;
+		;;
+		int sy: 16 - sh0;
+		int sc: 16 - sh1;
+		i64 most: 0x7FFFFFFF;
+		if sy < 0 or sc < 0 or (Abs64: o00) >= most >> sy or (Abs64: o01) >= most >> sy or (Abs64: o10) >= most >> sc or
+			(Abs64: o11) >= most >> sc or (Abs64: dl00) >= most >> sy or (Abs64: dl01) >= most >> sy or
+			(Abs64: dl10) >= most >> sy or (Abs64: dl11) >= most >> sy
+			throw 'MPEG-4 Part 2 global motion too big to follow';
+		;;
+		o00 is o00 << sy;
+		o01 is o01 << sy;
+		o10 is o10 << sc;
+		o11 is o11 << sc;
+		dl00 is dl00 << sy;
+		dl01 is dl01 << sy;
+		dl10 is dl10 << sy;
+		dl11 is dl11 << sy;
+		i64 ww: w + 16;
+		i64 hh: h + 16;
+		i64 big: a << 16;
+		if (Abs64: o00 + dl00 * ww + dl01 * hh) >= most or (Abs64: o01 + dl10 * ww + dl11 * hh) >= most or
+			(Abs64: dl00 * ww) >= most or (Abs64: dl01 * hh) >= most or (Abs64: dl10 * ww) >= most or (Abs64: dl11 * hh) >= most or
+			(Abs64: o00 + (dl00 - big) * ww + (dl01 - big) * hh) >= most or (Abs64: o01 + (dl10 - big) * ww + (dl11 - big) * hh) >= most
+			throw 'MPEG-4 Part 2 global motion too big to follow';
+		;;
+		sprite_off:0 is o00 as int;
+		sprite_off:1 is o01 as int;
+		sprite_off:2 is o10 as int;
+		sprite_off:3 is o11 as int;
+		sprite_delta:0 is dl00 as int;
+		sprite_delta:1 is dl01 as int;
+		sprite_delta:2 is dl10 as int;
+		sprite_delta:3 is dl11 as int;
+		sprite_real is sprite_points;
+	[end]
+
+	# a / b to the nearest, halves away from 0
+	[RoundDiv: i64 a: 0; i64 b: 0; : i64]
+		if a >= 0 return (a + (b >> 1)) / b;
+	[end: (a - (b >> 1)) / b]
+
+	[Abs64: i64 v: 0; : i64]
+		if v < 0 return 0 - v;
+	[end: v]
+
+	# a trajectory's difference: its length's code, then that many bits
+	[Dmv: : int]
+		int len: 0;
+		if (Peek: 2) is 0
+			call Skip: 2;
+		;;
+		else
+			int v: (Peek: 3);
+			if v < 6
+				call Skip: 3;
+				len is v - 1;
+			;;
+			else
+				# 110 is 5; then a 1 more for each length to 14
+				call Skip: 2;
+				len is 5;
+				while (Get: 1) is 1 and len < 14
+					len++;
+				;;
+			;;
+		;;
+		if len is 0 return 0;
+		int v: (Get: len);
+		if (v >> (len - 1)) is 0
+			v is v - (1 << len) + 1;
+		;;
+	[end: v]
+
+	# a macroblock's global motion vector, as its neighbours' predictions take it (ffmpeg's get_amv:
+	# by more than one point, the mean of its samples' motion)
+	[Amv: int n: 0; : int]
+		int len: 1 << (f_code + 4);
+		int a: sprite_acc;
+		int v: sprite_off:n;
+		int sh: a;
+		if sprite_real is not 1
+			int dx: sprite_delta:(n * 2);
+			int dy: sprite_delta:(n * 2 + 1);
+			if n is 1
+				dy is dy - (1 << (16 + a + 1));
+			;;
+			else
+				dx is dx - (1 << (16 + a + 1));
+			;;
+			int mb_v: sprite_off:n + dx * mb_x * 16 + dy * mb_y * 16;
+			v is 0;
+			while int y: 0; y < 16; y++;
+				int t: mb_v + dy * y;
+				while int x: 0; x < 16; x++;
+					v++ t >> 16;
+					t++ dx;
+				;;
+			;;
+			sh is a + 8;
+			if qpel
+				sh--;
+			;;
+		;;
+		elif qpel
+			v is v * 2;
+		;;
+		int half_: (1 << sh) >> 1;
+		int sum: 0;
+		if v > 0
+			sum is (v + half_) >> sh;
+		;;
+		else
+			sum is (v + half_ - 1) >> sh;
+		;;
+		if sum < 0 - len
+			sum is 0 - len;
+		;;
+		elif sum >= len
+			sum is len - 1;
+		;;
+	[end: sum]
+
+	# ---- bits
+
+	[Bytes: int from: 0; int to_: 0;]
+		at_ is from;
+		stop is to_;
+		cache is 0;
+		cached is 0;
+		over is false;
+	[end]
+
+	# at least 32 bits into the cache (zeros past the end)
+	[Fill]
+		unsafe
+			if at_ + 4 <= stop
+				ptr<u8> d: data + at_;
+				u32 v: ((d:0 as u32) << 24) | ((d:1 as u32) << 16) | ((d:2 as u32) << 8) | d:3 as u32;
+				cache is cache | ((v as u64) << (32 - cached));
+				cached++ 32;
+				at_++ 4;
+				return;
+			;;
+			while cached <= 32
+				if at_ < stop
+					cache is cache | ((data:at_ as u64) << (56 - cached));
+				;;
+				elif at_ > stop + 8
+					over is true;
+				;;
+				at_++;
+				cached++ 8;
+			;;
+		;;
+	[end]
+
+	[Get: int n: 0; : int]
+		if n is 0 return 0;
+		if cached < 32
+			call Fill;
+		;;
+		int v: (cache >> (64 - n)) as int;
+		cache is cache << n;
+		cached-- n;
+	[end: v]
+
+	[Peek: int n: 0; : int]
+		if cached < 32
+			call Fill;
+		;;
+	[end: (cache >> (64 - n)) as int]
+
+	[Skip: int n: 0;]
+		while n > 24
+			int gone: (Get: 24);
+			n-- 24;
+		;;
+		int rest: (Get: n);
+	[end]
+
+	# the bits read so far
+	[Pos: : int]
+	[end: at_ * 8 - cached]
+
+	# ---- the macroblocks, in video packets
+
+	[Macroblocks]
+		call Mem.Fill: slice_of as ptr<u8> 255 (mb_n * 2) as u32;
+		call Mem.Fill: intra_of 0 mb_n as u32;
+		slice is 0;
+		int i: 0;
+		while i < mb_n
+			int next_: mb_n;
+			if call next_ is Packet: i throws err
+				error is err.text;
+				next_ is (FindResync: i);
+			;;
+			if next_ <= i
+				break;
+			;;
+			i is next_;
+		;;
+		call Missing;
+	[end]
+
+	# the macroblocks of a video packet from the i-th: the next packet's first (mb_n at the end)
+	[Packet: int i: 0; : int]
+		int first: i;
+		while i < mb_n
+			if i > first
+				int next_: (Resync);
+				if next_ >= 0
+					if next_ < i
+						throw 'a damaged MPEG-4 video packet';
+					;;
+					# (in a B-VOP it may be the first after some that the next picture skipped,
+					# which have no bits: they're this packet's)
+					while i < next_
+						if type is not 3 or kind_next:i is not 3
+							throw 'a damaged MPEG-4 video packet';
+						;;
+						call Place: i;
+						call One: 0 0 (Pic: old) false;
+						slice_of:i is (slice - 1) as i16;
+						i++;
+					;;
+					return next_;
+				;;
+				if (AtEnd)
+					return mb_n;
+				;;
+			;;
+			call Place: i;
+			if type is 1
+				call MbI;
+			;;
+			elif type is 3
+				call MbB;
+			;;
+			else
+				call MbP;
+			;;
+			if over
+				throw 'an MPEG-4 video packet cut short';
+			;;
+			# (marked done by its packet's number; Missing fills what isn't)
+			slice_of:i is slice as i16;
+			i++;
+		;;
+	[end: mb_n]
+
+	# the i-th macroblock is the one being decoded
+	[Place: int i: 0;]
+		mb_i is i;
+		mb_x is i % mb_w;
+		mb_y is i / mb_w;
+		int ys_: mb_w * 16;
+		ptr<MdMpeg4Pic> p: (Pic: cur);
+		dst_y is p.y + (mb_y * 16 * ys_ + mb_x * 16);
+		dst_u is p.u + (mb_y * 8 * (ys_ / 2) + mb_x * 8);
+		dst_v is p.v + (mb_y * 8 * (ys_ / 2) + mb_x * 8);
+	[end]
+
+	# only stuffing left: 0 and then 1s to a whole byte
+	[AtEnd: : bln]
+		int left: stop * 8 - (Pos);
+		if left > 8 return false;
+		if left <= 0 return true;
+		int v: (Peek: left);
+	[end: v is (1 << (left - 1)) - 1]
+
+	# the length of a resync marker's zeros
+	[Prefix: : int]
+		if type is 1 return 16;
+		if type is 3
+			int m: f_code;
+			if b_code > m
+				m is b_code;
+			;;
+			if m < 2
+				m is 2;
+			;;
+			return m + 15;
+		;;
+	[end: f_code + 15]
+
+	# a resync marker here (after the stuffing to a whole byte): its video packet's header read, and
+	# the number of its first macroblock; -1 if there's none
+	[Resync: : int]
+		int k: (Pos) & 7;
+		int fill: 8 - k;
+		int len: (Prefix);
+		int v: (Peek: fill);
+		if v is not (1 << (fill - 1)) - 1 return -1;
+		# (zeros, then a 1: fill + len + 1 bits)
+		u64 c: 0;
+		if cached < 32
+			call Fill;
+		;;
+		if cached < fill + len + 1
+			# (near the end: there's no room for one)
+			return -1;
+		;;
+		c is cache << fill;
+		if (c >> (64 - len - 1)) is not 1 return -1;
+		call Skip: fill + len + 1;
+		call PacketHeader;
+	[end: mb_i]
+
+	# after a resync marker
+	[PacketHeader]
+		int n: (Get: mb_bits);
+		if n >= mb_n or n is 0
+			throw 'a damaged MPEG-4 video packet header';
+		;;
+		int q: (Get: quant_bits);
+		if q is not 0
+			qscale is q;
+		;;
+		if (Get: 1) is 1
+			# (the VOP header again)
+			int incr: 0;
+			while (Get: 1) is 1 and incr < 64
+				incr++;
+			;;
+			call Marker;
+			call Skip: time_bits;
+			call Marker;
+			call Skip: 2;
+			call Skip: 3;
+			if type is 4
+				call Trajectory;
+			;;
+			if type is not 1
+				call Skip: 3;
+			;;
+			if type is 3
+				call Skip: 3;
+			;;
+		;;
+		if over
+			throw 'a damaged MPEG-4 video packet header';
+		;;
+		slice++;
+		mb_i is n;
+		while int k: 0; k < 4; k++;
+			last_mv:k is 0;
+		;;
+	[end]
+
+	# after a damaged packet: the next resync marker, on a whole byte; its first macroblock, or mb_n
+	[FindResync: int i: 0; : int]
+		int pos: ((Pos) + 7) >> 3;
+		if pos < 0
+			pos is 0;
+		;;
+		int len: (Prefix);
+		while pos + 4 <= stop
+			if data:pos is 0 and data:(pos + 1) is 0
+				# (len zeros then a 1, from a whole byte)
+				call Bytes: pos stop;
+				int z: 0;
+				while z < 32 and (Get: 1) is 0
+					z++;
+				;;
+				if z is len
+					if call PacketHeader throws err
+						call Bytes: pos + 1 stop;
+					;;
+					elif mb_i > i
+						return mb_i;
+					;;
+				;;
+			;;
+			pos++;
+		;;
+	[end: mb_n]
+
+	# what wasn't decoded: the reference's, or grey
+	[Missing]
+		ptr<MdMpeg4Pic> p: (Pic: cur);
+		int from: new_;
+		if type is 3
+			from is old;
+		;;
+		if type is 1 and new_ >= 0
+			from is new_;
+		;;
+		while int i: 0; i < mb_n; i++;
+			if slice_of:i >= 0
+				continue;
+			;;
+			int x: i % mb_w;
+			int y: i / mb_w;
+			ptr<u8> y0: p.y + (y * 16 * p.ys + x * 16);
+			int c0: y * 8 * p.uvs + x * 8;
+			if type is not 1 and type is not 3
+				# (as if it were skipped: and B-VOPs take it as one too)
+				kind_cur:i is 3;
+				call Mem.Fill: mv_cur + i * 16 0 16;
+			;;
+			elif type is 1
+				kind_cur:i is 2;
+				call Mem.Fill: mv_cur + i * 16 0 16;
+			;;
+			if from < 0
+				while int r: 0; r < 16; r++;
+					call Mem.Fill: y0 + r * p.ys 128 16;
+				;;
+				while int r: 0; r < 8; r++;
+					call Mem.Fill: p.u + (c0 + r * p.uvs) 128 8;
+					call Mem.Fill: p.v + (c0 + r * p.uvs) 128 8;
+				;;
+				continue;
+			;;
+			ptr<MdMpeg4Pic> f: (Pic: from);
+			while int r: 0; r < 16; r++;
+				call Mem.Copy: y0 + r * p.ys f.y + ((y * 16 + r) * p.ys + x * 16) 16;
+			;;
+			while int r: 0; r < 8; r++;
+				call Mem.Copy: p.u + (c0 + r * p.uvs) f.u + (c0 + r * p.uvs) 8;
+				call Mem.Copy: p.v + (c0 + r * p.uvs) f.v + (c0 + r * p.uvs) 8;
+			;;
+		;;
+	[end]
+
+	# ---- codes
+
+	[Mcbpc: ptr<u16> t: 0; : int]
+		int e: t:(Peek: 9);
+		if e is 0
+			throw 'damaged MPEG-4 data (MCBPC)';
+		;;
+		call Skip: e & 15;
+	[end: e >> 4]
+
+	[Cbpy: : int]
+		int e: MdMpeg4Tables.cbpy:(Peek: 6);
+		if e is 0
+			throw 'damaged MPEG-4 data (CBPY)';
+		;;
+		call Skip: e & 15;
+	[end: e >> 4]
+
+	# a motion vector's difference, its code and (f_code above 1) the bits after it
+	[MvCode: int f: 0; : int]
+		int v: (Peek: 13);
+		if v >= 4096
+			call Skip: 1;
+			return 0;
+		;;
+		int e: 0;
+		if v >= 256
+			e is MdMpeg4Tables.mv:(v >> 5);
+		;;
+		else
+			e is MdMpeg4Tables.mv:(256 + v);
+		;;
+		if e is 0
+			throw 'damaged MPEG-4 data (a motion vector)';
+		;;
+		call Skip: e & 15;
+		int code: (e >> 4) - 32;
+		if f is 1 return code;
+		int shift: f - 1;
+		int m: code;
+		if m < 0
+			m is 0 - m;
+		;;
+		int d: ((m - 1) << shift) + (Get: shift) + 1;
+		if code < 0 return 0 - d;
+	[end: d]
+
+	# a vector from its prediction and difference, kept to the range f_code gives
+	[Vector: int pred_: 0; int f: 0; : int]
+		int v: pred_ + (MvCode: f);
+		int bits: 5 + f;
+		int sh: 32 - bits;
+	[end: (v << sh) >> sh]
+
+	[DcSize: bln luma: false; : int]
+		int v: (Peek: 12);
+		if luma
+			if (v >> 10) is 3
+				call Skip: 2;
+				return 1;
+			;;
+			if (v >> 10) is 2
+				call Skip: 2;
+				return 2;
+			;;
+			if (v >> 9) is 3
+				call Skip: 3;
+				return 0;
+			;;
+			if (v >> 9) is 2
+				call Skip: 3;
+				return 3;
+			;;
+			if (v >> 9) is 1
+				call Skip: 3;
+				return 4;
+			;;
+			# (0001: 5, ... 0000 0000 001: 12)
+			int z: 3;
+			while z < 11 and ((v >> (11 - z)) & 1) is 0
+				z++;
+			;;
+			if z > 10
+				throw 'damaged MPEG-4 data (a DC size)';
+			;;
+			call Skip: z + 1;
+			return z + 2;
+		;;
+		if (v >> 10) is 3
+			call Skip: 2;
+			return 0;
+		;;
+		if (v >> 10) is 2
+			call Skip: 2;
+			return 1;
+		;;
+		if (v >> 10) is 1
+			call Skip: 2;
+			return 2;
+		;;
+		int z: 2;
+		while z < 12 and ((v >> (11 - z)) & 1) is 0
+			z++;
+		;;
+		if z > 11
+			throw 'damaged MPEG-4 data (a DC size)';
+		;;
+		call Skip: z + 1;
+	[end: z + 1]
+
+	# ---- I-VOPs
+
+	[MbI]
+		int v: 0;
+		while true
+			v is (Mcbpc: addr MdMpeg4Tables.mcbpc_i);
+			if v is not 255
+				break;
+			;;
+			if over
+				throw 'damaged MPEG-4 data';
+			;;
+		;;
+		int kind: v & 15;
+		if kind is not 3 and kind is not 4
+			throw 'damaged MPEG-4 data (an I macroblock)';
+		;;
+		call Intra: v >> 4 (kind is 4);
+		call Mem.Fill: mv_cur + mb_i * 16 0 16;
+		kind_cur:mb_i is 2;
+	[end]
+
+	[Intra: int cbpc: 0; bln dquant: false;]
+		ac_pred is ((Get: 1) is 1);
+		int cbp: ((Cbpy) << 2) | cbpc;
+		dc_vlc is (qscale < dc_thr);
+		if dquant
+			call Dquant;
+		;;
+		intra_of:mb_i is 1;
+		q_of:mb_i is qscale as u8;
+		int ys_: mb_w * 16;
+		call IntraBlock: 0 ((cbp & 32) is not 0) dst_y ys_;
+		call IntraBlock: 1 ((cbp & 16) is not 0) dst_y + 8 ys_;
+		call IntraBlock: 2 ((cbp & 8) is not 0) dst_y + ys_ * 8 ys_;
+		call IntraBlock: 3 ((cbp & 4) is not 0) dst_y + ys_ * 8 + 8 ys_;
+		call IntraBlock: 4 ((cbp & 2) is not 0) dst_u ys_ / 2;
+		call IntraBlock: 5 ((cbp & 1) is not 0) dst_v ys_ / 2;
+	[end]
+
+	[Dquant]
+		int d: (Get: 2);
+		int steps: -1 -2 1 2;
+		call SetQ: qscale + steps:d;
+	[end]
+
+	[SetQ: int q: 0;]
+		if q < 1
+			q is 1;
+		;;
+		if q > 31
+			q is 31;
+		;;
+		qscale is q;
+	[end]
+
+	[DcScale: int n: 0; : int]
+		int q: qscale;
+		if n < 4
+			if q < 5 return 8;
+			if q < 9 return q * 2;
+			if q < 25 return q + 8;
+			return q * 2 - 16;
+		;;
+		if q < 5 return 8;
+		if q < 25 return (q + 13) >> 1;
+	[end: q - 6]
+
+	# a neighbour's block's prediction (its DC, AC column and row), or 0 when it isn't there: outside
+	# the picture, in another video packet, or not intra
+	[Near: int dx: 0; int dy: 0; int n: 0; : ptr<i16>]
+		int x: mb_x + dx;
+		int y: mb_y + dy;
+		if x < 0 or y < 0 or x >= mb_w return 0 as ptr<i16>;
+		int i: y * mb_w + x;
+		if slice_of:i is not slice as i16 or intra_of:i is 0 return 0 as ptr<i16>;
+	[end: pred + (i * 6 + n) * 32]
+
+	# an intra block: its DC predicted, its coefficients, AC prediction, put at o
+	[IntraBlock: int n: 0; bln coded: false; ptr<u8> o: 0; int stride: 0;]
+		ptr<i16> left_: 0;
+		ptr<i16> top_: 0;
+		ptr<i16> corner: 0;
+		ptr<i16> mine: pred + (mb_i * 6 + n) * 32;
+		if n is 0
+			left_ is (Near: -1 0 1);
+			top_ is (Near: 0 -1 2);
+			corner is (Near: -1 -1 3);
+		;;
+		elif n is 1
+			left_ is mine - 32;
+			top_ is (Near: 0 -1 3);
+			corner is (Near: 0 -1 2);
+		;;
+		elif n is 2
+			left_ is (Near: -1 0 3);
+			top_ is mine - 64;
+			corner is (Near: -1 0 1);
+		;;
+		elif n is 3
+			left_ is mine - 32;
+			top_ is mine - 64;
+			corner is mine - 96;
+		;;
+		else
+			left_ is (Near: -1 0 n);
+			top_ is (Near: 0 -1 n);
+			corner is (Near: -1 -1 n);
+		;;
+		int a: 1024;
+		int b: 1024;
+		int c: 1024;
+		if left_ is not 0
+			a is left_:0;
+		;;
+		if corner is not 0
+			b is corner:0;
+		;;
+		if top_ is not 0
+			c is top_:0;
+		;;
+		int ab: a - b;
+		if ab < 0
+			ab is 0 - ab;
+		;;
+		int bc: b - c;
+		if bc < 0
+			bc is 0 - bc;
+		;;
+		int dc_pred: a;
+		bln from_top: false;
+		if ab < bc
+			dc_pred is c;
+			from_top is true;
+		;;
+		call Mem.Fill: addr block as ptr<u8> 0 256;
+		int scale: (DcScale: n);
+		int first: 0;
+		int level: 0;
+		if dc_vlc
+			int size: (DcSize: (n < 4));
+			if size > 0
+				level is (Get: size);
+				if level < (1 << (size - 1))
+					level is level - (1 << size) + 1;
+				;;
+				if size > 8
+					call Skip: 1;
+				;;
+			;;
+			first is 1;
+		;;
+		ptr<u8> scan: addr MdMpeg4Tables.zigzag;
+		if alternate
+			scan is addr MdMpeg4Tables.vertical;
+		;;
+		elif ac_pred
+			if from_top
+				scan is addr MdMpeg4Tables.horizontal;
+			;;
+			else
+				scan is addr MdMpeg4Tables.vertical;
+			;;
+		;;
+		if coded
+			int last: (Coefs: addr MdMpeg4Tables.intra addr MdMpeg4Tables.intra_level addr MdMpeg4Tables.intra_run scan first 1 0);
+		;;
+		if dc_vlc
+			block:0 is level;
+		;;
+		# the DC: predicted, and kept as the next blocks' prediction
+		int dc: block:0 + (dc_pred + (scale >> 1)) / scale;
+		block:0 is dc;
+		int kept: dc * scale;
+		if (kept & ~2047) is not 0
+			if kept < 0
+				kept is 0;
+			;;
+			elif not dc_clip_bug
+				kept is 2047;
+			;;
+		;;
+		mine:0 is kept as i16;
+		# the first column (from the left) or row (from above), scaled by the quantisers' ratio
+		if ac_pred
+			if from_top
+				if top_ is not 0
+					int tq: qscale;
+					if n is 0 or n is 1 or n > 3
+						tq is q_of:(mb_i - mb_w);
+					;;
+					while int k: 1; k < 8; k++;
+						block:k is block:k + (Rescale: top_:(8 + k) tq);
+					;;
+				;;
+			;;
+			elif left_ is not 0
+				int lq: qscale;
+				if n is 0 or n is 2 or n > 3
+					lq is q_of:(mb_i - 1);
+				;;
+				while int k: 1; k < 8; k++;
+					block:(k * 8) is block:(k * 8) + (Rescale: left_:k lq);
+				;;
+			;;
+		;;
+		while int k: 1; k < 8; k++;
+			mine:k is block:(k * 8) as i16;
+			mine:(8 + k) is block:k as i16;
+		;;
+		# back from the quantiser's steps
+		block:0 is block:0 * scale;
+		if mpeg_quant
+			int sum: block:0 - 1;
+			int q: qscale;
+			while int k: 1; k < 64; k++;
+				int l: block:k;
+				if l is not 0
+					if l > 0
+						l is (l * q * w_intra:k) >> 3;
+					;;
+					else
+						l is 0 - (((0 - l) * q * w_intra:k) >> 3);
+					;;
+					block:k is l;
+					sum++ l;
+				;;
+			;;
+			block:63 is block:63 ^ (sum & 1);
+		;;
+		else
+			int q2: qscale * 2;
+			int qadd: (qscale - 1) | 1;
+			while int k: 1; k < 64; k++;
+				int l: block:k;
+				if l > 0
+					block:k is l * q2 + qadd;
+				;;
+				elif l < 0
+					block:k is l * q2 - qadd;
+				;;
+			;;
+		;;
+		call Idct: o stride false;
+	[end]
+
+	# a prediction by another quantiser: v * q / qscale, to the nearest
+	[Rescale: int v: 0; int q: 0; : int]
+		if q is qscale return v;
+		int t: v * q;
+		if t >= 0 return (t + (qscale >> 1)) / qscale;
+	[end: (t - (qscale >> 1)) / qscale]
+
+	# A block's coefficients into block (cleared), along scan from place k: as they're coded (intra,
+	# MPEG's quantiser), or H.263's steps back (qmul, qadd). The last place.
+	[Coefs: ptr<u16> t: 0; ptr<u8> most_l: 0; ptr<i8> most_r: 0; ptr<u8> scan: 0; int k: 0; int qmul: 0; int qadd: 0; : int]
+		ptr<int> b: addr block;
+		int i: k - 1;
+		unsafe
+			while true
+				if cached < 32
+					call Fill;
+				;;
+				int e: t:((cache >> 52) as int);
+				int n: e & 15;
+				int run: e >> 10;
+				int level: 0;
+				int last: 0;
+				bln minus: false;
+				bln esc3: false;
+				if run is not 63
+					if n is 0
+						throw 'damaged MPEG-4 data (a coefficient)';
+					;;
+					level is (e >> 5) & 31;
+					last is (e >> 4) & 1;
+					minus is (((cache >> (63 - n)) & 1) is 1);
+					cache is cache << (n + 1);
+					cached-- n + 1;
+				;;
+				else
+					cache is cache << 7;
+					cached-- 7;
+					if cached < 32
+						call Fill;
+					;;
+					int mode: (cache >> 62) as int;
+					if mode < 2
+						# (0: the level's beyond the code's)
+						cache is cache << 1;
+						cached--;
+						if cached < 32
+							call Fill;
+						;;
+						e is t:((cache >> 52) as int);
+						n is e & 15;
+						run is e >> 10;
+						if run is 63 or n is 0
+							throw 'damaged MPEG-4 data (an escape)';
+						;;
+						level is (e >> 5) & 31;
+						last is (e >> 4) & 1;
+						minus is (((cache >> (63 - n)) & 1) is 1);
+						cache is cache << (n + 1);
+						cached-- n + 1;
+						level++ most_l:(last * 64 + run);
+					;;
+					elif mode is 2
+						# (10: the run's)
+						cache is cache << 2;
+						cached-- 2;
+						if cached < 32
+							call Fill;
+						;;
+						e is t:((cache >> 52) as int);
+						n is e & 15;
+						run is e >> 10;
+						if run is 63 or n is 0
+							throw 'damaged MPEG-4 data (an escape)';
+						;;
+						level is (e >> 5) & 31;
+						last is (e >> 4) & 1;
+						minus is (((cache >> (63 - n)) & 1) is 1);
+						cache is cache << (n + 1);
+						cached-- n + 1;
+						run++ most_r:(last * 64 + level) + 1;
+					;;
+					else
+						# (11: last, run, marker, level of 12 bits, marker)
+						cache is cache << 2;
+						cached-- 2;
+						if cached < 32
+							call Fill;
+						;;
+						int v: (cache >> 43) as int;
+						cache is cache << 21;
+						cached-- 21;
+						last is v >> 20;
+						run is (v >> 14) & 63;
+						level is (v >> 1) & 4095;
+						if level >= 2048
+							level is 4096 - level;
+							minus is true;
+						;;
+						if level is 0
+							throw 'damaged MPEG-4 data (an escape)';
+						;;
+						esc3 is true;
+					;;
+				;;
+				i++ run + 1;
+				if i > 63
+					throw 'damaged MPEG-4 data (a block\'s coefficients)';
+				;;
+				if qmul > 0
+					level is level * qmul + qadd;
+					if esc3 and level > 2047
+						level is 2047;
+						if minus
+							level is 2048;
+						;;
+					;;
+				;;
+				if minus
+					level is 0 - level;
+				;;
+				b:(scan:i) is level;
+				if last is 1
+					break;
+				;;
+			;;
+		;;
+	[end: i]
+
+	# ---- P- and S-VOPs
+
+	[MbP]
+		int v: 0;
+		while true
+			if (Get: 1) is 1
+				call Skipped;
+				return;
+			;;
+			v is (Mcbpc: addr MdMpeg4Tables.mcbpc_p);
+			if v is not 255
+				break;
+			;;
+			if over
+				throw 'damaged MPEG-4 data';
+			;;
+		;;
+		int kind: v & 15;
+		int cbpc: v >> 4;
+		if kind is 3 or kind is 4
+			call Intra: cbpc (kind is 4);
+			call Mem.Fill: mv_cur + mb_i * 16 0 16;
+			kind_cur:mb_i is 2;
+			return;
+		;;
+		if kind > 4
+			throw 'damaged MPEG-4 data (a P macroblock)';
+		;;
+		bln gmc: false;
+		if type is 4 and kind is not 2
+			gmc is ((Get: 1) is 1);
+		;;
+		int cbp: (((Cbpy) ^ 15) << 2) | cbpc;
+		if kind is 1
+			call Dquant;
+		;;
+		ptr<i16> mvs: mv_cur + mb_i * 16;
+		if gmc
+			int ax: (Amv: 0);
+			int ay: (Amv: 1);
+			while int k: 0; k < 4; k++;
+				mvs:(k * 2) is ax as i16;
+				mvs:(k * 2 + 1) is ay as i16;
+			;;
+			kind_cur:mb_i is 4;
+			call Gmc;
+		;;
+		elif kind is 2
+			int four[8];
+			while int k: 0; k < 4; k++;
+				call Predict: k;
+				int x: (Vector: mv:0 f_code);
+				int y: (Vector: mv:1 f_code);
+				mvs:(k * 2) is x as i16;
+				mvs:(k * 2 + 1) is y as i16;
+				four:(k * 2) is x;
+				four:(k * 2 + 1) is y;
+			;;
+			kind_cur:mb_i is 1;
+			call Four: addr four (Pic: new_) false;
+		;;
+		else
+			call Predict: 0;
+			int x: (Vector: mv:0 f_code);
+			int y: (Vector: mv:1 f_code);
+			while int k: 0; k < 4; k++;
+				mvs:(k * 2) is x as i16;
+				mvs:(k * 2 + 1) is y as i16;
+			;;
+			kind_cur:mb_i is 0;
+			call One: x y (Pic: new_) false;
+		;;
+		call Residue: cbp;
+	[end]
+
+	[Skipped]
+		ptr<i16> mvs: mv_cur + mb_i * 16;
+		if type is 4
+			int ax: (Amv: 0);
+			int ay: (Amv: 1);
+			while int k: 0; k < 4; k++;
+				mvs:(k * 2) is ax as i16;
+				mvs:(k * 2 + 1) is ay as i16;
+			;;
+			kind_cur:mb_i is 4;
+			call Gmc;
+			return;
+		;;
+		call Mem.Fill: mvs as ptr<u8> 0 16;
+		kind_cur:mb_i is 3;
+		call One: 0 0 (Pic: new_) false;
+	[end]
+
+	# the prediction of block k's vector (the median of three neighbours'), into mv:0 and mv:1
+	[Predict: int k: 0;]
+		# A to the left, B above, C above and right: across and down, each
+		int nb[6];
+		ptr<int> v: addr nb;
+		bln ha: true;
+		bln hb: true;
+		bln hc: true;
+		ptr<i16> mine: mv_cur + mb_i * 16;
+		if k is 0
+			ha is (MvAt: -1 0 1 v);
+			hb is (MvAt: 0 -1 2 v + 8);
+			hc is (MvAt: 1 -1 2 v + 16);
+		;;
+		elif k is 1
+			nb:0 is mine:0;
+			nb:1 is mine:1;
+			hb is (MvAt: 0 -1 3 v + 8);
+			hc is (MvAt: 1 -1 2 v + 16);
+		;;
+		elif k is 2
+			ha is (MvAt: -1 0 3 v);
+			nb:2 is mine:0;
+			nb:3 is mine:1;
+			nb:4 is mine:2;
+			nb:5 is mine:3;
+		;;
+		else
+			nb:0 is mine:4;
+			nb:1 is mine:5;
+			nb:2 is mine:0;
+			nb:3 is mine:1;
+			nb:4 is mine:2;
+			nb:5 is mine:3;
+		;;
+		int count: 0;
+		if ha
+			count++;
+		;;
+		if hb
+			count++;
+		;;
+		if hc
+			count++;
+		;;
+		if count is 0
+			mv:0 is 0;
+			mv:1 is 0;
+			return;
+		;;
+		if count is 1
+			mv:0 is nb:0 + nb:2 + nb:4;
+			mv:1 is nb:1 + nb:3 + nb:5;
+			return;
+		;;
+		mv:0 is (Median: nb:0 nb:2 nb:4);
+		mv:1 is (Median: nb:1 nb:3 nb:5);
+	[end]
+
+	# a neighbour's block's vector into v:0 and v:1 (zeros when it's intra); false when it's not there
+	[MvAt: int dx: 0; int dy: 0; int k: 0; ptr<int> v: 0; : bln]
+		int x: mb_x + dx;
+		int y: mb_y + dy;
+		v:0 is 0;
+		v:1 is 0;
+		if x < 0 or y < 0 or x >= mb_w return false;
+		int i: y * mb_w + x;
+		if slice_of:i is not slice as i16 return false;
+		ptr<i16> m: mv_cur + i * 16 + k * 4;
+		v:0 is m:0;
+		v:1 is m:1;
+	[end: true]
+
+	[Median: int a: 0; int b: 0; int c: 0; : int]
+		if a > b
+			int t: a;
+			a is b;
+			b is t;
+		;;
+		# a <= b
+		if c <= a return a;
+		if c >= b return b;
+	[end: c]
+
+	# the coded blocks of an inter macroblock, added
+	[Residue: int cbp: 0;]
+		if cbp is 0 return;
+		int ys_: mb_w * 16;
+		if (cbp & 32) is not 0
+			call InterBlock: dst_y ys_;
+		;;
+		if (cbp & 16) is not 0
+			call InterBlock: dst_y + 8 ys_;
+		;;
+		if (cbp & 8) is not 0
+			call InterBlock: dst_y + ys_ * 8 ys_;
+		;;
+		if (cbp & 4) is not 0
+			call InterBlock: dst_y + ys_ * 8 + 8 ys_;
+		;;
+		if (cbp & 2) is not 0
+			call InterBlock: dst_u ys_ / 2;
+		;;
+		if (cbp & 1) is not 0
+			call InterBlock: dst_v ys_ / 2;
+		;;
+	[end]
+
+	[InterBlock: ptr<u8> o: 0; int stride: 0;]
+		call Mem.Fill: addr block as ptr<u8> 0 256;
+		ptr<u8> scan: addr MdMpeg4Tables.zigzag;
+		if alternate
+			scan is addr MdMpeg4Tables.vertical;
+		;;
+		if mpeg_quant
+			int last: (Coefs: addr MdMpeg4Tables.inter addr MdMpeg4Tables.inter_level addr MdMpeg4Tables.inter_run scan 0 0 0);
+			int sum: -1;
+			int q: qscale;
+			while int k: 0; k < 64; k++;
+				int l: block:k;
+				if l is not 0
+					if l > 0
+						l is ((l * 2 + 1) * q * w_inter:k) >> 4;
+					;;
+					else
+						l is 0 - ((((0 - l) * 2 + 1) * q * w_inter:k) >> 4);
+					;;
+					block:k is l;
+					sum++ l;
+				;;
+			;;
+			block:63 is block:63 ^ (sum & 1);
+		;;
+		else
+			int last: (Coefs: addr MdMpeg4Tables.inter addr MdMpeg4Tables.inter_level addr MdMpeg4Tables.inter_run scan 0 (qscale * 2) ((qscale - 1) | 1));
+		;;
+		call Idct: o stride true;
+	[end]
+
+	# ---- B-VOPs
+
+	[MbB]
+		if mb_x is 0
+			while int k: 0; k < 4; k++;
+				last_mv:k is 0;
+			;;
+		;;
+		ptr<MdMpeg4Pic> past: (Pic: old);
+		ptr<MdMpeg4Pic> next_: (Pic: new_);
+		if kind_next:mb_i is 3
+			# (skipped in the picture after, so here: from the one before, as it is)
+			call One: 0 0 past false;
+			return;
+		;;
+		if (Get: 1) is 1
+			# (direct, with nothing more)
+			call Direct: 0 0;
+			return;
+		;;
+		bln no_cbp: ((Get: 1) is 1);
+		int ways: 0;                # 1 forward, 2 backward, 3 both, 4 direct
+		if (Get: 1) is 1
+			ways is 4;
+		;;
+		elif (Get: 1) is 1
+			ways is 3;
+		;;
+		elif (Get: 1) is 1
+			ways is 2;
+		;;
+		elif (Get: 1) is 1
+			ways is 1;
+		;;
+		else
+			throw 'damaged MPEG-4 data (a B macroblock\'s type)';
+		;;
+		int cbp: 0;
+		if not no_cbp
+			cbp is (Get: 6);
+		;;
+		if ways is not 4 and cbp is not 0
+			if (Get: 1) is 1
+				call SetQ: qscale + (Get: 1) * 4 - 2;
+			;;
+		;;
+		if ways is 4
+			int dx: (Vector: 0 1);
+			int dy: (Vector: 0 1);
+			call Direct: dx dy;
+			call Residue: cbp;
+			return;
+		;;
+		if (ways & 1) is not 0
+			int x: (Vector: last_mv:0 f_code);
+			int y: (Vector: last_mv:1 f_code);
+			last_mv:0 is x;
+			last_mv:1 is y;
+		;;
+		if (ways & 2) is not 0
+			int x: (Vector: last_mv:2 b_code);
+			int y: (Vector: last_mv:3 b_code);
+			last_mv:2 is x;
+			last_mv:3 is y;
+		;;
+		if (ways & 1) is not 0
+			call One: last_mv:0 last_mv:1 past false;
+		;;
+		if (ways & 2) is not 0
+			call One: last_mv:2 last_mv:3 next_ (ways is 3);
+		;;
+		call Residue: cbp;
+	[end]
+
+	# direct prediction: each block's vectors the next picture's at its place, scaled by the times
+	# between, and the difference (dx, dy) added
+	[Direct: int dx: 0; int dy: 0;]
+		ptr<i16> col: mv_next + mb_i * 16;
+		bln four: (kind_next:mb_i is 1);
+		int pp: pp_time as int;
+		int pb: pb_time as int;
+		int n: 1;
+		if four or qpel
+			n is 4;
+		;;
+		while int k: 0; k < n; k++;
+			int j: k;
+			if not four
+				j is 0;
+			;;
+			int px: col:(j * 2);
+			int py: col:(j * 2 + 1);
+			int fx: px * pb / pp + dx;
+			int fy: py * pb / pp + dy;
+			int bx: fx - px;
+			int by: fy - py;
+			if dx is 0
+				bx is px * (pb - pp) / pp;
+			;;
+			if dy is 0
+				by is py * (pb - pp) / pp;
+			;;
+			mv:(k * 2) is fx;
+			mv:(k * 2 + 1) is fy;
+			mv:(8 + k * 2) is bx;
+			mv:(8 + k * 2 + 1) is by;
+		;;
+		if n is 1
+			call One: mv:0 mv:1 (Pic: old) false;
+			call One: mv:8 mv:9 (Pic: new_) true;
+			return;
+		;;
+		call Four: addr mv (Pic: old) false;
+		call Four: (addr mv) + 32 (Pic: new_) true;
+	[end]
+
+	# ---- motion compensation
+
+	# the whole macroblock from picture f by one vector (in halves or quarters of a sample); mix_
+	# averages it with what's there
+	[One: int vx: 0; int vy: 0; ptr<MdMpeg4Pic> f: 0; bln mix_: false;]
+		int ys_: f.ys;
+		int x: mb_x * 16;
+		int y: mb_y * 16;
+		int rnd: 0;
+		if no_rnd
+			rnd is 1;
+		;;
+		int cx: 0;
+		int cy: 0;
+		if qpel
+			call Qpel: dst_y ys_ f.y ys_ edge_w edge_h x + (vx >> 2) y + (vy >> 2) vx & 3 vy & 3 16 rnd mix_;
+			cx is vx / 2;
+			cy is vy / 2;
+		;;
+		else
+			call Hpel: dst_y ys_ f.y ys_ edge_w edge_h x + (vx >> 1) y + (vy >> 1) vx & 1 vy & 1 16 16 rnd mix_;
+			cx is vx;
+			cy is vy;
+		;;
+		cx is (cx >> 1) | (cx & 1);
+		cy is (cy >> 1) | (cy & 1);
+		call Chroma: f cx cy rnd mix_;
+	[end]
+
+	# the four blocks by their own vectors (v: across and down, each), and the colours by their sum
+	[Four: ptr<int> v: 0; ptr<MdMpeg4Pic> f: 0; bln mix_: false;]
+		int ys_: f.ys;
+		int rnd: 0;
+		if no_rnd
+			rnd is 1;
+		;;
+		int sx: 0;
+		int sy: 0;
+		while int k: 0; k < 4; k++;
+			int vx: v:(k * 2);
+			int vy: v:(k * 2 + 1);
+			ptr<u8> o: dst_y + ((k >> 1) * 8 * ys_ + (k & 1) * 8);
+			int bx: mb_x * 16 + (k & 1) * 8;
+			int by: mb_y * 16 + (k >> 1) * 8;
+			int x: 0;
+			int y: 0;
+			int fx: 0;
+			int fy: 0;
+			if qpel
+				x is bx + (vx >> 2);
+				y is by + (vy >> 2);
+				fx is vx & 3;
+				fy is vy & 3;
+				sx++ vx / 2;
+				sy++ vy / 2;
+			;;
+			else
+				x is bx + (vx >> 1);
+				y is by + (vy >> 1);
+				fx is vx & 1;
+				fy is vy & 1;
+				sx++ vx;
+				sy++ vy;
+			;;
+			# (as ffmpeg: kept to 16 before the picture and its own edge after, where the fraction goes)
+			if x < -16
+				x is -16;
+			;;
+			if x >= width
+				x is width;
+				fx is 0;
+			;;
+			if y < -16
+				y is -16;
+			;;
+			if y >= height
+				y is height;
+				fy is 0;
+			;;
+			if qpel
+				call Qpel: o ys_ f.y ys_ edge_w edge_h x y fx fy 8 rnd mix_;
+			;;
+			else
+				call Hpel: o ys_ f.y ys_ edge_w edge_h x y fx fy 8 8 rnd mix_;
+			;;
+		;;
+		int cx: (RoundChroma: sx);
+		int cy: (RoundChroma: sy);
+		int fx: cx & 1;
+		int fy: cy & 1;
+		int x: mb_x * 8 + (cx >> 1);
+		int y: mb_y * 8 + (cy >> 1);
+		int hw: width >> 1;
+		int hh: height >> 1;
+		if x < -8
+			x is -8;
+		;;
+		if x >= hw
+			x is hw;
+			fx is 0;
+		;;
+		if y < -8
+			y is -8;
+		;;
+		if y >= hh
+			y is hh;
+			fy is 0;
+		;;
+		int s: f.uvs;
+		call Hpel: dst_u s f.u s edge_w >> 1 edge_h >> 1 x y fx fy 8 8 rnd mix_;
+		call Hpel: dst_v s f.v s edge_w >> 1 edge_h >> 1 x y fx fy 8 8 rnd mix_;
+	[end]
+
+	# four vectors' sum (in halves of a luma sample) as one colour vector, in halves of a colour
+	# sample, rounded as H.263's table does
+	[RoundChroma: int v: 0; : int]
+		int t: 0 0 0 1 1 1 1 1 1 1 1 1 1 1 2 2;
+	[end: t:(v & 15) + ((v >> 3) & ~1)]
+
+	# both colours' 8 by 8 from f by a vector in halves of a colour sample
+	[Chroma: ptr<MdMpeg4Pic> f: 0; int cx: 0; int cy: 0; int rnd: 0; bln mix_: false;]
+		int s: f.uvs;
+		int x: mb_x * 8 + (cx >> 1);
+		int y: mb_y * 8 + (cy >> 1);
+		call Hpel: dst_u s f.u s edge_w >> 1 edge_h >> 1 x y cx & 1 cy & 1 8 8 rnd mix_;
+		call Hpel: dst_v s f.v s edge_w >> 1 edge_h >> 1 x y cx & 1 cy & 1 8 8 rnd mix_;
+	[end]
+
+	# a macroblock by the global motion: of one point (a translation in sixteenths) as ffmpeg's gmc1,
+	# or more (each sample its own place, from the offsets and how they change) as its gmc
+	[Gmc]
+		ptr<MdMpeg4Pic> f: (Pic: new_);
+		if sprite_real is not 1
+			int r: (1 << (2 * sprite_acc + 1));
+			if no_rnd
+				r--;
+			;;
+			int ox: sprite_off:0 + sprite_delta:0 * mb_x * 16 + sprite_delta:1 * mb_y * 16;
+			int oy: sprite_off:1 + sprite_delta:2 * mb_x * 16 + sprite_delta:3 * mb_y * 16;
+			call Warp: dst_y f.ys f.y 16 ox oy sprite_acc + 1 r edge_w edge_h;
+			call Warp: dst_y + 8 f.ys f.y 16 ox + sprite_delta:0 * 8 oy + sprite_delta:2 * 8 sprite_acc + 1 r edge_w edge_h;
+			ox is sprite_off:2 + sprite_delta:0 * mb_x * 8 + sprite_delta:1 * mb_y * 8;
+			oy is sprite_off:3 + sprite_delta:2 * mb_x * 8 + sprite_delta:3 * mb_y * 8;
+			call Warp: dst_u f.uvs f.u 8 ox oy sprite_acc + 1 r (edge_w + 1) >> 1 (edge_h + 1) >> 1;
+			call Warp: dst_v f.uvs f.v 8 ox oy sprite_acc + 1 r (edge_w + 1) >> 1 (edge_h + 1) >> 1;
+			return;
+		;;
+		int rnd: 128;
+		if no_rnd
+			rnd is 127;
+		;;
+		int sh: sprite_acc + 1;
+		int up: 3 - sprite_acc;
+		int mx: sprite_off:0;
+		int my: sprite_off:1;
+		int x: mb_x * 16 + (mx >> sh);
+		int y: mb_y * 16 + (my >> sh);
+		mx is mx << up;
+		my is my << up;
+		if x < -16
+			x is -16;
+		;;
+		if x >= width
+			x is width;
+			mx is 0;
+		;;
+		if y < -16
+			y is -16;
+		;;
+		if y >= height
+			y is height;
+			my is 0;
+		;;
+		int ys_: f.ys;
+		if ((mx | my) & 7) is not 0
+			ptr<u8> s: (Area: f.y ys_ edge_w edge_h x y 17 17);
+			call Gmc1: dst_y ys_ s area_s 16 16 mx & 15 my & 15 rnd;
+		;;
+		else
+			int r: 0;
+			if no_rnd
+				r is 1;
+			;;
+			call Hpel: dst_y ys_ f.y ys_ edge_w edge_h x y (mx >> 3) & 1 (my >> 3) & 1 16 16 r false;
+		;;
+		mx is sprite_off:2;
+		my is sprite_off:3;
+		x is mb_x * 8 + (mx >> sh);
+		y is mb_y * 8 + (my >> sh);
+		mx is mx << up;
+		my is my << up;
+		int hw: width >> 1;
+		int hh: height >> 1;
+		if x < -8
+			x is -8;
+		;;
+		if x >= hw
+			x is hw;
+			mx is 0;
+		;;
+		if y < -8
+			y is -8;
+		;;
+		if y >= hh
+			y is hh;
+			my is 0;
+		;;
+		int s2: f.uvs;
+		ptr<u8> u: (Area: f.u s2 edge_w >> 1 edge_h >> 1 x y 9 9);
+		call Gmc1: dst_u s2 u area_s 8 8 mx & 15 my & 15 rnd;
+		ptr<u8> v: (Area: f.v s2 edge_w >> 1 edge_h >> 1 x y 9 9);
+		call Gmc1: dst_v s2 v area_s 8 8 mx & 15 my & 15 rnd;
+	[end]
+
+	# 8 across and m down, each sample from (ox, oy) moved by the deltas, in 1 / 65536 of 1 / 2^shift
+	# of a sample, from a plane pw by ph (ffmpeg's ff_gmc_c)
+	[Warp: ptr<u8> o: 0; int stride: 0; ptr<u8> src: 0; int m: 0; int ox: 0; int oy: 0; int shift: 0; int r: 0; int pw: 0; int ph: 0;]
+		int s: 1 << shift;
+		int dxx: sprite_delta:0;
+		int dxy: sprite_delta:1;
+		int dyx: sprite_delta:2;
+		int dyy: sprite_delta:3;
+		int wl: pw - 1;
+		int hl: ph - 1;
+		unsafe
+			while int y: 0; y < m; y++;
+				int vx: ox;
+				int vy: oy;
+				ptr<u8> t: o + y * stride;
+				while int x: 0; x < 8; x++;
+					int sx: vx >> 16;
+					int sy: vy >> 16;
+					int fx: sx & (s - 1);
+					int fy: sy & (s - 1);
+					sx is sx >> shift;
+					sy is sy >> shift;
+					int v: 0;
+					bln in_x: (sx >= 0 and sx < wl);
+					bln in_y: (sy >= 0 and sy < hl);
+					if in_x and in_y
+						ptr<u8> p: src + (sy * stride + sx);
+						v is ((p:0 * (s - fx) + p:1 * fx) * (s - fy) + (p:stride * (s - fx) + p:(stride + 1) * fx) * fy + r) >> (shift * 2);
+					;;
+					elif in_x
+						int cy: sy;
+						if cy < 0
+							cy is 0;
+						;;
+						if cy > hl
+							cy is hl;
+						;;
+						ptr<u8> p: src + (cy * stride + sx);
+						v is ((p:0 * (s - fx) + p:1 * fx) * s + r) >> (shift * 2);
+					;;
+					elif in_y
+						int cx: sx;
+						if cx < 0
+							cx is 0;
+						;;
+						if cx > wl
+							cx is wl;
+						;;
+						ptr<u8> p: src + (sy * stride + cx);
+						v is ((p:0 * (s - fy) + p:stride * fy) * s + r) >> (shift * 2);
+					;;
+					else
+						int cx: sx;
+						if cx < 0
+							cx is 0;
+						;;
+						if cx > wl
+							cx is wl;
+						;;
+						int cy: sy;
+						if cy < 0
+							cy is 0;
+						;;
+						if cy > hl
+							cy is hl;
+						;;
+						v is src:(cy * stride + cx);
+					;;
+					t:x is v as u8;
+					vx++ dxx;
+					vy++ dyx;
+				;;
+				ox++ dxy;
+				oy++ dyy;
+			;;
+		;;
+	[end]
+
+	[Gmc1: ptr<u8> o: 0; int os: 0; ptr<u8> s: 0; int ss: 0; int n: 0; int m: 0; int x16: 0; int y16: 0; int rnd: 0;]
+		int a: (16 - x16) * (16 - y16);
+		int b: x16 * (16 - y16);
+		int c: (16 - x16) * y16;
+		int d: x16 * y16;
+		unsafe
+			while int r: 0; r < m; r++;
+				ptr<u8> p: s + r * ss;
+				ptr<u8> q: p + ss;
+				ptr<u8> t: o + r * os;
+				while int k: 0; k < n; k++;
+					t:k is ((a * p:k + b * p:(k + 1) + c * q:k + d * q:(k + 1) + rnd) >> 8) as u8;
+				;;
+			;;
+		;;
+	[end]
+
+
+	# the w by h samples from (x, y) of a plane pw by ph (its stride ps): a pointer to them in the
+	# plane, or (past its edges) to a copy in edge made from the nearest samples; its stride in area_s
+	[Area: ptr<u8> p: 0; int ps: 0; int pw: 0; int ph: 0; int x: 0; int y: 0; int aw: 0; int ah: 0; : ptr<u8>]
+		if x >= 0 and y >= 0 and x + aw <= pw and y + ah <= ph
+			area_s is ps;
+			return p + (y * ps + x);
+		;;
+		ptr<u8> e: addr edge;
+		unsafe
+			while int r: 0; r < ah; r++;
+				int yy: y + r;
+				if yy < 0
+					yy is 0;
+				;;
+				if yy >= ph
+					yy is ph - 1;
+				;;
+				ptr<u8> row: p + yy * ps;
+				ptr<u8> t: e + r * 32;
+				while int c: 0; c < aw; c++;
+					int xx: x + c;
+					if xx < 0
+						xx is 0;
+					;;
+					if xx >= pw
+						xx is pw - 1;
+					;;
+					t:c is row:xx;
+				;;
+			;;
+		;;
+		area_s is 32;
+	[end: e]
+
+	# n by m samples at a half sample's place (fx, fy: 0 or 1) from (x, y): put at o, or averaged
+	# with what's there; rnd 1 rounds the halves down
+	[Hpel: ptr<u8> o: 0; int os: 0; ptr<u8> p: 0; int ps: 0; int pw: 0; int ph: 0; int x: 0; int y: 0; int fx: 0; int fy: 0; int n: 0; int m: 0; int rnd: 0; bln mix_: false;]
+		ptr<u8> s: (Area: p ps pw ph x y n + fx m + fy);
+		int ss: area_s;
+		unsafe
+			if fx is 0 and fy is 0
+				if not mix_
+					while int r: 0; r < m; r++;
+						call Mem.Copy: o + r * os s + r * ss n as u32;
+					;;
+					return;
+				;;
+				while int r: 0; r < m; r++;
+					ptr<u8> a: s + r * ss;
+					ptr<u8> t: o + r * os;
+					while int c: 0; c < n; c++;
+						t:c is ((t:c + a:c + 1) >> 1) as u8;
+					;;
+				;;
+				return;
+			;;
+			int one: 1 - rnd;
+			int two: 2 - rnd;
+			while int r: 0; r < m; r++;
+				ptr<u8> a: s + r * ss;
+				ptr<u8> b: a + ss;
+				ptr<u8> t: o + r * os;
+				while int c: 0; c < n; c++;
+					int v: 0;
+					if fy is 0
+						v is (a:c + a:(c + 1) + one) >> 1;
+					;;
+					elif fx is 0
+						v is (a:c + b:c + one) >> 1;
+					;;
+					else
+						v is (a:c + a:(c + 1) + b:c + b:(c + 1) + two) >> 2;
+					;;
+					if mix_
+						v is (t:c + v + 1) >> 1;
+					;;
+					t:c is v as u8;
+				;;
+			;;
+		;;
+	[end]
+
+	# n by n samples (n 8 or 16) at a quarter sample's place (fx, fy: 0 to 3) from (x, y), as the
+	# standard's 8-tap filter makes them (each block's edges mirrored), put at o or averaged with what's
+	# there; rnd 1 rounds down
+	[Qpel: ptr<u8> o: 0; int os: 0; ptr<u8> p: 0; int ps: 0; int pw: 0; int ph: 0; int x: 0; int y: 0; int fx: 0; int fy: 0; int n: 0; int rnd: 0; bln mix_: false;]
+		ptr<u8> s: (Area: p ps pw ph x y n + 1 n + 1);
+		int ss: area_s;
+		ptr<u8> hh: addr half_h;
+		ptr<u8> hv: addr half_hv;
+		ptr<u8> vv: addr half_v;
+		if fy is 0
+			if fx is 0
+				call Out: o os s ss n mix_;
+				return;
+			;;
+			call HLow: hh 16 s ss n n rnd;
+			if fx is not 2
+				ptr<u8> beside: s;
+				if fx is 3
+					beside is s + 1;
+				;;
+				call Avg2: hh 16 hh 16 beside ss n n rnd;
+			;;
+			call Out: o os hh 16 n mix_;
+			return;
+		;;
+		if fx is 0
+			call VLow: vv 16 s ss n rnd;
+			if fy is not 2
+				ptr<u8> below_: s;
+				if fy is 3
+					below_ is s + ss;
+				;;
+				call Avg2: vv 16 vv 16 below_ ss n n rnd;
+			;;
+			call Out: o os vv 16 n mix_;
+			return;
+		;;
+		call HLow: hh 16 s ss n n + 1 rnd;
+		if fx is not 2
+			ptr<u8> beside: s;
+			if fx is 3
+				beside is s + 1;
+			;;
+			call Avg2: hh 16 hh 16 beside ss n n + 1 rnd;
+		;;
+		call VLow: hv 16 hh 16 n rnd;
+		if fy is not 2
+			ptr<u8> below_: hh;
+			if fy is 3
+				below_ is hh + 16;
+			;;
+			call Avg2: hv 16 hv 16 below_ 16 n n rnd;
+		;;
+		call Out: o os hv 16 n mix_;
+	[end]
+
+	# n by n put at o, or averaged with what's there
+	[Out: ptr<u8> o: 0; int os: 0; ptr<u8> s: 0; int ss: 0; int n: 0; bln mix_: false;]
+		unsafe
+			if not mix_
+				while int r: 0; r < n; r++;
+					call Mem.Copy: o + r * os s + r * ss n as u32;
+				;;
+				return;
+			;;
+			while int r: 0; r < n; r++;
+				ptr<u8> a: s + r * ss;
+				ptr<u8> t: o + r * os;
+				while int c: 0; c < n; c++;
+					t:c is ((t:c + a:c + 1) >> 1) as u8;
+				;;
+			;;
+		;;
+	[end]
+
+	# d is a and b averaged (rnd 1: rounded down), n across and m down
+	[Avg2: ptr<u8> d: 0; int ds: 0; ptr<u8> a: 0; int as_: 0; ptr<u8> b: 0; int bs: 0; int n: 0; int m: 0; int rnd: 0;]
+		int one: 1 - rnd;
+		unsafe
+			while int r: 0; r < m; r++;
+				ptr<u8> pa: a + r * as_;
+				ptr<u8> pb: b + r * bs;
+				ptr<u8> t: d + r * ds;
+				while int c: 0; c < n; c++;
+					t:c is ((pa:c + pb:c + one) >> 1) as u8;
+				;;
+			;;
+		;;
+	[end]
+
+	# the half samples across, of rows rows of n + 1 samples (the block's ends mirrored)
+	[HLow: ptr<u8> d: 0; int ds: 0; ptr<u8> s: 0; int ss: 0; int n: 0; int rows: 0; int rnd: 0;]
+		ptr<u8> e: addr row_;
+		int add: 16 - rnd;
+		unsafe
+			while int r: 0; r < rows; r++;
+				ptr<u8> a: s + r * ss;
+				while int i: 0; i <= n; i++;
+					e:(3 + i) is a:i;
+				;;
+				e:2 is a:0;
+				e:1 is a:1;
+				e:0 is a:2;
+				e:(n + 4) is a:n;
+				e:(n + 5) is a:(n - 1);
+				e:(n + 6) is a:(n - 2);
+				ptr<u8> t: d + r * ds;
+				while int x: 0; x < n; x++;
+					int v: (e:(x + 3) + e:(x + 4)) * 20 - (e:(x + 2) + e:(x + 5)) * 6 + (e:(x + 1) + e:(x + 6)) * 3 - (e:x + e:(x + 7));
+					v is (v + add) >> 5;
+					if (v & -256) is not 0
+						if v < 0
+							v is 0;
+						;;
+						else
+							v is 255;
+						;;
+					;;
+					t:x is v as u8;
+				;;
+			;;
+		;;
+	[end]
+
+	# the half samples down, of n + 1 rows of n (the block's ends mirrored)
+	[VLow: ptr<u8> d: 0; int ds: 0; ptr<u8> s: 0; int ss: 0; int n: 0; int rnd: 0;]
+		int add: 16 - rnd;
+		unsafe
+			while int y: 0; y < n; y++;
+				ptr<u8> r0: s + (Mirror: y - 3 n) * ss;
+				ptr<u8> r1: s + (Mirror: y - 2 n) * ss;
+				ptr<u8> r2: s + (Mirror: y - 1 n) * ss;
+				ptr<u8> r3: s + y * ss;
+				ptr<u8> r4: s + (y + 1) * ss;
+				ptr<u8> r5: s + (Mirror: y + 2 n) * ss;
+				ptr<u8> r6: s + (Mirror: y + 3 n) * ss;
+				ptr<u8> r7: s + (Mirror: y + 4 n) * ss;
+				ptr<u8> t: d + y * ds;
+				while int x: 0; x < n; x++;
+					int v: (r3:x + r4:x) * 20 - (r2:x + r5:x) * 6 + (r1:x + r6:x) * 3 - (r0:x + r7:x);
+					v is (v + add) >> 5;
+					if (v & -256) is not 0
+						if v < 0
+							v is 0;
+						;;
+						else
+							v is 255;
+						;;
+					;;
+					t:x is v as u8;
+				;;
+			;;
+		;;
+	[end]
+
+	# a row or column past a block's n + 1 samples, as its mirror image
+	[Mirror: int i: 0; int n: 0; : int]
+		if i < 0 return -1 - i;
+		if i > n return 2 * n + 1 - i;
+	[end: i]
+
+	# ---- the inverse DCT: ffmpeg's "simple" one (its constants are cos(k pi / 16) sqrt 2 times
+	# 2^14, W4 one less), rows then columns; put at o (intra) or added to what's there
+
+	[Idct: ptr<u8> o: 0; int stride: 0; bln add: false;]
+		ptr<int> b: addr block;
+		unsafe
+			while int r: 0; r < 8; r++;
+				ptr<int> x: b + r * 32;
+				int x0: x:0;
+				int x1: x:1;
+				int x2: x:2;
+				int x3: x:3;
+				int x4: x:4;
+				int x5: x:5;
+				int x6: x:6;
+				int x7: x:7;
+				if (x1 | x2 | x3 | x4 | x5 | x6 | x7) is 0
+					if x0 is not 0
+						int v: ((x0 * 8) << 16) >> 16;
+						while int c: 0; c < 8; c++;
+							x:c is v;
+						;;
+					;;
+					continue;
+				;;
+				int a0: 16383 * x0 + 1024;
+				int a1: a0 + 8867 * x2;
+				int a2: a0 - 8867 * x2;
+				int a3: a0 - 21407 * x2;
+				a0 is a0 + 21407 * x2;
+				int b0: 22725 * x1 + 19266 * x3;
+				int b1: 19266 * x1 - 4520 * x3;
+				int b2: 12873 * x1 - 22725 * x3;
+				int b3: 4520 * x1 - 12873 * x3;
+				a0 is a0 + 16383 * x4 + 8867 * x6;
+				a1 is a1 - 16383 * x4 - 21407 * x6;
+				a2 is a2 - 16383 * x4 + 21407 * x6;
+				a3 is a3 + 16383 * x4 - 8867 * x6;
+				b0 is b0 + 12873 * x5 + 4520 * x7;
+				b1 is b1 - 22725 * x5 - 12873 * x7;
+				b2 is b2 + 4520 * x5 + 19266 * x7;
+				b3 is b3 + 19266 * x5 - 22725 * x7;
+				x:0 is (((a0 + b0) >> 11) << 16) >> 16;
+				x:7 is (((a0 - b0) >> 11) << 16) >> 16;
+				x:1 is (((a1 + b1) >> 11) << 16) >> 16;
+				x:6 is (((a1 - b1) >> 11) << 16) >> 16;
+				x:2 is (((a2 + b2) >> 11) << 16) >> 16;
+				x:5 is (((a2 - b2) >> 11) << 16) >> 16;
+				x:3 is (((a3 + b3) >> 11) << 16) >> 16;
+				x:4 is (((a3 - b3) >> 11) << 16) >> 16;
+			;;
+			int y[8];
+			while int c: 0; c < 8; c++;
+				ptr<int> x: b + c * 4;
+				int x0: x:0;
+				int x1: x:8;
+				int x2: x:16;
+				int x3: x:24;
+				int x4: x:32;
+				int x5: x:40;
+				int x6: x:48;
+				int x7: x:56;
+				int a0: 16383 * (x0 + 32);
+				int a1: a0 + 8867 * x2;
+				int a2: a0 - 8867 * x2;
+				int a3: a0 - 21407 * x2;
+				a0 is a0 + 21407 * x2;
+				int b0: 22725 * x1 + 19266 * x3;
+				int b1: 19266 * x1 - 4520 * x3;
+				int b2: 12873 * x1 - 22725 * x3;
+				int b3: 4520 * x1 - 12873 * x3;
+				a0 is a0 + 16383 * x4 + 8867 * x6;
+				a1 is a1 - 16383 * x4 - 21407 * x6;
+				a2 is a2 - 16383 * x4 + 21407 * x6;
+				a3 is a3 + 16383 * x4 - 8867 * x6;
+				b0 is b0 + 12873 * x5 + 4520 * x7;
+				b1 is b1 - 22725 * x5 - 12873 * x7;
+				b2 is b2 + 4520 * x5 + 19266 * x7;
+				b3 is b3 + 19266 * x5 - 22725 * x7;
+				y:0 is (a0 + b0) >> 20;
+				y:7 is (a0 - b0) >> 20;
+				y:1 is (a1 + b1) >> 20;
+				y:6 is (a1 - b1) >> 20;
+				y:2 is (a2 + b2) >> 20;
+				y:5 is (a2 - b2) >> 20;
+				y:3 is (a3 + b3) >> 20;
+				y:4 is (a3 - b3) >> 20;
+				ptr<u8> t: o + c;
+				while int r: 0; r < 8; r++;
+					int v: y:r;
+					if add
+						v is v + t:0;
+					;;
+					if (v & -256) is not 0
+						if v < 0
+							v is 0;
+						;;
+						else
+							v is 255;
+						;;
+					;;
+					t:0 is v as u8;
+					t is t + stride;
+				;;
+			;;
+		;;
+	[end]
+}

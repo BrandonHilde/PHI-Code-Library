@@ -6,8 +6,9 @@
 
 It builds tools/media/mdvideo.phi against this repo's medialib, makes each set's files with ffmpeg's
 encoders from flower.mp4 and ffmpeg's test patterns, and compares every picture (CRCs of its planes) and when it's
-shown with ffmpeg's decoding. (MPEG-2's and MPEG-4's inverse DCTs may differ by a step between decoders: theirs
-are compared sample by sample, with ffmpeg's floating point DCT, and must be close.) Then a seek to the middle must give what the whole file has from there.
+shown with ffmpeg's decoding. (MPEG-2's inverse DCT may differ by a step between decoders: its pictures are compared
+sample by sample, with ffmpeg's floating point DCT, and must be close; MPEG-4 Part 2's is ffmpeg's "simple" one, which
+ffmpeg is asked for.) Then a seek to the middle must give what the whole file has from there.
 Its exit code is how many files are wrong. Needs ffmpeg; nothing it makes is kept (--keep: in
 build/video).
 """
@@ -94,9 +95,9 @@ def closeness(prog, path, n):
     return min(worst), int(np.abs(d).max()), int(np.argmin(worst))
 
 
-def check(prog, path, name, seek=True, times=True, near=False):
+def check(prog, path, name, seek=True, times=True, near=False, refs=()):
     """one file: a line about it, and whether it's right"""
-    ref = reference(path)
+    ref = reference(path, refs)
     got, said = ours(prog, path)
     if ref is None:
         print('%-34s ffmpeg refused it; medialib: %s' % (name, said[-1] if said else ''))
@@ -188,7 +189,26 @@ def hevc():
             ('refs.mkv', v + x('ref=6', 'bframes=8', 'b-pyramid=1') + ['-an']), ('lossless.mkv', v + x('lossless=1') + ['-t', '0.5', '-an'])]
 
 
-SETS = {'containers': containers, 'mpeg2': mpeg2, 'hevc': hevc}
+def mpeg4():
+    """MPEG-4 Part 2 (DivX, Xvid): ffmpeg's encoder's and libxvid's kinds of VOP and block, in each container; compared
+    with ffmpeg's decoding by the same inverse DCT (REFS), to the bit"""
+    v = FLOWER + ['-t', '1.5', '-an', '-vf', 'scale=352:288', '-c:v']
+    lavc, xvid = v + ['mpeg4', '-q:v', '4'], v + ['libxvid', '-q:v', '4']
+    return [('sp.avi', lavc + ['-flags', '+mv4+aic']), ('ps.avi', lavc + ['-ps', '400']), ('b.mp4', lavc + ['-bf', '2']),
+            ('b.mkv', lavc + ['-bf', '3', '-flags', '+mv4']), ('qpel.mp4', lavc + ['-bf', '2', '-flags', '+qpel+mv4']),
+            ('mq.mkv', lavc + ['-bf', '1', '-mpeg_quant', '1']), ('rd.mp4', lavc + ['-bf', '2', '-mbd', 'rd', '-trellis', '1', '-flags', '+mv4+aic+qpel']),
+            ('fine.avi', lavc + ['-q:v', '1', '-bf', '1']), ('low.mp4', v + ['mpeg4', '-b:v', '100k', '-bf', '2']),
+            ('size.mkv', [x.replace('352:288', '334:250') for x in lavc] + ['-bf', '1', '-flags', '+mv4+qpel']),
+            ('b.ts', lavc + ['-bf', '2']), ('raw.m4v', lavc + ['-bf', '1', '-f', 'm4v']),
+            ('xvid.avi', xvid + ['-bf', '2', '-vtag', 'XVID']), ('xvidmq.avi', xvid + ['-bf', '1', '-mpeg_quant', '1', '-vtag', 'XVID']),
+            ('xvidqpel.avi', xvid + ['-bf', '2', '-flags', '+qpel', '-vtag', 'XVID']), ('xvidgmc.avi', xvid + ['-bf', '2', '-gmc', '1', '-vtag', 'XVID']),
+            ('xvidall.mkv', xvid + ['-bf', '2', '-gmc', '1', '-flags', '+qpel+mv4', '-mpeg_quant', '1', '-me_quality', '6']),
+            ('xvid0.mp4', xvid + ['-bf', '0'])]
+
+
+SETS = {'containers': containers, 'mpeg2': mpeg2, 'hevc': hevc, 'mpeg4': mpeg4}
+# (the inverse DCT ffmpeg's to use: MPEG-4 Part 2's is medialib's, ffmpeg's "simple" one)
+REFS = {'mpeg4': ['-idct', 'simple', '-flags:v', '+bitexact']}
 
 
 def main():
@@ -215,7 +235,8 @@ def main():
                         os.remove(path)
                     continue
             # (a program stream gives few of its pictures times, and ffmpeg guesses the rest its own way)
-            bad += not check(prog, path, s + ' ' + name, times=not name.endswith(('.mpg', '.m2v', '.avi') if s == 'mpeg2' else '.mpg'), near=s in ('mpeg2',))
+            bad += not check(prog, path, s + ' ' + name, times=not name.endswith(('.mpg', '.m2v', '.avi') if s == 'mpeg2' else ('.mpg', '.m4v')),
+                             near=s in ('mpeg2',), refs=REFS.get(s, ()))
     print('%d wrong' % bad)
     if not keep:
         shutil.rmtree(tmp)
