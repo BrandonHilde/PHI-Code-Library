@@ -708,3 +708,25 @@ written once (`[Idct32<T>: ptr<T> v: 0;]`) and made for `int` (8 bits), `i64` (1
   41,820). What saves it is VP9's: the two centre taps are never negative and every other's part is
   small, so adding those last with `AddSat` gives a sum that's either right or past what a sample
   holds anyway (libvpx's SSSE3 filters rely on the same).
+
+## A .philib built beside another wasn't told when that other one changed (2026-12-19, phi 1.2.1)
+
+After medialib's MPEG-4 Part 2 work was merged, only medialib was built again; weblib.philib was
+still the one built beside the medialib.philib before it. MdVideo had gained fields (`mpeg4`,
+`given_us`, `given_step`), so weblib's code, which has the places of MdVideo's fields in it, read a
+picture's width and height from where they had been, and PHI OS's browser wrote past a picture
+("memory that is not there was used ... on line 529 in video.phi", in `ArgbRows`) the moment a
+video from the disk played. phi built it without a word. Found by bisecting (the released
+libraries with the same phi played; at each later commit, built together, they played too).
+
+The same with two small libraries: liba has `struct.Pic { int w; int h; }`, libb (built beside
+liba.philib) gives `p.w * p.h`; a field put before `w` in liba and liba built again alone, the
+program printed 0 for 640 * 480. phi already refuses a library built against another version of
+a standard library module ("was built with another ..."), but not one built beside another
+library.
+
+Fixed in PHI (branch `phi-1.2.2`): a library records each compiled library it was built beside, a
+hash of that one's interface (`philib:NAME` in its modules), and a program built with a different
+one is refused: "libb.philib was built beside another liba.philib than this one (it has been built
+again since, and differs): build it again from its source, beside this one". `build.ps1` always
+builds every library again, which is the way round it with an older phi.
