@@ -26,6 +26,7 @@ phi.TestMedia:Library
 		call Vp8;
 		call H264;
 		call Fragmented;
+		call WebmSource;
 		call Switched;
 		call H264Cavlc;
 		call Mp3;
@@ -279,6 +280,91 @@ phi.TestMedia:Library
 		call MdMedia.Close: whole;
 		call MdSource.Free: sv;
 		call MdSource.Free: sa;
+		call MdMedia.Close: m;
+	[end]
+
+	# WebM, as Media Source Extensions get it (YouTube's Opus sound and VP9 pictures come so): a
+	# whole file appended in pieces that don't fall on its elements. flower.webm's VP8 pictures, as
+	# libvpx's (its Vorbis is passed over: a Media Source doesn't take it); opus.hybrid.webm's sound,
+	# as the whole file's once the pre-skip the whole file drops is passed.
+	[WebmSource]
+		u32 vlen: 0;
+		ptr<u8> vbytes: (Load: 'tests/media/flower.webm' addr vlen);
+		ptr<MdMedia> m: (MdSource.Media);
+		ptr<MdSource> s: (MdSource.New: m);
+		u32 at_: 0;
+		while at_ < vlen
+			u32 n: 7919;
+			if at_ + n > vlen
+				n is vlen - at_;
+			;;
+			if not (s.Append: vbytes + at_ n)
+				log 'webm source at ' at_ ': ' MdMedia.error '\n';
+				exit 1;
+			;;
+			at_++ n;
+		;;
+		log 'webm source: ' m.vcount ' video packets, ' m.packet_count ' sound packets, ' m.width 'x' m.height ', ' m.duration_us / 1000 ' ms; it has ';
+		call Times: s;
+		log '\n';
+		u32 rlen: 0;
+		ptr<u8> crcs: (Load: 'tests/media/flower.vp8.crcs' addr rlen);
+		call Pictures: 'webm source vp8' m crcs rlen;
+		call MdSource.Free: s;
+		call MdMedia.Close: m;
+		# the sound
+		u32 alen: 0;
+		ptr<u8> abytes: (Load: 'tests/media/opus.hybrid.webm' addr alen);
+		ptr<MdMedia> whole: (MdMedia.Open: abytes alen);
+		if whole is 0
+			log 'opus.hybrid.webm: ' MdMedia.error '\n';
+			exit 1;
+		;;
+		m is (MdSource.Media);
+		s is (MdSource.New: m);
+		at_ is 0;
+		while at_ < alen
+			u32 n: 1013;
+			if at_ + n > alen
+				n is alen - at_;
+			;;
+			if not (s.Append: abytes + at_ n)
+				log 'webm sound source at ' at_ ': ' MdMedia.error '\n';
+				exit 1;
+			;;
+			at_++ n;
+		;;
+		log 'webm sound source: ' m.packet_count ' packets (the file ' whole.packet_count '), ' m.rate ' Hz, ' m.channels ' channels; it has ';
+		call Times: s;
+		log '\n';
+		i64 lead: whole.lead;
+		i64 frames: 0;
+		i64 same: 0;
+		i64 got: 0;
+		int wi: 0;
+		while (m.ReadAudio) > 0
+			while int i: 0; i < m.frames; i++;
+				if got >= lead
+					while wi >= whole.frames
+						if (whole.ReadAudio) <= 0
+							break;
+						;;
+						wi is 0;
+					;;
+					if wi < whole.frames
+						frames++;
+						if whole.pcm:(wi * 2) is m.pcm:(i * 2) and whole.pcm:(wi * 2 + 1) is m.pcm:(i * 2 + 1)
+							same++;
+						;;
+						wi++;
+					;;
+				;;
+				got++;
+			;;
+		;;
+		log 'webm opus source: ' got ' frames; after the ' lead ' of pre-skip, ' same ' of ' frames ' as the whole file\'s\n';
+		call MdMedia.Close: whole;
+		call MdSource.Free: s;
 		call MdMedia.Close: m;
 	[end]
 

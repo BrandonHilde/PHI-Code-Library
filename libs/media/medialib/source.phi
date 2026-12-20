@@ -1,4 +1,4 @@
-# Media Source: an MdMedia filled as fragmented MP4 comes in, a piece at a time, as Media Source
+# Media Source: an MdMedia filled as fragmented MP4 or WebM comes in, a piece at a time, as Media Source
 # Extensions' SourceBuffer.appendBuffer gives it, from one source or more (a video one and a sound
 # one, say: YouTube's are). Each MdSource is one SourceBuffer: it keeps what's come of a box that
 # isn't whole yet, and takes whole ones as they're done: an initialization segment (ftyp, then moov,
@@ -8,7 +8,7 @@
 # become the MdMedia's packets, the sound's or the video's, at their times (the composition time,
 # less what the edit list starts later, plus the source's offset). A segment for a time that's
 # already there takes the place of what was (as after a seek). ftyp, styp, sidx, emsg and the like
-# are passed over.
+# are passed over. WebM is read as Chrome reads it (AppendWebm says how).
 #
 #   ptr<MdMedia> m: (MdSource.Media);            # an MdMedia with nothing in it yet
 #   ptr<MdSource> s: (MdSource.New: m);          # one SourceBuffer's
@@ -26,6 +26,8 @@
 use memory.mem;
 use medialib.media;
 use medialib.mp4;
+use medialib.webm;
+use medialib.opus;
 
 struct.MdSource
 {
@@ -57,15 +59,37 @@ struct.MdSource
 	ptr<MdPacket> run;
 	u32 run_n;
 	u32 run_cap;
+	# WebM: what's being read (kind is MdSource.WEBM once its first bytes have said so)
+	int kind;
+	bln w_cluster;              # in a cluster, whose blocks come one element at a time
+	u64 w_left;                 # what's left of it (MdWebm.UNKNOWN: to the next element that ends it)
+	u64 w_time;                 # its timecode
+	u64 w_scale;                # nanoseconds a timecode unit
+	u64 w_default[2];           # each track's DefaultDuration, in nanoseconds (0: not said)
+	i64 w_last[2];              # each track's last block's time, and the gap before it
+	i64 w_gap[2];
+	int taken;                  # (Take's answers)
+	bln taken_ok;
+	int run_t;                  # whose packets run has
+	i64 run_lo;
+	i64 run_hi;
 
-	# Bytes that came: false if they aren't fragmented MP4 medialib can play (MdMedia.error says
-	# why); what's been taken before stays.
+	# Bytes that came: false if they aren't fragmented MP4 or WebM medialib can play (MdMedia.error
+	# says why); what's been taken before stays. Which of the two it is, its first bytes say.
 	[Append: ptr<u8> bytes: 0; u32 n: 0;]
 		if n > 0
 			if not (Room: pend_n + n) return (MdSource.Fail: 'out of memory for the media');
 			call Mem.Copy: pend + pend_n bytes n;
 			pend_n++ n;
 		;;
+		if kind is 0 and pend_n >= 4
+			kind is MdSource.MP4;
+			if (MdSource.Be32: pend) is MdWebm.ID_EBML
+				kind is MdSource.WEBM;
+				w_scale is 1000000;
+			;;
+		;;
+		if kind is MdSource.WEBM return (AppendWebm);
 		u32 pos: 0;
 		bln ok: true;
 		while ok
@@ -148,6 +172,8 @@ struct.MdSource
 	# a segment half come goes (SourceBuffer.abort)
 	[Abort]
 		pend_n is 0;
+		w_cluster is false;
+		run_n is 0;
 	[end]
 
 	[Room: u32 want: 0;]
@@ -301,8 +327,27 @@ struct.MdSource
 		if MdMp4.failed or MdMp4.timescale is 0 or not (MdMedia.Decodes: MdMp4.codec)
 			return true;
 		;;
-		bln audio: MdMp4.sound;
-		if not audio and not MdMp4.video return true;
+		if not MdMp4.sound and not MdMp4.video return true;
+		ptr<u8> cfg: 0;
+		if MdMp4.cfg_len > 0
+			cfg is d + MdMp4.cfg_at;
+		;;
+		call Take: id MdMp4.sound MdMp4.codec cfg MdMp4.cfg_len MdMp4.width MdMp4.height MdMp4.rate MdMp4.channels false;
+		if not taken_ok return false;
+		if taken < 0 return true;
+		timescale:taken is MdMp4.timescale;
+		edit:taken is MdMp4.edit_start;
+		if m.duration_us < 0 and MdMp4.tduration > 0
+			m.duration_us is (MdMp4.tduration * 1000000 / MdMp4.timescale as u64) as i64;
+		;;
+	[end: true]
+
+	# A track the initialization segment says, whatever the container: the MdMedia's sound or video
+	# from now on (its codec's setup copied, cfg_len bytes at cfg, or none), as track number id. Which
+	# of the source's tracks it is in taken (-1: passed over); taken_ok false if it can't be played.
+	[Take: u32 id: 0; bln audio: false; int codec: 0; ptr<u8> cfg: 0; u32 cfg_len: 0; int width: 0; int height: 0; int rate: 0; int channels: 0; bln webm: false;]
+		taken is -1;
+		taken_ok is true;
 		int t: (TrackOf: id);
 		if t < 0
 			# (the track of its kind an earlier initialization segment had, under another number:
@@ -316,43 +361,47 @@ struct.MdSource
 			;;
 		;;
 		if t < 0
-			if tracks >= 2 return true;
+			if tracks >= 2 return;
 			t is tracks;
 			tracks++;
 			track_id:t is id;
 		;;
 		track_audio:t is audio;
-		timescale:t is MdMp4.timescale;
-		edit:t is MdMp4.edit_start;
+		taken is t;
 		# the codec's setup, kept where the store's growing doesn't move it
 		ptr<u8> setup: 0;
-		if MdMp4.cfg_len > 0
-			setup is new u8[MdMp4.cfg_len];
-			if setup is 0 return (MdSource.Fail: 'out of memory for the media');
-			call Mem.Copy: setup d + MdMp4.cfg_at MdMp4.cfg_len;
+		if cfg_len > 0
+			setup is new u8[cfg_len];
+			if setup is 0
+				taken_ok is (MdSource.Fail: 'out of memory for the media');
+				return;
+			;;
+			call Mem.Copy: setup cfg cfg_len;
 		;;
 		if audio
-			if m.has_audio and m.codec is not MdMp4.codec
+			if m.has_audio and m.codec is not codec
 				if setup is not 0
 					free setup;
 				;;
-				return (MdSource.Fail: 'a sound codec other than the one before');
+				taken_ok is (MdSource.Fail: 'a sound codec other than the one before');
+				return;
 			;;
 			if m.a_priv_own is not 0
 				free m.a_priv_own;
 			;;
 			m.a_priv_own is setup;
 			m.a_priv is setup;
-			m.a_priv_len is MdMp4.cfg_len;
-			m.codec is MdMp4.codec;
-			m.rate is MdMp4.rate;
-			m.channels is MdMp4.channels;
+			m.a_priv_len is cfg_len;
+			m.codec is codec;
+			m.rate is rate;
+			m.channels is channels;
 			if m.codec is MdMedia.CODEC_AAC
 				if m.aac is 0
 					m.aac is (MdAac.New);
 				;;
 				if m.aac is 0 or not (m.aac.Config: m.a_priv m.a_priv_len as int)
-					return (MdSource.Fail: 'an AAC setup medialib can't play');
+					taken_ok is (MdSource.Fail: 'an AAC setup medialib can't play');
+					return;
 				;;
 				m.rate is m.aac.rate;
 				m.channels is m.aac.channels;
@@ -361,17 +410,23 @@ struct.MdSource
 				if m.opus is 0
 					m.opus is (MdOpus.New);
 				;;
-				if m.opus is 0 or not (m.opus.Dops: m.a_priv m.a_priv_len as int)
-					return (MdSource.Fail: 'an Opus setup medialib can't play');
+				# (MP4's dOps, WebM's OpusHead)
+				bln opus_ok: false;
+				if m.opus is not 0 and webm
+					opus_ok is (m.opus.Head: m.a_priv m.a_priv_len as int);
+				;;
+				elif m.opus is not 0
+					opus_ok is (m.opus.Dops: m.a_priv m.a_priv_len as int);
+				;;
+				if not opus_ok
+					taken_ok is (MdSource.Fail: 'an Opus setup medialib can't play');
+					return;
 				;;
 				m.rate is 48000;
 				m.channels is m.opus.channels;
 			;;
 			m.has_audio is true;
-			if m.duration_us < 0 and MdMp4.tduration > 0
-				m.duration_us is (MdMp4.tduration * 1000000 / MdMp4.timescale as u64) as i64;
-			;;
-			return true;
+			return;
 		;;
 		# Which of the media's setups this is: one it has had (a player going back to a quality it
 		# played before), or another. They're all kept: packets of an earlier one are still to be
@@ -380,18 +435,19 @@ struct.MdSource
 		# quality and went on at another.)
 		int which: -1;
 		while int i: 0; i < m.v_setup_n; i++;
-			if m.v_setup_len:i is MdMp4.cfg_len and m.v_setup_w:i is MdMp4.width and m.v_setup_h:i is MdMp4.height
-				if MdMp4.cfg_len is 0 or (MdSource.Same: m.v_setups:i setup MdMp4.cfg_len)
+			if m.v_setup_len:i is cfg_len and m.v_setup_w:i is width and m.v_setup_h:i is height
+				if cfg_len is 0 or (MdSource.Same: m.v_setups:i setup cfg_len)
 					which is i;
 					break;
 				;;
 			;;
 		;;
-		if m.has_video and m.vcodec is not MdMp4.codec
+		if m.has_video and m.vcodec is not codec
 			if setup is not 0
 				free setup;
 			;;
-			return (MdSource.Fail: 'a video codec other than the one before');
+			taken_ok is (MdSource.Fail: 'a video codec other than the one before');
+			return;
 		;;
 		if which >= 0
 			if setup is not 0
@@ -403,35 +459,456 @@ struct.MdSource
 				if setup is not 0
 					free setup;
 				;;
-				return (MdSource.Fail: 'more video setups than medialib keeps');
+				taken_ok is (MdSource.Fail: 'more video setups than medialib keeps');
+				return;
 			;;
 			if setup is 0
 				# (a codec with none: a byte to stand for it, so the place isn't empty)
 				setup is new u8[1];
-				if setup is 0 return (MdSource.Fail: 'out of memory for the media');
+				if setup is 0
+					taken_ok is (MdSource.Fail: 'out of memory for the media');
+					return;
+				;;
 				setup:0 is 0;
 			;;
 			which is m.v_setup_n;
 			m.v_setups:which is setup;
-			m.v_setup_len:which is MdMp4.cfg_len;
-			m.v_setup_w:which is MdMp4.width;
-			m.v_setup_h:which is MdMp4.height;
+			m.v_setup_len:which is cfg_len;
+			m.v_setup_w:which is width;
+			m.v_setup_h:which is height;
 			m.v_setup_n++;
 		;;
 		bln other: (m.has_video and m.v_priv is not m.v_setups:which);
 		m.v_priv is m.v_setups:which;
-		m.v_priv_len is MdMp4.cfg_len;
-		m.vcodec is MdMp4.codec;
-		m.width is MdMp4.width;
-		m.height is MdMp4.height;
+		m.v_priv_len is cfg_len;
+		m.vcodec is codec;
+		m.width is width;
+		m.height is height;
 		vstamp is (which + 1) as u32;
 		if other
 			m.vsetup++;
 		;;
 		m.has_video is true;
-		if m.duration_us < 0 and MdMp4.tduration > 0
-			m.duration_us is (MdMp4.tduration * 1000000 / MdMp4.timescale as u64) as i64;
+	[end]
+
+	# ---- WebM
+
+	# WebM's byte stream, as Media Source has it: an initialization segment (the EBML header, then a
+	# Segment's Info and Tracks) and media segments (Clusters: a timecode, then blocks). A Segment's
+	# and a Cluster's own size is passed over (it's usually "unknown", and a cluster's bytes come as
+	# they come), and what's in them is read an element at a time, as each is whole: the blocks of a
+	# cluster that's half come are put in already. A cluster ends where its size says, or at the
+	# next element that can't be in one (another cluster, say).
+	[AppendWebm]
+		u32 pos: 0;
+		bln ok: true;
+		while ok
+			int h: (MdSource.Ebml: pend pend_n pos);
+			if h is 0
+				break;
+			;;
+			if h < 0
+				ok is (MdSource.Fail: 'bytes that aren't WebM in a media segment');
+				break;
+			;;
+			u32 id: MdSource.e_id;
+			u64 size: MdSource.e_size;
+			u32 body: pos + MdSource.e_head;
+			if w_cluster and (MdSource.Top: id)
+				# (the cluster's over: this is the next one, or what comes after them)
+				w_cluster is false;
+				call ok is Flush;
+				continue;
+			;;
+			if id is MdWebm.ID_SEGMENT
+				pos is body;
+				continue;
+			;;
+			if id is MdWebm.ID_CLUSTER
+				if not has_init
+					ok is (MdSource.Fail: 'a media segment before an initialization segment');
+					break;
+				;;
+				w_cluster is true;
+				w_left is size;
+				w_time is 0;
+				pos is body;
+				continue;
+			;;
+			if size is MdWebm.UNKNOWN or size > 268435456
+				ok is (MdSource.Fail: 'a WebM element with no size, or one too big');
+				break;
+			;;
+			if body as u64 + size > pend_n as u64
+				break;
+			;;
+			u32 e: body + size as u32;
+			if w_cluster
+				if id is MdWebm.ID_TIMECODE
+					w_time is (MdWebm.Uint: pend body size);
+				;;
+				elif id is MdWebm.ID_SIMPLE
+					call ok is WebmBlock: body e true false 0;
+				;;
+				elif id is MdWebm.ID_GROUP
+					call ok is WebmGroup: body e;
+				;;
+				if w_left is not MdWebm.UNKNOWN
+					u64 used: (e - pos) as u64;
+					if used >= w_left
+						w_cluster is false;
+						if ok
+							call ok is Flush;
+						;;
+					;;
+					else
+						w_left is w_left - used;
+					;;
+				;;
+			;;
+			elif id is MdWebm.ID_INFO
+				call WebmInfo: body e;
+			;;
+			elif id is MdWebm.ID_TRACKS
+				call ok is WebmTracks: body e;
+			;;
+			pos is e;
 		;;
+		if ok and run_n > 0
+			# (what's come of a cluster so far)
+			call ok is Flush;
+		;;
+		if pos > 0
+			call Mem.Move: pend (pend + pos) (pend_n - pos);
+			pend_n is pend_n - pos;
+		;;
+		if not ok
+			pend_n is 0;
+			w_cluster is false;
+			run_n is 0;
+		;;
+	[end: ok]
+
+	[WebmInfo: u32 pos: 0; u32 stop: 0;]
+		u64 dur_len: 0;
+		u32 dur_at: 0;
+		while (MdSource.Ebml: pend stop pos) > 0
+			u32 b: pos + MdSource.e_head;
+			u64 size: MdSource.e_size;
+			if size is MdWebm.UNKNOWN or b as u64 + size > stop as u64 return;
+			if MdSource.e_id is MdWebm.ID_SCALE
+				w_scale is (MdWebm.Uint: pend b size);
+				if w_scale is 0
+					w_scale is 1000000;
+				;;
+			;;
+			elif MdSource.e_id is MdWebm.ID_DURATION
+				dur_len is size;
+				dur_at is b;
+			;;
+			pos is b + size as u32;
+		;;
+		if dur_len > 0 and m.duration_us < 0
+			f64 d: (MdWebm.Float: pend dur_at dur_len);
+			if d > 0.0
+				m.duration_us is (d * (w_scale as f64) / 1000.0) as i64;
+			;;
+		;;
+	[end]
+
+	[WebmTracks: u32 pos: 0; u32 stop: 0;]
+		while (MdSource.Ebml: pend stop pos) > 0
+			u32 b: pos + MdSource.e_head;
+			u64 size: MdSource.e_size;
+			if size is MdWebm.UNKNOWN or b as u64 + size > stop as u64
+				break;
+			;;
+			u32 e: b + size as u32;
+			if MdSource.e_id is MdWebm.ID_TRACK
+				if not (WebmTrack: b e) return false;
+			;;
+			pos is e;
+		;;
+		if tracks is 0 return (MdSource.Fail: 'an initialization segment with no track medialib plays');
+		has_init is true;
+	[end: true]
+
+	# one TrackEntry: the source's sound or video if medialib plays its codec (in a Media Source:
+	# not Vorbis, whose packets' times only a whole file can give)
+	[WebmTrack: u32 pos: 0; u32 stop: 0;]
+		u64 number: 0;
+		u64 type: 0;
+		u32 codec_at: 0;
+		u32 codec_len: 0;
+		u32 priv_at: 0;
+		u32 priv_len: 0;
+		u64 width: 0;
+		u64 height: 0;
+		f64 rate: 0.0;
+		u64 channels: 1;
+		u64 default_ns: 0;
+		bln encoded: false;
+		while (MdSource.Ebml: pend stop pos) > 0
+			u32 b: pos + MdSource.e_head;
+			u64 size: MdSource.e_size;
+			u32 id: MdSource.e_id;
+			if size is MdWebm.UNKNOWN or b as u64 + size > stop as u64
+				break;
+			;;
+			u32 e: b + size as u32;
+			if id is MdWebm.ID_NUMBER
+				number is (MdWebm.Uint: pend b size);
+			;;
+			elif id is MdWebm.ID_TYPE
+				type is (MdWebm.Uint: pend b size);
+			;;
+			elif id is MdWebm.ID_CODEC
+				codec_at is b;
+				codec_len is size as u32;
+			;;
+			elif id is MdWebm.ID_PRIVATE
+				priv_at is b;
+				priv_len is size as u32;
+			;;
+			elif id is MdSource.ID_DEFAULT_DURATION
+				default_ns is (MdWebm.Uint: pend b size);
+			;;
+			elif id is MdWebm.ID_ENCODINGS
+				encoded is true;
+			;;
+			elif id is MdWebm.ID_VIDEO or id is MdWebm.ID_AUDIO
+				u32 q: b;
+				while (MdSource.Ebml: pend e q) > 0
+					u32 qb: q + MdSource.e_head;
+					u64 qs: MdSource.e_size;
+					if qs is MdWebm.UNKNOWN or qb as u64 + qs > e as u64
+						break;
+					;;
+					if MdSource.e_id is MdWebm.ID_WIDTH
+						width is (MdWebm.Uint: pend qb qs);
+					;;
+					elif MdSource.e_id is MdWebm.ID_HEIGHT
+						height is (MdWebm.Uint: pend qb qs);
+					;;
+					elif MdSource.e_id is MdWebm.ID_RATE
+						rate is (MdWebm.Float: pend qb qs);
+					;;
+					elif MdSource.e_id is MdWebm.ID_CHANNELS
+						channels is (MdWebm.Uint: pend qb qs);
+					;;
+					q is qb + qs as u32;
+				;;
+			;;
+			pos is e;
+		;;
+		# (encrypted, or a kind other than sound and video: passed over, as a whole file's are)
+		if encoded or number is 0 or number > 0xFFFFFFFF or (type is not 1 and type is not 2) return true;
+		int codec: (MdWebm.Codec: pend codec_at codec_len);
+		if codec is MdMedia.CODEC_VORBIS or not (MdMedia.Decodes: codec) return true;
+		bln audio: (type is 2);
+		ptr<u8> cfg: 0;
+		if priv_len > 0
+			cfg is pend + priv_at;
+		;;
+		call Take: number as u32 audio codec cfg priv_len width as int height as int rate as int channels as int true;
+		if not taken_ok return false;
+		if taken < 0 return true;
+		timescale:taken is 1000000;
+		edit:taken is 0;
+		w_default:taken is default_ns;
+		w_last:taken is -1;
+		w_gap:taken is 0;
+	[end: true]
+
+	# a BlockGroup: its Block, a key frame unless a ReferenceBlock says what it needs, and how long
+	# it lasts if it says
+	[WebmGroup: u32 pos: 0; u32 stop: 0;]
+		u32 block_at: 0;
+		u32 block_end: 0;
+		bln referenced: false;
+		u64 duration: 0;
+		while (MdSource.Ebml: pend stop pos) > 0
+			u32 b: pos + MdSource.e_head;
+			u64 size: MdSource.e_size;
+			if size is MdWebm.UNKNOWN or b as u64 + size > stop as u64
+				break;
+			;;
+			if MdSource.e_id is MdWebm.ID_BLOCK
+				block_at is b;
+				block_end is b + size as u32;
+			;;
+			elif MdSource.e_id is MdWebm.ID_REFERENCE
+				referenced is true;
+			;;
+			elif MdSource.e_id is MdSource.ID_BLOCK_DURATION
+				duration is (MdWebm.Uint: pend b size);
+			;;
+			pos is b + size as u32;
+		;;
+		if block_end <= block_at return true;
+	[end: (WebmBlock: block_at block_end false not referenced duration)]
+
+	# A block (SimpleBlock or a group's Block) from pos to stop in pend: its frames into the store and
+	# into run, as packets of its track. duration is the group's BlockDuration, in timecode units, or 0.
+	[WebmBlock: u32 pos: 0; u32 stop: 0; bln simple: false; bln keyed: false; u64 duration: 0;]
+		u64 number: (MdWebm.Vint: pend stop pos false);
+		if MdWebm.failed
+			MdWebm.failed is false;
+			return true;
+		;;
+		pos++ MdWebm.n_len;
+		int t: -1;
+		if number <= 0xFFFFFFFF
+			t is (TrackOf: number as u32);
+		;;
+		# (a track medialib doesn't play: passed over)
+		if t < 0 or pos + 3 > stop return true;
+		int rel: ((pend:pos as int) << 8) | (pend:(pos + 1) as int);
+		if rel >= 32768
+			rel is rel - 65536;
+		;;
+		u32 flags: pend:(pos + 2);
+		pos++ 3;
+		bln audio: track_audio:t;
+		bln key: keyed;
+		if simple
+			key is ((flags & 0x80) is not 0);
+		;;
+		i64 ticks: w_time as i64 + rel as i64;
+		i64 us: ticks * w_scale as i64 / 1000 + offset_us;
+		# how long it lasts: what it says, or its track's default, or the gap before it
+		i64 lasts: 0;
+		if duration > 0
+			lasts is duration as i64 * w_scale as i64 / 1000;
+		;;
+		elif w_default:t > 0
+			lasts is (w_default:t / 1000) as i64;
+		;;
+		elif w_last:t >= 0 and us > w_last:t
+			lasts is us - w_last:t;
+		;;
+		else
+			lasts is w_gap:t;
+		;;
+		if w_last:t >= 0 and us > w_last:t
+			w_gap:t is us - w_last:t;
+		;;
+		w_last:t is us;
+		u32 kflags: 0;
+		if audio or key
+			kflags is MdMedia.KEY;
+		;;
+		if not audio
+			kflags is kflags | (vstamp << MdMedia.SETUP_SHIFT);
+		;;
+		if run_n > 0 and run_t is not t
+			if not (Flush) return false;
+		;;
+		if run_n is 0
+			run_t is t;
+			run_lo is 0x7FFFFFFFFFFFFFFF;
+			run_hi is -9223372036854775807;
+		;;
+		u32 lacing: (flags >> 1) & 3;
+		if pos >= stop return true;
+		# the frames' bytes, into the store
+		u32 at_: (MdSource.Store: m pend + pos stop - pos);
+		if at_ is 0xFFFFFFFF return (MdSource.Fail: 'out of memory for the media');
+		if lacing is 0
+			if audio and m.codec is MdMedia.CODEC_OPUS
+				i64 samples: (MdOpus.Samples: pend + pos stop - pos) as i64;
+				if samples > 0
+					lasts is samples * 1000000 / 48000;
+				;;
+			;;
+			return (WebmFrame: at_ stop - pos us lasts kflags);
+		;;
+		# laced: several frames, their sizes first (Xiph's way, EBML's, or all the same)
+		u32 count: pend:pos + 1;
+		u32 first: pos + 1;
+		u32 q: first;
+		u32 sizes[256];
+		u32 total: 0;
+		if lacing is 1
+			while u32 k: 0; k + 1 < count; k++;
+				u32 size: 0;
+				while q < stop
+					u32 b: pend:q;
+					q++;
+					size++ b;
+					if b < 255
+						break;
+					;;
+				;;
+				if total as u64 + size as u64 > stop as u64 return true;
+				sizes:k is size;
+				total++ size;
+			;;
+		;;
+		elif lacing is 3
+			u64 head: (MdWebm.Vint: pend stop q false);
+			if MdWebm.failed
+				MdWebm.failed is false;
+				return true;
+			;;
+			q++ MdWebm.n_len;
+			if head > stop as u64 return true;
+			sizes:0 is head as u32;
+			total is head as u32;
+			i64 last: head as i64;
+			while u32 k: 1; k + 1 < count; k++;
+				u64 raw: (MdWebm.Vint: pend stop q false);
+				if MdWebm.failed
+					MdWebm.failed is false;
+					return true;
+				;;
+				i64 bias: ((1 as i64) << (7 * MdWebm.n_len - 1)) - 1;
+				i64 now: last + raw as i64 - bias;
+				q++ MdWebm.n_len;
+				if now < 0 or (total as i64) + now > stop as i64 return true;
+				sizes:k is now as u32;
+				total++ now as u32;
+				last is now;
+			;;
+		;;
+		else
+			u32 same: (stop - first) / count;
+			while u32 k: 0; k + 1 < count; k++;
+				sizes:k is same;
+				total++ same;
+			;;
+		;;
+		if (q as i64) + (total as i64) > stop as i64 return true;
+		sizes:(count - 1) is stop - q - total;
+		# (each frame its share of the block's time)
+		i64 each_: lasts / count as i64;
+		while u32 k: 0; k < count; k++;
+			if not (WebmFrame: at_ + (q - pos) sizes:k us + each_ * k as i64 each_ kflags) return false;
+			q++ sizes:k;
+		;;
+	[end: true]
+
+	[WebmFrame: u32 at_: 0; u32 size: 0; i64 us: 0; i64 lasts: 0; u32 flags: 0;]
+		if not (Put: at_ size us flags) return (MdSource.Fail: 'out of memory for the packets');
+		if us < run_lo
+			run_lo is us;
+		;;
+		if us + lasts > run_hi
+			run_hi is us + lasts;
+		;;
+	[end: true]
+
+	# run's packets into the MdMedia, and its times into what the source has
+	[Flush]
+		if run_n is 0 return true;
+		if run_hi < run_lo
+			run_hi is run_lo;
+		;;
+		bln ok: (Splice: track_audio:run_t run_lo run_hi);
+		run_n is 0;
+		if not ok return (MdSource.Fail: 'out of memory for the packets');
+		call AddRange: run_t run_lo run_hi;
+		call Mine;
 	[end: true]
 
 	# ---- media segments
@@ -942,6 +1419,62 @@ struct.MdSource
 phi.MdSource:Library
 {
 	const u32 MOST_PACKETS: 4000000;    # a track's packets at most (an hour of 60 fps is 216000)
+	const int MP4: 1;                   # what a source is given (MdSource.kind)
+	const int WEBM: 2;
+	const u32 ID_DEFAULT_DURATION: 0x23E383;
+	const u32 ID_BLOCK_DURATION: 0x9B;
+
+	# A WebM element's head at pos, of the n bytes at d: 1 (its ID in e_id, its size in e_size,
+	# MdWebm.UNKNOWN if it doesn't say, the head's length in e_head), 0 if its head hasn't all come
+	# yet, -1 if it isn't one.
+	u32 e_id: 0;
+	u64 e_size: 0;
+	u32 e_head: 0;
+	[Ebml: ptr<u8> d: 0; u32 n: 0; u32 pos: 0; : int]
+		if pos >= n return 0;
+		u32 first: d:pos;
+		if first is 0 return -1;
+		u32 len: 1;
+		while (first & (0x80 >> (len - 1))) is 0
+			len++;
+		;;
+		if len > 4 return -1;
+		if pos + len >= n return 0;
+		u32 id: 0;
+		while u32 k: 0; k < len; k++;
+			id is (id << 8) | d:(pos + k);
+		;;
+		u32 sp: pos + len;
+		u32 lead: d:sp;
+		if lead is 0 return -1;
+		u32 slen: 1;
+		while (lead & (0x80 >> (slen - 1))) is 0
+			slen++;
+		;;
+		if sp + slen > n return 0;
+		u64 size: (lead & (0xFF >> slen)) as u64;
+		bln all_ones: (size is (0xFF >> slen) as u64);
+		while u32 k: 1; k < slen; k++;
+			u32 b: d:(sp + k);
+			size is (size << 8) | b as u64;
+			if b is not 0xFF
+				all_ones is false;
+			;;
+		;;
+		e_id is id;
+		e_size is size;
+		if all_ones
+			e_size is MdWebm.UNKNOWN;
+		;;
+		e_head is len + slen;
+	[end: 1]
+
+	# an element that ends a cluster: one of the Segment's own, or a new EBML header or Segment
+	[Top: u32 id: 0;]
+		if id is MdWebm.ID_CLUSTER or id is MdWebm.ID_CUES or id is MdWebm.ID_TRACKS or id is MdWebm.ID_INFO return true;
+		if id is 0x1254C367 or id is 0x114D9B74 or id is 0x1043A770 or id is 0x1941A469 return true;
+	[end: id is MdWebm.ID_EBML or id is MdWebm.ID_SEGMENT]
+
 	# an MdMedia for sources to fill: nothing in it yet, its length not known
 	[Media: : ptr<MdMedia>]
 		call MdMp3Math.Start;

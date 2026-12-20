@@ -116,7 +116,16 @@ parametric stereo's phase differences (IPD and OPD: left out, as a baseline deco
 Fragmented MP4 (`MdSource`, for Media Source Extensions): `test_media` appends `flower.mp4` made
 into a video source and a sound source (`tools/media/fragment_mp4.py`) in pieces that don't fall on
 boxes, the two in turn: every picture is the whole file's reference's, every sound sample the whole
-file's. Not yet: the store keeps what's removed; WebM sources.
+file's. Not yet: the store keeps what's removed.
+
+WebM sources (2026-12-19), as Chrome reads them: an initialization segment (the EBML header, then a
+Segment's Info and Tracks) and Clusters, whose blocks are taken an element at a time as they come,
+so a cluster half appended has its blocks in already; a cluster ends where its size says, or at the
+next element that can't be in one. A block's length is its BlockDuration, its track's
+DefaultDuration, an Opus packet's own, or the gap before it. Vorbis tracks are passed over (only a
+whole file gives its packets' times); Opus's CodecDelay isn't dropped (its 6.5 ms play). `test_media`
+appends `flower.webm` and `opus.hybrid.webm` in pieces that don't fall on elements: all 150 VP8
+pictures are libvpx's, and every sound sample past the pre-skip is the whole file's.
 
 A source's video may change setup as it goes (another initialization segment: a player changing
 quality). Every setup is kept (`m.v_setups`), each video packet's flags say which is its
@@ -153,7 +162,7 @@ file opens with `MdSource.OpenFile`.
 | `v.ToArgb: pixels` | The picture taken as `0xAARRGGBB`, by the stream's colours (BT.709 or BT.601, video or full range) |
 | `v.ArgbReady` / `v.ArgbRows: pixels row0 row1` | `ToArgb` in parts, for a big picture made BGRA on several threads: `ArgbReady` once, then `ArgbRows` for any band of rows, at once on any threads (each writes only its rows). Not for VP8 |
 | `MdSource.Media` → | An `MdMedia` for Media Source: nothing in it until its sources have had bytes. Its packets are in a store that grows (`m.data` moves: keep places, not pointers); `m.achanged` and `m.vchanged` are the first sound and video packets put in or taken out since a player last set them to `0xFFFFFFFF`, and `m.vsetup` goes up when the video's setup changes |
-| `MdSource.New: m` → / `MdSource.Free: s` | One source of `m`'s bytes (a SourceBuffer): fragmented MP4 |
+| `MdSource.New: m` → / `MdSource.Free: s` | One source of `m`'s bytes (a SourceBuffer): fragmented MP4 or WebM, which its first bytes say |
 | `MdSource.OpenFile: bytes length` → | A media file opened whichever way it's laid out: `MdMedia.Open`, or for a fragmented MP4 (what a Media Source was given, kept as one file; a DASH download) an `MdMedia` the whole file was appended to (its bytes copied) |
 | `MdMedia.SetupOf: packet.flags` → | Which of `m.v_setups` a video packet is of (1 for the first; 0 in a whole file, which has only `m.v_priv`) |
 | `s.Append: bytes n` → | Bytes that came, in any pieces: whole initialization segments (`moov`) and media segments (`moof` and its `mdat`) are taken as they're done; false if they can't be played (`MdMedia.error`). A segment for times already there takes their place |
