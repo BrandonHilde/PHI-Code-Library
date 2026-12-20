@@ -43,6 +43,7 @@ struct.CssBucket
 	ptr<CssIdx> head;
 	ptr<CssIdx> tail;
 	u32 kind;
+	u32 n;                      # how many rules it has
 }
 
 # a rule that matched, or a block that applies
@@ -952,7 +953,7 @@ phi.CssCascade:Library
 	# nine tenths of all the rules tried.)
 	[Place: ptr<CssEngine> e: 0; ptr<CssIdx> x: 0; ptr<CssComplex> c: 0;]
 		ptr<WlAtom> key: 0;
-		u32 kind: (KeyOf: c.right addr key);
+		u32 kind: (KeyOf: c.right addr key e);
 		if kind is 0 and (Rooted: c.right)
 			if e.root_tail is 0
 				e.root_head is x;
@@ -989,14 +990,19 @@ phi.CssCascade:Library
 			b.tail.next is x;
 		;;
 		b.tail is x;
+		b.n++;
 	[end]
 
-	# what a compound can be looked up by (K_ID, K_CLASS, K_TAG, K_ATTR, or 0 for nothing), its
-	# name into key: an id before a class before a tag before an attribute
-	[KeyOf: ptr<CssCompound> right: 0; ptr<ptr<WlAtom>> key: 0; : u32]
+	# What a compound can be looked up by (K_ID, K_CLASS, K_TAG, K_ATTR, or 0 for nothing), its
+	# name into key: an id before a class before a tag before an attribute. Of several classes,
+	# given the engine whose index it's for, the one with the fewest rules under it so far: YouTube
+	# puts the class style-scope on nearly every element, and its rules are written
+	# .style-scope.ytd-thing, so under the first class each element tried them all.
+	[KeyOf: ptr<CssCompound> right: 0; ptr<ptr<WlAtom>> key: 0; ptr<CssEngine> e: 0; : u32]
 		ptr<CssSimple> s: right.first;
 		u32 kind: 0;
 		ptr<WlAtom> attr: 0;
+		u32 fewest: 0;
 		key:0 is 0;
 		while s is not 0
 			u32 sk: s.kind;
@@ -1007,6 +1013,14 @@ phi.CssCascade:Library
 			if sk is CssSel.S_CLASS and kind is not K_CLASS
 				key:0 is s.a;
 				kind is K_CLASS;
+				fewest is (RulesUnder: e s.a);
+			;;
+			elif sk is CssSel.S_CLASS and e is not 0 and fewest > 0
+				u32 under: (RulesUnder: e s.a);
+				if under < fewest
+					key:0 is s.a;
+					fewest is under;
+				;;
 			;;
 			if sk is CssSel.S_TAG and kind is 0
 				key:0 is s.a;
@@ -1022,6 +1036,13 @@ phi.CssCascade:Library
 			kind is K_ATTR;
 		;;
 	[end: kind]
+
+	# how many rules are under a class in e's index so far (0 without an engine)
+	[RulesUnder: ptr<CssEngine> e: 0; ptr<WlAtom> name: 0; : u32]
+		if e is 0 return 0;
+		ptr<CssBucket> b: (BucketFor: e name K_CLASS false);
+		if b is 0 return 0;
+	[end: b.n]
 
 	# whether a compound has :root in it (only the document's root element can match it)
 	[Rooted: ptr<CssCompound> right: 0; : bln]
@@ -1175,12 +1196,179 @@ phi.CssCascade:Library
 			if for_it and x.cq is not 0
 				for_it is (Holds: node x.cq);
 			;;
+			if for_it and anc_ok and c.right.left is not 0
+				# (an ancestor it needs isn't there: not worth walking up to look)
+				if (AncMayMatch: c) is false
+					for_it is false;
+					if anc_check
+						if (CssSel.MatchFrom: c.right node)
+							anc_wrong++;
+						;;
+					;;
+				;;
+			;;
 			if for_it and (CssSel.MatchFrom: c.right node)
 				call AddHit: x.decls c.spec x.order rank c.pseudo;
 			;;
 			x is x.next;
 		;;
 		CssSel.in_shadow is false;
+	[end]
+
+	# ---- the ancestor filter
+
+	# A rule whose element must have an ancestor with some id, class or tag (.box > :first-child,
+	# .menu *) was tried for every element by walking up all its ancestors, to find none, for most:
+	# YouTube's sheets have 76 such rules that nothing can look up, 118 tries an element, at a
+	# depth of 30. As Blink's SelectorFilter does, the ancestors of the element being styled are
+	# kept in a counting filter (two counters of 4,096 a name, by its atom's hash): their tags, ids
+	# and classes. A rule's own (CssComplex.anc: up to four, from the compounds its element's
+	# ancestors must match, left of a descendant or child combinator) that the filter hasn't got
+	# can't match, and isn't tried. The filter follows the elements in the order they're styled:
+	# going down one, or back up, takes or gives back an element's names; anything else builds it
+	# again from the element's ancestors. It's emptied as each pass begins (Update), and off in
+	# quirks mode (classes there are any case). anc_check: every rule it turns away is tried all
+	# the same, and one that matches counted in anc_wrong (the tests do).
+	u16 anc_counts[4096];
+	ptr<DomNode> anc_chain[256];
+	int anc_n: 0;
+	bln anc_ok: false;          # the filter holds the ancestors of the element being styled
+	bln anc_check: false;
+	u32 anc_wrong: 0;
+
+	[AncReset]
+		if anc_n > 0
+			call Mem.Fill: addr anc_counts as ptr<u8> 0 (4096 * 2) as u32;
+		;;
+		anc_n is 0;
+		anc_ok is false;
+	[end]
+
+	# the filter made to hold node's ancestors, as CssSel.Up goes
+	[AncFor: ptr<DomNode> node: 0; ptr<CssEngine> e: 0;]
+		anc_ok is false;
+		if e.doc.quirks return;
+		ptr<DomNode> p: (CssSel.Up: node);
+		if p is 0
+			call AncPopTo: 0;
+			anc_ok is (anc_n is 0);
+			return;
+		;;
+		if anc_n > 0 and anc_chain:(anc_n - 1) is p
+			anc_ok is true;
+			return;
+		;;
+		ptr<DomNode> pp: (CssSel.Up: p);
+		if (anc_n > 0 and anc_chain:(anc_n - 1) is pp) or (anc_n is 0 and pp is 0)
+			anc_ok is (AncPush: p);
+			return;
+		;;
+		call AncPopTo: p;
+		if anc_n > 0
+			anc_ok is true;
+			return;
+		;;
+		# (somewhere else in the tree: all its ancestors, from the top)
+		int depth: 0;
+		ptr<DomNode> q: p;
+		while q is not 0 and depth < 256
+			depth++;
+			q is (CssSel.Up: q);
+		;;
+		if q is not 0 return;
+		while int k: depth - 1; k >= 0; k--;
+			q is p;
+			while int j: 0; j < k; j++;
+				q is (CssSel.Up: q);
+			;;
+			if not (AncPush: q) return;
+		;;
+		anc_ok is true;
+	[end]
+
+	# back to where the top is to_ (to empty, if it isn't in it)
+	[AncPopTo: ptr<DomNode> to_: 0;]
+		while anc_n > 0 and anc_chain:(anc_n - 1) is not to_
+			anc_n--;
+			call AncNames: anc_chain:anc_n 0;
+		;;
+	[end]
+
+	[AncPush: ptr<DomNode> n: 0; : bln]
+		if anc_n >= 256 return false;
+		anc_chain:anc_n is n;
+		anc_n++;
+		call AncNames: n 1;
+	[end: true]
+
+	# an element's tag, id and classes into the filter (up 1) or out of it (up 0)
+	[AncNames: ptr<DomNode> n: 0; int up: 0;]
+		ptr<WlAtom> tag: n.tag;
+		if tag is not 0
+			call AncCount: tag.hash up;
+			if n.ns is not DomNs.HTML
+				# (a selector's tags are lowercase: an SVG element's, as written)
+				ptr<WlAtom> lower: (WlAtoms.GetLower: tag.text tag.len);
+				call AncCount: lower.hash up;
+			;;
+		;;
+		if n.id_atom is not 0
+			call AncCount: n.id_atom.hash up;
+		;;
+		ptr<ptr<WlAtom>> classes: n.classes;
+		while u32 i: 0; i < n.class_count; i++;
+			ptr<WlAtom> a: classes:i;
+			call AncCount: a.hash up;
+		;;
+	[end]
+
+	[AncCount: u32 h: 0; int up: 0;]
+		u32 i: h & 4095;
+		u32 j: (h >> 12) & 4095;
+		if up is 1
+			anc_counts:i is (anc_counts:i + 1) as u16;
+			anc_counts:j is (anc_counts:j + 1) as u16;
+		;;
+		else
+			anc_counts:i is (anc_counts:i - 1) as u16;
+			anc_counts:j is (anc_counts:j - 1) as u16;
+		;;
+	[end]
+
+	# whether c might match as far as its element's ancestors go
+	[AncMayMatch: ptr<CssComplex> c: 0; : bln]
+		if c.anc_ready is 0
+			call AncNeeds: c;
+		;;
+		while u32 k: 0; k < c.anc_n; k++;
+			u32 h: c.anc:k;
+			if anc_counts:(h & 4095) is 0 or anc_counts:((h >> 12) & 4095) is 0 return false;
+		;;
+	[end: true]
+
+	# c.anc: the names its element's ancestors must have, up to four. Left of a descendant or child
+	# combinator is an ancestor; left of a sibling combinator, a sibling (whose own ancestors are
+	# the element's, so what's left of it still counts); ::part() goes another way, and ends it.
+	[AncNeeds: ptr<CssComplex> c: 0;]
+		c.anc_ready is 1;
+		c.anc_n is 0;
+		ptr<CssCompound> k: c.right;
+		while k is not 0 and k.left is not 0 and c.anc_n < 4
+			u32 comb: k.comb;
+			if comb is CssSel.C_PART return;
+			ptr<CssCompound> l: k.left;
+			if comb is CssSel.C_DESCENDANT or comb is CssSel.C_CHILD
+				ptr<CssSimple> s: l.first;
+				while s is not 0 and c.anc_n < 4
+					if (s.kind is CssSel.S_ID or s.kind is CssSel.S_CLASS or s.kind is CssSel.S_TAG) and s.a is not 0
+						c.anc:(c.anc_n) is s.a.hash;
+						c.anc_n++;
+					;;
+					s is s.next;
+				;;
+			;;
+			k is l;
+		;;
 	[end]
 
 	# Whether an @container rule (and any it's inside) holds for an element: its nearest ancestor
@@ -1315,6 +1503,7 @@ phi.CssCascade:Library
 	[Collect: ptr<CssEngine> e: 0; ptr<DomNode> node: 0;]
 		hit_n is 0;
 		trying++;
+		call AncFor: node e;
 		cur_tree is (TreeOf: node);
 		cur_engine is e;
 		if node.id_atom is not 0
@@ -1518,6 +1707,7 @@ phi.CssCascade:Library
 
 	[Update: ptr<CssEngine> e: 0;]
 		ptr<DomDocument> doc: e.doc;
+		call AncReset;
 		e.restyled is 0;
 		e.changed is 0;
 		if a_style is 0
