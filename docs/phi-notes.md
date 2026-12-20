@@ -684,3 +684,27 @@ phi.F2u:Program
 too big for the type; a line there (or an error, as for a whole number that changes on its way
 into a type) would have saved the search. Other code that turns floats of 2^63 or more into `u64`
 has the same trap.
+
+## Writing medialib's VP9 decoder (2026-12-19, phi 1.2.1)
+
+No compiler bugs, and generic methods carried the inverse transforms well: `vp9dct.phi`'s seven are
+written once (`[Idct32<T>: ptr<T> v: 0;]`) and made for `int` (8 bits), `i64` (10 and 12) and
+`vec<int>` (four columns or rows at once) by the call. What cost time:
+
+- **A statement can't start with `(`,** so `(d + r * s):c is v;` (C's `dst[r * stride + c] = v`
+  through a pointer moved first) is refused; and **an index isn't taken of a parenthesized pointer
+  that isn't a call**, `x is (q - st):0;` ("expected a value but found ':'"). Index the pointer
+  itself instead, by bytes for a `ptr<u8>`: `d:(r * s + c) is v;`, `x is q:(0 - st);`. A pointer of
+  another type through `as` needs a variable first (`ptr<vec<u8>> p: (s + c) as ptr<vec<u8>>; v is
+  p:0;`).
+- **A vec's methods are called on a name, not on an expression:** `((p1 - p0).Abs)` and `(x.Abs.Greater:
+  lim)` don't parse; a variable for each step (`vec<i16> d: p1 - p0; d is (d.Abs);`) does, and so
+  does a small method returning one.
+- **A method's answer can't be declared `u8`** (`[Avg2: int a: 0; int b: 0; : u8]` is refused: "say
+  int or u32"), though an `[end: x as u8]` without the declaration does give a `u8`.
+- `end`, `above`, `below`, `out`, `ref`, `var` and `debug` are reserved, all natural names in a video
+  decoder (a reader's end, the block above, a reference); the messages say so and suggest others.
+- A vec of `i16` sums an 8-tap filter's products in 16 bits, which a sharp filter's can pass (to
+  41,820). What saves it is VP9's: the two centre taps are never negative and every other's part is
+  small, so adding those last with `AddSat` gives a sum that's either right or past what a sample
+  holds anyway (libvpx's SSSE3 filters rely on the same).

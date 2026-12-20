@@ -1,0 +1,270 @@
+# medialib's VP9, every day: each test stream decoded through MdMedia and MdVideo, every picture
+# against ffmpeg's VP9 decoder's, which libvpx's agrees with on each (tests/media/vp9/*.vp9.crcs, by
+# tools/media/make_vp9_test.py): a CRC-32 of the picture's Y plane and one of its U and V planes.
+# VP9's decoding is exact, so every picture must be the reference's.
+#   intra          key frames only (192x112): every intra mode, transform size and type
+#   inter          inter frames, hidden alternate references in superframes, compound prediction (320x180)
+#   odd            343x197: blocks over the frame's edges
+#   lossless       the Walsh-Hadamard transform (160x96)
+#   tiles          2 tile columns and 2 tile rows (640x368)
+#   seg, varaq     segmentation: maps updated and predicted, quantizers by segment
+#   errres         error resilient frames; parallel: frame parallel mode, loop filter sharpness 5
+#   hbd, hbd12     profile 2: 10 and 12 bits
+#   resize_a, _b   libvpx's test vectors of reference scaling (320x180 to 160x90 and to 240x135)
+#   intra_only     libvpx's test vector of intra-only frames
+#   show_existing  libvpx's test vector of frames shown again
+#   lf_deltas ...  more of libvpx's test vectors: the loop filter's deltas changed from frame to frame,
+#                  the bilinear filter, quantizer deltas, segmentation on key frames, skipped segments, a
+#                  change of size and tile columns on an inter frame, 4x4 tiles at 1080p, 8x8, 10x66 and
+#                  130x132 pictures, and libvpx's 10- and 12-bit vectors
+#   in_mp4         VP9 in MP4 (vp09), and the same fragmented, as a Media Source gets it (in_mp4.video.mp4),
+#                  and its packets in IVF and AVI
+# Then a seek: decoding started again from a key frame part way through (intra) must give the pictures
+# the whole stream had from there; and the same streams on the program's threads (a pool of three
+# more, as a player gives them), whose pictures must be the same.
+use medialib;
+use data.crc32;
+use user.wholefile;
+use user.threads;
+
+phi.TestVp9:Library
+{
+	[SuiteMain]
+		call MediaLib.Start;
+		str names: 'intra' 'inter' 'odd' 'lossless' 'tiles' 'seg' 'varaq' 'errres' 'parallel' 'hbd' 'hbd12' 'resize_a' 'resize_b' 'intra_only' 'show_existing'
+			'lf_deltas' 'bilinear' 'deltaq' 'segkey' 'skip' 'resize_tiles' 'tile_4x4' 'size_8x8' 'size_10x66' 'size_130x132' 'vec10' 'vec12';
+		while int i: 0; i < names.len; i++;
+			call Stream: names:i 0 false;
+		;;
+		call File: 'in_mp4' 'in_mp4.mp4';
+		call File: 'in_mp4' 'in_mp4.video.mp4';
+		call File: 'in_mp4' 'in_mp4.ivf';
+		call File: 'in_mp4' 'in_mp4.avi';
+		call Stream: 'intra' 2 false;
+		call StartPool;
+		call Stream: 'tiles' 0 true;
+		call Stream: 'inter' 0 true;
+		call Stream: 'resize_b' 0 true;
+		call StopPool;
+	[end]
+
+	[Load: str path: ''; ptr<int> len: 0; : ptr<u8>]
+		int size: (WholeFile.Size: path);
+		if size <= 0
+			log 'no ' path '\n';
+			return 0;
+		;;
+		ptr<u8> all: new u8[size + 1];
+		int got: (OS.ReadFile: path all size);
+		all:got is 0;
+		len:0 is got;
+	[end: all]
+
+	# a stream's pictures from packet `from` (a key frame) on, each against the reference's (which are the
+	# whole stream's: those before the first decoded are passed over)
+	[Stream: str name: ''; int from: 0; bln threaded: false;]
+		call Play: name (name '.webm') from threaded;
+	[end]
+
+	[File: str name: ''; str file: '';]
+		call Play: name file 0 false;
+	[end]
+
+	[Play: str name: ''; str file: ''; int from: 0; bln threaded: false;]
+		int n: 0;
+		int rn: 0;
+		ptr<u8> bytes: (Load: ('tests/media/vp9/' file) addr n);
+		ptr<u8> refs: (Load: ('tests/media/vp9/' name '.vp9.crcs') addr rn);
+		if bytes is 0 or refs is 0 return;
+		# (a fragmented MP4 is appended to a source, as a Media Source is)
+		ptr<MdMedia> m: (MdSource.OpenFile: bytes n as u32);
+		if m is 0
+			log name ': ' MdMedia.error '\n';
+			return;
+		;;
+		ptr<MdVideo> v: (MdVideo.Open: m);
+		if v is 0
+			log name ': ' MdMedia.error '\n';
+			call MdMedia.Close: m;
+			return;
+		;;
+		if threaded
+			v.vp9.run_jobs is addr RunJobs;
+		;;
+		# (the pictures before `from`'s are those of the packets before it that are shown: a superframe
+		# shows one, and a packet of a hidden frame alone none, so they're counted by decoding them)
+		int skip: 0;
+		if from > 0
+			while u32 k: 0; k < from as u32 and k < m.vcount; k++;
+				ptr<MdPacket> p: m.vpackets + k * sizeof MdPacket;
+				int r: (v.Decode: p);
+				while (v.Peek)
+					bln took: (v.Take);
+					skip++;
+				;;
+			;;
+			call v.Reset;
+		;;
+		int pic: 0;
+		int good: 0;
+		int at_ref: 0;
+		while int s: 0; s < skip; s++;
+			str none: '';
+			at_ref is (Line: refs at_ref none);
+			pic++;
+		;;
+		int first: pic;
+		while u32 k: from as u32; k < m.vcount; k++;
+			ptr<MdPacket> p: m.vpackets + k * sizeof MdPacket;
+			if (v.Decode: p) < 0
+				log name ': packet ' k ': ' v.error '\n';
+				break;
+			;;
+			while (v.Peek)
+				bln took: (v.Take);
+				int bps: 1;
+				if v.bit_depth > 8
+					bps is 2;
+				;;
+				u32 cy: 0;
+				while int y: 0; y < v.h; y++;
+					call cy is Crc32.Add: cy v.out_y + y * v.ys (v.w * bps) as u32;
+				;;
+				u32 cuv: 0;
+				int cw: (v.w + 1) >> 1;
+				int ch: (v.h + 1) >> 1;
+				while int y: 0; y < ch; y++;
+					call cuv is Crc32.Add: cuv v.out_u + y * v.uvs (cw * bps) as u32;
+				;;
+				while int y: 0; y < ch; y++;
+					call cuv is Crc32.Add: cuv v.out_v + y * v.uvs (cw * bps) as u32;
+				;;
+				str want: '';
+				at_ref is (Line: refs at_ref want);
+				str got: '';
+				got is 'frame ' pic ' crc ' cy '/' cuv;
+				if got is want
+					good++;
+				;;
+				elif good is pic - first
+					log name ': ' got ', the reference: ' want '\n';
+				;;
+				pic++;
+			;;
+		;;
+		str how: '';
+		if file is not (name '.webm')
+			how is ', ' file;
+		;;
+		if from > 0
+			how is ', from packet ' from;
+		;;
+		if threaded
+			how++ ', on threads';
+		;;
+		log name ' (' m.width 'x' m.height how '): ' good ' of ' pic - first ' pictures as ffmpeg and libvpx make them\n';
+		call MdVideo.Free: v;
+		call MdMedia.Close: m;
+		free bytes;
+		free refs;
+	[end]
+
+	[Line: ptr<u8> t: 0; int pos: 0; str line; : int]
+		line is '';
+		while t:pos is not 0 and t:pos is not '\n'
+			line++ t:pos as chr;
+			pos++;
+		;;
+		if t:pos is '\n'
+			pos++;
+		;;
+	[end: pos]
+
+	# ---------------------------------------------------------------- the program's threads (a pool, as a player's)
+
+	lock jobs_lock;
+	ptr<u8> job_ctx: 0;
+	int job_total: 0;
+	int job_next: 0;
+	int job_done: 0;
+	volatile bln stopping: false;
+	int pool[3];
+
+	[StartPool]
+		stopping is false;
+		while int i: 0; i < 3; i++;
+			pool:i is (Threads.Start: addr PoolThread i StackSize.HUGE);
+		;;
+	[end]
+
+	# (the threads end, so that the tests after this one have the program to themselves)
+	[StopPool]
+		stopping is true;
+		while int i: 0; i < 3; i++;
+			if pool:i >= 0
+				call Threads.Wait: pool:i;
+			;;
+		;;
+	[end]
+
+	[RunJobs: ptr<u8> ctx: 0; int n: 0;]
+		locked jobs_lock
+			job_ctx is ctx;
+			job_next is 0;
+			job_done is 0;
+			job_total is n;
+		;;
+		while true
+			int i: -1;
+			locked jobs_lock
+				if job_next < job_total
+					i is job_next;
+					job_next++;
+				;;
+			;;
+			if i < 0
+				break;
+			;;
+			call MdVp9Dec.Job: ctx i;
+			locked jobs_lock
+				job_done++;
+			;;
+		;;
+		while true
+			bln all: false;
+			locked jobs_lock
+				all is job_done >= job_total;
+			;;
+			if all
+				break;
+			;;
+			call OS.Yield;
+		;;
+		locked jobs_lock
+			job_total is 0;
+		;;
+	[end]
+
+	[PoolThread: int id: 0;]
+		while true
+			int i: -1;
+			ptr<u8> ctx: 0;
+			locked jobs_lock
+				if job_next < job_total
+					i is job_next;
+					job_next++;
+					ctx is job_ctx;
+				;;
+			;;
+			if i < 0
+				if stopping return;
+				call OS.Sleep: 1;
+				continue;
+			;;
+			call MdVp9Dec.Job: ctx i;
+			locked jobs_lock
+				job_done++;
+			;;
+		;;
+	[end]
+}

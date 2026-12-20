@@ -1,0 +1,225 @@
+# Decodes a file's VP9 video and checks each picture against a .crcs file (tools/media/make_vp9_test.py),
+# saying the first that differs and how many are right. For working on MdVp9: build it beside a copy of
+# medialib's source (medialib.phi and medialib/), as a 64-bit Linux program, and run it:
+#   NASMENV=-O1 phi build vp9check.phi --target linux64 -o out
+#   out/vp9check FILE CRCS [THREADS]          (CRCS 'none': no checking, for timing the decoder alone)
+# With THREADS, the decoder's tiles (and other work it can split) run on that many threads more.
+use medialib;
+use medialib.vp9vec;
+use data.crc32;
+use user.threads;
+
+phi.Vp9Check:Program
+{
+	str args: '';
+	args is (OS.Arguments);
+	str file: '';
+	str crcs_path: '';
+	int sp: 0;
+	while args:sp is not 0 and args:sp is not ' '
+		sp++;
+	;;
+	while int i: 0; i < sp; i++;
+		file++ args:i as chr;
+	;;
+	ptr<u8> rest: args;
+	int sp2: sp + 1;
+	while rest:sp2 is not 0 and rest:sp2 is not ' '
+		crcs_path++ rest:sp2 as chr;
+		sp2++;
+	;;
+	int threads: 0;
+	if rest:sp2 is ' '
+		sp2++;
+		while rest:sp2 >= '0' and rest:sp2 <= '9'
+			threads is threads * 10 + (rest:sp2 - '0');
+			sp2++;
+		;;
+	;;
+	ptr<u8> bytes: (Load: file);
+	int file_len: loaded;
+	bln check: not (crcs_path is 'none');
+	ptr<u8> refs: 0;
+	if check
+		refs is (Load: crcs_path);
+	;;
+	call MediaLib.Start;
+	if not (args has 'scalar')
+		call MdVp9Vec.Use;
+	;;
+	ptr<MdMedia> m: (MdMedia.Open: bytes file_len as u32);
+	if m is 0
+		log 'open: ' MdMedia.error '\n';
+		exit 1;
+	;;
+	ptr<MdVideo> v: (MdVideo.Open: m);
+	if v is 0
+		log 'video: ' MdMedia.error '\n';
+		exit 1;
+	;;
+	log m.width 'x' m.height ', ' m.vcount ' packets\n';
+	if threads > 0 and v.vp9 is not 0
+		while int i: 0; i < threads; i++;
+			int th: (Threads.Start: addr PoolThread i StackSize.HUGE);
+		;;
+		v.vp9.run_jobs is addr RunJobs;
+		log threads ' more threads\n';
+	;;
+	int pic: 0;
+	int good: 0;
+	int ref_at: 0;
+	int t0: (OS.GetTicks);
+	while u32 k: 0; k < m.vcount; k++;
+		ptr<MdPacket> p: m.vpackets + k * sizeof MdPacket;
+		int r: (v.Decode: p);
+		if r < 0
+			log 'packet ' k ': ' MdMedia.error '\n';
+			break;
+		;;
+		while (v.Peek)
+			bln took: (v.Take);
+			if not check
+				pic++;
+				good++;
+				continue;
+			;;
+			# (more than 8 bits: each sample's two bytes, as make_vp9_test.py has them)
+			int bps: 1;
+			if v.bit_depth > 8
+				bps is 2;
+			;;
+			u32 cy: 0;
+			while int y: 0; y < v.h; y++;
+				call cy is Crc32.Add: cy v.out_y + y * v.ys (v.w * bps) as u32;
+			;;
+			u32 cuv: 0;
+			int cw: (v.w + 1) >> 1;
+			int ch: (v.h + 1) >> 1;
+			while int y: 0; y < ch; y++;
+				call cuv is Crc32.Add: cuv v.out_u + y * v.uvs (cw * bps) as u32;
+			;;
+			while int y: 0; y < ch; y++;
+				call cuv is Crc32.Add: cuv v.out_v + y * v.uvs (cw * bps) as u32;
+			;;
+			str want: '';
+			ref_at is (NextLine: refs ref_at want);
+			str got: '';
+			got is 'frame ' pic ' crc ' cy '/' cuv;
+			if got is want
+				good++;
+			;;
+			elif good is pic
+				log 'first difference: ' got ', reference: ' want ' (' v.w 'x' v.h ')\n';
+			;;
+			pic++;
+		;;
+	;;
+	log good ' of ' pic ' pictures as the reference makes them, in ' (OS.GetTicks) - t0 ' ms\n';
+	exit 0;
+
+	# ---------------------------------------------------------------- the decoder's jobs, on threads
+
+	lock jobs_lock;
+	ptr<u8> job_ctx: 0;
+	int job_total: 0;
+	int job_next: 0;
+	int job_done: 0;
+
+	# the decoder's run_jobs: MdVp9Dec.Job: ctx i for every i below n, on the pool's threads and this one
+	[RunJobs: ptr<u8> ctx: 0; int n: 0;]
+		locked jobs_lock
+			job_ctx is ctx;
+			job_next is 0;
+			job_done is 0;
+			job_total is n;
+		;;
+		while true
+			int i: (TakeJob);
+			if i < 0
+				break;
+			;;
+			call MdVp9Dec.Job: ctx i;
+			locked jobs_lock
+				job_done++;
+			;;
+		;;
+		while true
+			bln all: false;
+			locked jobs_lock
+				all is job_done >= job_total;
+			;;
+			if all
+				break;
+			;;
+			call OS.Yield;
+		;;
+		locked jobs_lock
+			job_total is 0;
+		;;
+	[end]
+
+	[TakeJob: : int]
+		int i: -1;
+		locked jobs_lock
+			if job_next < job_total
+				i is job_next;
+				job_next++;
+			;;
+		;;
+	[end: i]
+
+	[PoolThread: int id: 0;]
+		int idle: 0;
+		while true
+			int i: -1;
+			ptr<u8> ctx: 0;
+			locked jobs_lock
+				if job_next < job_total
+					i is job_next;
+					job_next++;
+					ctx is job_ctx;
+				;;
+			;;
+			if i < 0
+				# (a frame's jobs come in quick succession: the thread waits awake for a while first)
+				idle++;
+				if idle < 2000
+					call OS.Yield;
+				;;
+				else
+					call OS.Sleep: 1;
+				;;
+				continue;
+			;;
+			idle is 0;
+			call MdVp9Dec.Job: ctx i;
+			locked jobs_lock
+				job_done++;
+			;;
+		;;
+	[end]
+
+	int loaded: 0;
+
+	[Load: ptr<u8> path: 0; : ptr<u8>]
+		i64 size: (OS.FileSize: path);
+		if size < 0
+			log 'no file: ' path '\n';
+			exit 1;
+		;;
+		ptr<u8> b: new u8[size as int + 1];
+		loaded is (OS.ReadFile: path b size as int);
+		b:loaded is 0;
+	[end: b]
+
+	[NextLine: ptr<u8> t: 0; int at_: 0; str line; : int]
+		line is '';
+		while t:at_ is not 0 and t:at_ is not '\n'
+			line++ t:at_ as chr;
+			at_++;
+		;;
+		if t:at_ is '\n'
+			at_++;
+		;;
+	[end: at_]
+}

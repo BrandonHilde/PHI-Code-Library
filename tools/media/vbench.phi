@@ -5,7 +5,11 @@
 #
 #   (in a folder with this file and links to libs/media/medialib.phi and libs/media/medialib)
 #   phi build vbench.phi --target linux64
-#   build/vbench/vbench FILE.mp4 [FRAMES]            (on one thread, with the quicker loops of the ...vec.phi files)
+#   build/vbench/vbench FILE.mp4 [FRAMES [THREADS]]  (with the quicker loops of the ...vec.phi files)
+#
+# On one thread, or with THREADS more given to the decoder (a pool, as a player's: tiles, rows and filters
+# at once, as each codec splits its work; THREADS 3 is four in all), for AV1, VP9, H.264 and HEVC. FRAMES
+# 0 is every picture.
 #
 # FILE is anything medialib opens: an MP4 (fragmented too: a record of PHI OS's browser,
 # LASTVID/V1/B3.MP4) or a WebM. Time a change against the build before it turn about, and take
@@ -14,7 +18,9 @@ use medialib;
 use medialib.av1vec;
 use medialib.h264vec;
 use medialib.hevcvec;
+use medialib.vp9vec;
 use memory.program_heap;
+use user.threads;
 use user.stopwatch;
 use user.text;
 use data.crc32;
@@ -31,6 +37,7 @@ phi.VBench:Program
 	call MdAv1Vec.Use;
 	call MdH264Vec.Use;
 	call MdHevcVec.Use;
+	call MdVp9Vec.Use;
 	call Args;
 	int size: (OS.FileSize: path) as int;
 	if size <= 0
@@ -48,6 +55,27 @@ phi.VBench:Program
 	if v is 0
 		log 'no decoder: ' MdMedia.error '\n';
 		exit 1;
+	;;
+	if threads > 0
+		if v.av1 is not 0
+			v.av1.run_jobs is addr RunJobs;
+			job_fn is addr MdAv1Dec.Job;
+		;;
+		elif v.vp9 is not 0
+			v.vp9.run_jobs is addr RunJobs;
+			job_fn is addr MdVp9Dec.Job;
+		;;
+		elif v.h264 is not 0
+			v.h264.run_jobs is addr RunJobs;
+			job_fn is addr MdH264.Job;
+		;;
+		elif v.hevc is not 0
+			v.hevc.run_jobs is addr RunJobs;
+			job_fn is addr MdHevcDec.Job;
+		;;
+		while int i: 0; i < threads; i++;
+			int th: (Threads.Start: addr PoolThread i StackSize.HUGE);
+		;;
 	;;
 	ptr<u32> pixels: 0;
 	int room: 0;
@@ -104,6 +132,9 @@ phi.VBench:Program
 	;;
 	int dms: (decoding.Milliseconds);
 	int tms: (turning.Milliseconds);
+	if threads > 0
+		log (threads + 1) ' threads: ';
+	;;
 	log v.w 'x' v.h ': ' shown ' pictures; decoding ' dms ' ms (' dms * 1000 / shown ' us each, ' shown * 1000 / (dms + 1) ' a second); to RGB ' tms ' ms (' tms * 1000 / shown ' us each); yuv ' crc ' rgb ' rgb '\n';
 	exit 0;
 
@@ -120,6 +151,92 @@ phi.VBench:Program
 		while a:i >= '0' and a:i <= '9'
 			most is most * 10 + (a:i - '0');
 			i++;
+		;;
+		while a:i is ' '
+			i++;
+		;;
+		while a:i >= '0' and a:i <= '9'
+			threads is threads * 10 + (a:i - '0');
+			i++;
+		;;
+	[end]
+
+	# ---------------------------------------------------------------- the decoder's jobs, on threads (as av1check.phi's)
+
+	int threads: 0;
+	method<ptr<u8> int> job_fn;
+	lock jobs_lock;
+	ptr<u8> job_ctx: 0;
+	int job_total: 0;
+	int job_next: 0;
+	int job_done: 0;
+
+	[RunJobs: ptr<u8> ctx: 0; int n: 0;]
+		locked jobs_lock
+			job_ctx is ctx;
+			job_next is 0;
+			job_done is 0;
+			job_total is n;
+		;;
+		while true
+			int i: -1;
+			locked jobs_lock
+				if job_next < job_total
+					i is job_next;
+					job_next++;
+				;;
+			;;
+			if i < 0
+				break;
+			;;
+			call job_fn: ctx i;
+			locked jobs_lock
+				job_done++;
+			;;
+		;;
+		while true
+			bln all: false;
+			locked jobs_lock
+				all is job_done >= job_total;
+			;;
+			if all
+				break;
+			;;
+			call OS.Yield;
+		;;
+		locked jobs_lock
+			job_total is 0;
+		;;
+	[end]
+
+	[PoolThread: int id: 0;]
+		int idle: 0;
+		while true
+			int i: -1;
+			ptr<u8> ctx: 0;
+			locked jobs_lock
+				if job_next < job_total
+					i is job_next;
+					job_next++;
+					ctx is job_ctx;
+				;;
+			;;
+			if i < 0
+				# (a frame's jobs come in quick succession: the thread waits awake for a while first)
+				idle++;
+				if idle < 2000
+					call OS.Yield;
+				;;
+				else
+					call OS.Sleep: 1;
+				;;
+				continue;
+			;;
+			idle is 0;
+			call job_fn: ctx i;
+			locked jobs_lock
+				job_done++;
+			;;
 		;;
 	[end]
 }
