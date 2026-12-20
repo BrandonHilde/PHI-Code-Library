@@ -43,6 +43,7 @@ call MdMedia.Close: m;
 | WebM (Matroska) | VP8 video | libvpx, through Brave's WebCodecs, `tools/media/vp8_reference.py` | MDN's `flower.webm` (960x540, 150 frames): every frame's Y, U and V the same to the bit |
 | MP4 | H.264 video (High profile and below: 8-bit 4:2:0 frames, CABAC and CAVLC, I, P and B with B pyramids, direct prediction spatial and temporal, weighted prediction explicit and implicit, 8x8 transforms, scaling matrices, long-term references) | Brave's WebCodecs, `tools/media/h264_reference.py` | MDN's `flower.mp4` (960x540, 150 frames, High 3.1, 8 references): every frame's Y, U and V the same to the bit, in the order shown (2026-11-23) |
 | WebM, MP4 | AV1 video (Main profile: 8- and 10-bit 4:2:0 and monochrome; every tool of the specification's decoding process: all intra modes with palettes, filter intra and chroma from luma; every transform; inter frames with compound, wedge and difference masks, inter-intra, OBMC, warped and global motion, scaled references, reference motion vectors; segmentation; deblocking, CDEF, loop restoration and superres; film grain; tiles; 64x64 and 128x128 superblocks) | dav1d (VideoLAN's), through ffmpeg, `tools/media/av1_reference.py`, which can check libaom (AOM's own) agrees | Streams made by libaom, SVT-AV1 and rav1e from `flower.mp4` (2026-12-14): every picture the same to the bit (`test_av1`'s eleven, and six of 30 to 60 pictures while developing); film grain streams from libaom and SVT-AV1 and libaom's 16 grain test vectors, every picture dav1d's (and libaom's); 10-bit streams from libaom (inter, screen content, monochrome, warped motion and tiles, film grain and its 16 grain test vectors), SVT-AV1 (superres, scaled references) and rav1e, every picture dav1d's; a 3840x2160 YouTube stream (23.976 frames a second, 32 tiles), 79 pictures at two places in it, every one dav1d's |
+| WebM, MP4 | VP9 video (profiles 0 and 2: 8, 10 and 12 bits, 4:2:0; every tool of the decoding process: every intra mode, transform size and type, lossless; inter frames with compound prediction, every interpolation filter and scaled references; segmentation; the loop filter with its deltas and sharpness; probabilities updated and adapted; tiles; intra-only frames, frames shown again, superframes) | ffmpeg's VP9 decoder and libvpx's (ffmpeg's `-c:v libvpx-vp9`), which agree on every picture, and libvpx's MD5s of its own test vectors: `tools/media/make_vp9_test.py`, `tools/media/vp9check.phi`, `tools/media/vp9_vectors.py` | libvpx's test vectors (2026-12-19): all 305 of profiles 0 and 2 in its list (`test/test_vectors.cc`), every picture libvpx's (on one thread and on four), the nine of profiles 1 and 3 refused by name; and 15 streams made here: eleven made by libvpx 1.16 from `flower.mp4` (key frames only; inter frames with hidden alternate references in superframes and compound prediction; 343x197; lossless; 2x2 tiles; two kinds of segmentation; error resilient; frame parallel with sharpness 5; 10 and 12 bits) and libvpx's test vectors of reference scaling (two), intra-only frames and frames shown again: every picture the same to the bit; and two 1080p streams of 150 pictures (2.2 and 13.6 Mbit/s, four tile columns), and 720p, every picture too |
 | WebM, Ogg | Vorbis | Brave's WebCodecs (`tools/media/audio_reference.py`) | Commons recordings: every sample within 1 (11025 and 22050 Hz mono; 44100 Hz stereo piano, 45 s: 80.6 dB) or 4 (48000 Hz stereo, 74 dB) |
 | MP4, M4A | AAC Low Complexity | Apple's decoder | Apple-encoded music (128 kbit/s stereo and 32 kbit/s mono): 79 and 81 dB, within 6 and 3, gapless (iTunes's iTunSMPB); a made clip of attacks and hiss (64 kbit/s, short windows, TNS): 76 dB, within 18 in one frame of attacks |
 | MP4, MOV, MKV, MPEG-TS, `.hevc` | HEVC (H.265) video: Main, Main 10, Main Still Picture and the range extensions to 12 bits, 4:0:0 to 4:4:4: every tool, tiles and wavefronts too | The standard's own conformance streams | All 147 of version 1 exactly, and 35 of the range extensions' 49: the others are of 16-bit samples, refused by name (`tools/media/hevc_check.py`) |
@@ -51,6 +52,10 @@ call MdMedia.Close: m;
 | MPEG TS and PS (VOB), MP4, QuickTime, Matroska, AVI, and streams by themselves (`.m2v`, `.m1v`) | MPEG-2 and MPEG-1 video: frame and field pictures, every kind of prediction, interlaced blocks, 4:2:0 and 4:2:2 (given out as 4:2:0) | ffmpeg's decoder, with its floating point inverse DCT (decoders may round theirs differently) | 21 made files and ten of ffmpeg's test clips (DVD, HDV, XDCAM, broadcasts in field pictures): every picture there, on time, the worst 57 dB from ffmpeg's. Frame dual prime is the one kind no clip had. 1920x1080 at 20 Mbit/s: about 74 pictures a second on one thread |
 | AAC (ADTS and LATM), MP4, Matroska, AVI, MPEG TS and PS | HE-AAC, versions 1 and 2 (SBR and parametric stereo, said in any of the ways a stream can say it), and AAC of up to 8 channels, mixed to two | ffmpeg's decoder, and through it the standard's test streams | The standard's SBR and PS streams: 69 to 79 dB; random streams of every grid, coupling and header (`tools/media/sbr_streams.py`): 71 to 73 dB for SBR and 51 to 69 with parametric stereo, whose blocks that go between 20 and 34 bands decoders each do in their own way; 3 to 8 channels: 85 dB |
 | Ogg, WebM, MP4 | Opus: SILK, CELT and hybrid, every bandwidth, frame length (2.5 to 60 ms) and packet code (0 to 3), mono and stereo, changes of mode (with their redundant CELT frames); channel mapping family 1 (up to 8 channels, several streams) mixed to two | libopus 1.5.2 (ffmpeg's `-c:a libopus`), `tools/media/make_opus_test.py` | Files made by libopus's encoder (2026-12-14): SILK (narrow, medium and wide band; 10 to 60 ms; mono and stereo; in-band FEC data; a stream switching between all of them) the same to the bit; hybrid 97 to 98 dB, within 1; CELT 80 to 83 dB, within 2 (libopus's float build is the reference: against its float output before rounding, 87 to 89 dB); streams changing between hybrid and CELT 84 and 88 dB; 5.1 mixed to two 79 dB; every length the reference's (pre-skip, and the end by Ogg's granule position, WebM's DiscardPadding or MP4's edit) |
+
+`test_vp9` checks every picture of the VP9 test streams (and a seek, and three on a pool of threads), and
+`test_vp9_fuzz` 40 damaged copies of them (`fuzz_vp9.phi`, whose longer runs went through 8,600 on the
+checking heap: none read past a block, none ended but in the decoder's own error).
 
 The everyday test (`test_media`) checks VP8 and H.264 to the bit, MP3's length and samples, and
 Vorbis and AAC against those references (`tests/media/*.ref.raw`); `test_opus` checks a file of
@@ -92,7 +97,8 @@ that and before motion was projected only when asked for. A 64-bit program gets 
 8-bit video, with `use medialib.av1vec;` and `call MdAv1Vec.Use;` (from source, as HEVC's below). A stream of one tile decodes on one thread but for its filters. PHI Media
 plays it in real time so, making each picture BGRA on the same threads (`ArgbRows`).
 
-Containers: MP4 and MOV, Matroska (WebM and `.mkv`), Ogg, AVI (and OpenDML's past 1 GB), MPEG's
+Containers: MP4 and MOV, Matroska (WebM and `.mkv`), Ogg, AVI (and OpenDML's past 1 GB), IVF (libvpx's and libaom's
+files of VP8, VP9 and AV1), MPEG's
 transport stream (`.ts`, `.m2ts`) and program stream (`.mpg`, `.vob`, MPEG-1's too), and files of one
 sound stream (MP3, MP2, FLAC, WAV, AAC in ADTS or LATM, AC-3) or one video stream (H.264, MPEG-1 and
 MPEG-2). The first video and the first sound track of codecs it
@@ -107,7 +113,20 @@ loops done eight samples at a time, with the same results: `use medialib.hevcvec
 a compiled medialib, which is for 32 bits too, hasn't it). 4K at 25 Mbit/s takes about 23 ms a picture so on a Core Ultra 9
 185H, and 1080p under 7. 4:2:2 and 4:4:4 video is given as 4:2:0 (`MdHevc.native` gives it as it's coded).
 
-Not yet: VP9; MPEG-4 Part 2 (DivX, Xvid); interlaced video shown as anything but whole frames; AV1's High and
+VP9 follows libvpx's decoder, which the VP9 Bitstream & Decoding Process Specification describes: a frame's
+headers and probability updates (`vp9.phi`), its tiles' blocks read and made (`vp9tile.phi`, `vp9recon.phi`, `vp9hbd.phi`
+above 8 bits) and the loop filter (`vp9loop.phi`), then the probabilities adapted to what the frame had. With the
+program's threads (`v.vp9.run_jobs`, as AV1's, with `MdVp9Dec.Job`), a frame's tile columns are decoded at once and the
+loop filter follows them a row of 64x64s at a time, each row once the one below it is decoded. A 64-bit program can have
+the busiest loops done 16, 8 or 4 at a time, with the same results: `use medialib.vp9vec;` and `call MdVp9Vec.Use;` (from
+source, as HEVC's above). On this M2 Mac (2026-12-19, `tools/media/vbench.phi`, other work on the machine too, best of
+three), 1080p at 2.2 Mbit/s (four tile columns) decodes at 69 pictures a second on one thread and 122 with three threads
+more, and 720p at 1.5 Mbit/s at 147 and 205; without `vp9vec.phi`, on one thread, 1080p is 44 and 720p 83. A 1080p
+stream of film grain at 13.6 Mbit/s, the hardest kind for VP9 (most of the time goes on its coefficients), decodes at 48
+on one thread (32 without `vp9vec.phi`) and 83 on four. So 1080p at 30 pictures a second is real time on one thread,
+with or without the quicker loops.
+
+Not yet: VP9's profiles 1 and 3 (4:4:4, 4:2:2 and 4:4:0: refused by name); MPEG-4 Part 2 (DivX, Xvid); interlaced video shown as anything but whole frames; AV1's High and
 Professional profiles (12 bits, 4:2:2 and 4:4:4) and its large scale tiles and spatial layers; H.264's interlacing (fields, MBAFF), 4:2:2, 4:4:4 and more than 8 bits,
 and Baseline's slice groups (FMO); AAC's other profiles (Main,
 LTP, LD, xHE-AAC), its coupling channels (left out of the sound) and its blocks of 960 samples;
@@ -138,17 +157,17 @@ file opens with `MdSource.OpenFile`.
 | `MediaLib.Start` | Call once, before anything else. `MediaLib.VERSION` is 1 |
 | `MdMedia.Open: data length` → | A `ptr<MdMedia>` for the file, or 0 with the reason in `MdMedia.error`. The bytes must stay as they are until `Close` |
 | `MdMedia.Close: m` | Lets it go |
-| `MdMedia` | `format` (`MdMedia.MP3`, `WAV`, `WEBM`, `OGG`, `MP4`), `duration_us` (-1 if it can't tell); sound: `has_audio`, `codec`, `rate`, `channels`; video: `has_video`, `vcodec` (`MdMedia.CODEC_VP8`), `width`, `height`, and its packets `vpackets` (`vcount` of `MdPacket`: `pos`, `size`, `us`, `flags` with `MdMedia.KEY` for a key frame) |
+| `MdMedia` | `format` (`MdMedia.MP3`, `WAV`, `WEBM`, `OGG`, `MP4`), `duration_us` (-1 if it can't tell); sound: `has_audio`, `codec`, `rate`, `channels`; video: `has_video`, `vcodec` (`MdMedia.CODEC_VP8`, `CODEC_VP9` ...), `width`, `height`, and its packets `vpackets` (`vcount` of `MdPacket`: `pos`, `size`, `us`, `flags` with `MdMedia.KEY` for a key frame) |
 | `m.ReadAudio` → | Decodes the next sound: frames (0 at the end) into `m.pcm`, 16-bit left and right, `m.frames` of them, from `m.audio_us` |
 | `m.SeekAudio: us` | The next `ReadAudio` starts at about that time |
 | `MdMedia.Decodes: codec` → | Whether medialib decodes a codec (a container's track of one it doesn't is passed over) |
 | `MdVp8.New` → / `MdVp8.Free: d` | A VP8 decoder, which keeps the frames a stream's next frames are made from |
 | `d.Decode: frame length` → | 1: a picture (`d.out_y`, `out_u`, `out_v`, rows `d.ys` and `d.uvs` apart, `d.w` by `d.h`); 0: a frame not to show; -1: `d.error` says why |
 | `d.ToArgb: pixels` | The picture as `0xAARRGGBB` (BT.601, as libwebp converts) |
-| `MdVideo.Open: m` → / `MdVideo.Free: v` | A decoder for `m`'s video, whatever its codec (VP8, H.264, AV1), or 0 (`MdMedia.error`) |
-| `v.Decode: packet` → | A packet of `m.vpackets`, in order: how many pictures are ready, or -1 (`v.error` says why: each decoder has its own, as `MdH264`'s, `MdHevc`'s, `MdAv1`'s, `MdVp8`'s and `MdMpeg2`'s do, so threads that each decode a video don't share one), or `MdVideo.AGAIN`: the packet's of another setup than the last (a Media Source that changed quality) and pictures of the one before are still to take; take them and give it again |
+| `MdVideo.Open: m` → / `MdVideo.Free: v` | A decoder for `m`'s video, whatever its codec (VP8, VP9, H.264, HEVC, AV1, MPEG-1 and MPEG-2), or 0 (`MdMedia.error`) |
+| `v.Decode: packet` → | A packet of `m.vpackets`, in order: how many pictures are ready, or -1 (`v.error` says why: each decoder has its own, as `MdH264`'s, `MdHevc`'s, `MdAv1`'s, `MdVp9`'s, `MdVp8`'s and `MdMpeg2`'s do, so threads that each decode a video don't share one), or `MdVideo.AGAIN`: the packet's of another setup than the last (a Media Source that changed quality) and pictures of the one before are still to take; take them and give it again |
 | `v.Setup: config n` → | Another setup (H.264's avcC, HEVC's hvcC, AV1's av1C) for the packets from now on, for a caller that has no `m.v_setups` (a decoder fed copies of packets on another thread): false while pictures of the one before are still to take |
-| `v.Peek` → / `v.Take` → | Whether a picture is ready (shown at `v.ahead_us`); taking it: `v.out_y`, `out_u`, `out_v`, rows `v.ys` and `v.uvs` apart, `v.w` by `v.h`, shown at `v.us`, good until the next `Decode`. Pictures come in the order they're shown. `v.bit_depth` is 8 (a byte a sample) or, for 10-bit AV1, 10: each sample a `u16`, and `ys` and `uvs` still count bytes |
+| `v.Peek` → / `v.Take` → | Whether a picture is ready (shown at `v.ahead_us`); taking it: `v.out_y`, `out_u`, `out_v`, rows `v.ys` and `v.uvs` apart, `v.w` by `v.h`, shown at `v.us`, good until the next `Decode`. Pictures come in the order they're shown. `v.bit_depth` is 8 (a byte a sample) or more (10-bit AV1; 10- and 12-bit VP9): each sample a `u16`, and `ys` and `uvs` still count bytes |
 | `v.Flush` / `v.Reset` | After the last packet (what the decoder holds back is ready) / before a seek (it goes on from a key frame; a stream that stopped at a packet it couldn't decode starts again too) |
 | `v.ToArgb: pixels` | The picture taken as `0xAARRGGBB`, by the stream's colours (BT.709 or BT.601, video or full range) |
 | `v.ArgbReady` / `v.ArgbRows: pixels row0 row1` | `ToArgb` in parts, for a big picture made BGRA on several threads: `ArgbReady` once, then `ArgbRows` for any band of rows, at once on any threads (each writes only its rows). Not for VP8 |
@@ -169,6 +188,8 @@ file opens with `MdSource.OpenFile`.
 | `MdAv1Dec.Configure: d av1c length` → / `MdAv1Dec.Decode: d sample length us` → | Its setup (an av1C's, from MP4 or WebM: the sequence header), then a temporal unit's OBUs: the pictures ready, or -1 (`d.error`) |
 | `MdAv1Dec.Take: d` → / `MdAv1Dec.Reset: d` | The next picture shown: `d.out_y`, `out_u`, `out_v`, rows `d.ys` and `d.uvs` bytes apart, `d.w` by `d.h`, at `d.out_us`, of `d.out_bit_depth` bits (above 8, `u16` samples) (good until the next `Take` or `Decode`) / before a seek (decoding goes on from a key frame) |
 | `d.run_jobs` | The program's threads, if it gives them: a `method<ptr<u8> int>` that calls `MdAv1Dec.Job: ctx i` for every `i` below `n`, on any threads at once, and returns when all are done. With it, tiles, the loop filter and the motion field are done at once; without it (0), all on the caller's thread. `MdVideo`'s decoder is `v.av1` |
+| `MdVp9Dec.New` → / `MdVp9Dec.Free: d` | A VP9 decoder by itself (a `ptr<MdVp9>`) |
+| `MdVp9Dec.Decode: d packet length us` → / `MdVp9Dec.Take: d` → / `MdVp9Dec.Reset: d` | A packet (a frame, or a superframe of several): the pictures ready, or -1 (`d.error`); the next picture shown (`d.out_y`, `out_u`, `out_v`, rows `d.ys` and `d.uvs` bytes apart, `d.w` by `d.h`, at `d.out_us`, of `d.out_bit_depth` bits, good until the next `Take` or `Decode`); before a seek (decoding goes on from a key frame, as after a frame it couldn't decode). `d.run_jobs` and `d.idle` as HEVC's; `MdVideo`'s decoder is `v.vp9` |
 | `MdOpus.New` → / `MdOpus.Free: d` | An Opus decoder by itself (every stream of a file: SILK's, CELT's and the state between packets) |
 | `d.Head: opushead length` → / `d.Dops: dops length` → | Its setup, from an OpusHead (RFC 7845: Ogg's first packet, Matroska's CodecPrivate) or an MP4's `dOps`: false, with `MdOpus.error`, for one it can't play (channel mapping families other than 0 and 1). Then `d.channels`, `d.pre_skip` (48 kHz samples to drop from the start), `d.gain`, `d.family`, `d.streams` |
 | `d.Decode: packet length` → | A packet: frames (to 5760, 120 ms) of left and right into `d.pcm`, at 48 kHz, or -1 (`MdOpus.error`). Mono is given as both sides; more than two channels are mixed to two |
@@ -184,13 +205,14 @@ may change.
 ## Limits
 
 Each video decoder refuses a picture of more pixels than its `limit`, which a program may change
-after making it (`d.limit`, or through `MdVideo`: `v.vp8.limit`, `v.h264.limit`, `v.av1.limit`),
+after making it (`d.limit`, or through `MdVideo`: `v.vp8.limit`, `v.h264.limit`, `v.av1.limit`, `v.vp9.limit`),
 so that a small file can't ask for gigabytes:
 
 | Decoder | `limit` unless changed | Also |
 |---|---|---|
 | VP8 | 16384 by 16384 (the most VP8's 14-bit sizes give) | |
 | H.264 | 8192 by 4352 (35,651,584) | at most 1024 macroblocks each way |
+| VP9 (`MdVp9Dec.MOST_PIXELS`) | 8192 by 4352 (35,651,584) | at most 65536 each way (`MOST_SIDE`, what VP9's sizes can say) |
 | AV1 (`MdAv1Dec.MOST_PIXELS`) | 8192 by 4352 (35,651,584: AV1's levels 6 to 6.3) | at most 16384 by 9216 (`MOST_WIDE`, `MOST_HIGH`) and 4096 tiles (`MOST_TILES`, the specification's most); the widest of the frame's coded and upscaled (superres) widths counts |
 
 A frame past them is refused with a reason (the decoder's `Decode` answers -1) before anything its
@@ -235,6 +257,16 @@ size sets is made.
   dav1d's, nothing taken from dav1d), and its inverse DCT program written out step by step by
   `tools/media/av1_dct.py`. The test streams are made here from `flower.mp4`, their
   pictures by dav1d (`tools/media/av1_reference.py`).
+- VP9: libvpx's decoder (github.com/webmproject/libvpx, BSD 3-clause), written again in PHI from its
+  `vp9/decoder/`, `vp9/common/` and `vpx_dsp/` (what's bit-exact about it is libvpx's: a block whose
+  coefficients are all zero counts as a skipped one for the contexts after it, the motion vector
+  search stops where libvpx's does, a scaled prediction's place is found as libvpx finds it, and the
+  loop filter's masks are libvpx's), with the VP9 specification (v0.6) beside it. Its tables are read
+  from libvpx's text and checked by `tools/media/vp9_tables.py`, which also writes out its
+  one-dimensional inverse transforms (`vp9dct.phi`) from `vpx_dsp/inv_txfm.c`, each a method for
+  ints, i64s (above 8 bits) or vecs. The test streams are made by libvpx's encoder or are its own
+  test vectors (`tools/media/make_vp9_test.py`); their pictures are ffmpeg's, which libvpx's decoder
+  must give too.
 - Opus: libopus's decoder (github.com/xiph/opus, BSD 3-clause), its fixed-point build ported to
   PHI: `opussilk.phi` from `silk/` (the same code libopus's float build decodes SILK with, so its
   samples are libopus's to the bit), `opuscelt.phi` from `celt/` (its 24-bit build, ENABLE_RES24,
@@ -254,6 +286,10 @@ size sets is made.
   `tools/media/make_video_test.py` (they need ffmpeg; another version of it than 7.1's may make them a
   little differently) before running `test_sound` and `test_video`, which stop without them.
 
-The AV1 and Opus test files aren't in the repository, which keeps to code and documents: `test_opus`
-needs `make_opus_test.py` run first (with ffmpeg), and `test_av1` and `test_av1_fuzz` need the files
-in `tests/media/av1/`, which its history has (commit 079345a, on the branch `formats`).
+The AV1, VP9 and Opus test files aren't in the repository, which keeps to code and documents: `test_opus`
+needs `make_opus_test.py` run first (with ffmpeg), `test_vp9` and `test_vp9_fuzz` need
+`make_vp9_test.py` run first (with ffmpeg and its libvpx, and the network for libvpx's test
+vectors: in Lima here, `limactl shell default -- python3 tools/media/make_vp9_test.py`; another
+libvpx may make other streams, and their references with them, but `test_vp9_fuzz`'s counts are those
+of libvpx 1.16's), and `test_av1` and `test_av1_fuzz` need the files in `tests/media/av1/`, which its
+history has (commit 079345a, on the branch `formats`).

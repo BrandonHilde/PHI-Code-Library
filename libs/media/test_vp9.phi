@@ -13,6 +13,12 @@
 #   resize_a, _b   libvpx's test vectors of reference scaling (320x180 to 160x90 and to 240x135)
 #   intra_only     libvpx's test vector of intra-only frames
 #   show_existing  libvpx's test vector of frames shown again
+#   lf_deltas ...  more of libvpx's test vectors: the loop filter's deltas changed from frame to frame,
+#                  the bilinear filter, quantizer deltas, segmentation on key frames, skipped segments, a
+#                  change of size and tile columns on an inter frame, 4x4 tiles at 1080p, 8x8, 10x66 and
+#                  130x132 pictures, and libvpx's 10- and 12-bit vectors
+#   in_mp4         VP9 in MP4 (vp09), and the same fragmented, as a Media Source gets it (in_mp4.video.mp4),
+#                  and its packets in IVF and AVI
 # Then a seek: decoding started again from a key frame part way through (intra) must give the pictures
 # the whole stream had from there; and the same streams on the program's threads (a pool of three
 # more, as a player gives them), whose pictures must be the same.
@@ -25,10 +31,15 @@ phi.TestVp9:Library
 {
 	[SuiteMain]
 		call MediaLib.Start;
-		str names: 'intra' 'inter' 'odd' 'lossless' 'tiles' 'seg' 'varaq' 'errres' 'parallel' 'hbd' 'hbd12' 'resize_a' 'resize_b' 'intra_only' 'show_existing';
+		str names: 'intra' 'inter' 'odd' 'lossless' 'tiles' 'seg' 'varaq' 'errres' 'parallel' 'hbd' 'hbd12' 'resize_a' 'resize_b' 'intra_only' 'show_existing'
+			'lf_deltas' 'bilinear' 'deltaq' 'segkey' 'skip' 'resize_tiles' 'tile_4x4' 'size_8x8' 'size_10x66' 'size_130x132' 'vec10' 'vec12';
 		while int i: 0; i < names.len; i++;
 			call Stream: names:i 0 false;
 		;;
+		call File: 'in_mp4' 'in_mp4.mp4';
+		call File: 'in_mp4' 'in_mp4.video.mp4';
+		call File: 'in_mp4' 'in_mp4.ivf';
+		call File: 'in_mp4' 'in_mp4.avi';
 		call Stream: 'intra' 2 false;
 		call StartPool;
 		call Stream: 'tiles' 0 true;
@@ -52,12 +63,21 @@ phi.TestVp9:Library
 	# a stream's pictures from packet `from` (a key frame) on, each against the reference's (which are the
 	# whole stream's: those before the first decoded are passed over)
 	[Stream: str name: ''; int from: 0; bln threaded: false;]
+		call Play: name (name '.webm') from threaded;
+	[end]
+
+	[File: str name: ''; str file: '';]
+		call Play: name file 0 false;
+	[end]
+
+	[Play: str name: ''; str file: ''; int from: 0; bln threaded: false;]
 		int n: 0;
 		int rn: 0;
-		ptr<u8> bytes: (Load: ('tests/media/vp9/' name '.webm') addr n);
+		ptr<u8> bytes: (Load: ('tests/media/vp9/' file) addr n);
 		ptr<u8> refs: (Load: ('tests/media/vp9/' name '.vp9.crcs') addr rn);
 		if bytes is 0 or refs is 0 return;
-		ptr<MdMedia> m: (MdMedia.Open: bytes n as u32);
+		# (a fragmented MP4 is appended to a source, as a Media Source is)
+		ptr<MdMedia> m: (MdSource.OpenFile: bytes n as u32);
 		if m is 0
 			log name ': ' MdMedia.error '\n';
 			return;
@@ -133,6 +153,9 @@ phi.TestVp9:Library
 			;;
 		;;
 		str how: '';
+		if file is not (name '.webm')
+			how is ', ' file;
+		;;
 		if from > 0
 			how is ', from packet ' from;
 		;;

@@ -58,6 +58,8 @@ STREAMS = [
      'frame parallel mode (no backward adaptation), loop filter sharpness 5'),
     ('hbd', flower(1, 8, '192:112', *VPX, '-g', '30', '-crf', '34', '-b:v', '0', '-pix_fmt', 'yuv420p10le', '-profile:v', '2'),
      'profile 2: 10 bits'),
+    ('in_mp4', flower(1, 12, '256:144', *VPX, '-g', '30', '-crf', '38', '-b:v', '0', '-auto-alt-ref', '1', '-lag-in-frames', '8'),
+     'the same kind in MP4 (vp09), then fragmented as a Media Source gets it (in_mp4.video.mp4), and its packets in IVF and AVI'),
     ('hbd12', flower(3, 6, '176:100', *VPX, '-g', '30', '-crf', '30', '-b:v', '0', '-pix_fmt', 'yuv420p12le', '-profile:v', '2',
                      '-auto-alt-ref', '1', '-lag-in-frames', '8'),
      'profile 2: 12 bits, an odd size (176x100 is 22 by 12.5 8x8s), hidden frames'),
@@ -68,6 +70,18 @@ DOWNLOADS = [
     ('resize_b', 'vp90-2-21-resize_inter_320x180_7_3-4.webm', 'reference scaling: 320x180 to 240x135'),
     ('intra_only', 'vp90-2-16-intra-only.webm', 'intra-only frames, refreshing some references'),
     ('show_existing', 'vp90-2-10-show-existing-frame.webm', 'frames shown again (show_existing_frame)'),
+    ('lf_deltas', 'vp90-2-09-lf_deltas.webm', 'the loop filter\'s reference and mode deltas changed from frame to frame'),
+    ('bilinear', 'vp90-2-06-bilinear.webm', 'the bilinear interpolation filter'),
+    ('deltaq', 'vp90-2-03-deltaq.webm', 'the DC and chroma quantizer deltas'),
+    ('segkey', 'vp90-2-15-segkey.webm', 'segmentation on key frames'),
+    ('skip', 'vp90-2-19-skip.webm', 'segments whose blocks are skipped'),
+    ('resize_tiles', 'vp90-2-14-resize-fp-tiles-1-2.webm', 'a change of size (and of tile columns) on an inter frame, frame parallel'),
+    ('tile_4x4', 'vp90-2-08-tile-4x4.webm', 'four tile rows and four tile columns'),
+    ('size_8x8', 'vp90-2-02-size-08x08.webm', 'an 8x8 picture'),
+    ('size_10x66', 'vp90-2-02-size-10x66.webm', 'a 10x66 picture'),
+    ('size_130x132', 'vp90-2-02-size-130x132.webm', 'a 130x132 picture'),
+    ('vec10', 'vp92-2-20-10bit-yuv420.webm', 'libvpx\'s 10-bit test vector'),
+    ('vec12', 'vp92-2-20-12bit-yuv420.webm', 'libvpx\'s 12-bit test vector'),
 ]
 
 
@@ -109,12 +123,22 @@ def check(name, path):
 
 
 def made(name, args):
-    path = os.path.join(here, name + '.webm')
-    ff(*args, '-f', 'webm', path)
+    mp4 = name.endswith('mp4')
+    path = os.path.join(here, name + ('.mp4' if mp4 else '.webm'))
+    ff(*args, '-f', 'mp4' if mp4 else 'webm', path)
     pics = check(name, path)
     write_crcs(name, pics)
+    if mp4:
+        # (and fragmented, NAME.video.mp4, and its packets in IVF and AVI: the same pictures)
+        subprocess.run([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), 'fragment_mp4.py'), path,
+                        os.path.join(here, name)], check=True, stdout=subprocess.DEVNULL)
+        for kind in ('ivf', 'avi'):
+            other = os.path.join(here, name + '.' + kind)
+            ff('-i', path, '-c', 'copy', '-f', kind, other)
+            if [p[3:] for p in pictures(other)] != [p[3:] for p in pics]:
+                raise RuntimeError('%s: its %s has other pictures' % (name, kind))
     sizes = sorted(set('%dx%d' % (p[0], p[1]) for p in pics))
-    print('%s.webm: %d bytes, %d pictures, %s' % (name, os.path.getsize(path), len(pics), ' '.join(sizes)))
+    print('%s: %d bytes, %d pictures, %s' % (os.path.basename(path), os.path.getsize(path), len(pics), ' '.join(sizes)))
 
 
 def downloaded(name, vector):

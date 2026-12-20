@@ -1,0 +1,75 @@
+# IVF: the file libvpx's and libaom's tools keep VP8, VP9 and AV1 in (vpxenc, aomenc and their test
+# vectors), as libvpx's ivfdec.c reads it: a 32-byte header ("DKIF", its version and length, the
+# codec's four letters, the width and height, the time base as a rate and a scale), then each frame:
+# its size (4 bytes) and time (8, in the time base), little end first, and its bytes.
+
+use medialib.media;
+use medialib.es;
+
+phi.MdIvf:Library
+{
+	[U16: ptr<u8> p: 0; : u32]
+	[end: (p:0 as u32) | ((p:1 as u32) << 8)]
+
+	[U32: ptr<u8> p: 0; : u32]
+	[end: (p:0 as u32) | ((p:1 as u32) << 8) | ((p:2 as u32) << 16) | ((p:3 as u32) << 24)]
+
+	[Open: ptr<MdMedia> m: 0; : bln]
+		ptr<u8> d: m.data;
+		u32 n: m.length;
+		u32 head: (U16: d + 6);
+		if head < 32 or head > n
+			throw 'an IVF file whose header is cut short';
+		;;
+		int codec: MdMedia.CODEC_NONE;
+		if (MdMedia.Is: d + 8 'VP80')
+			codec is MdMedia.CODEC_VP8;
+		;;
+		elif (MdMedia.Is: d + 8 'VP90')
+			codec is MdMedia.CODEC_VP9;
+		;;
+		elif (MdMedia.Is: d + 8 'AV01')
+			codec is MdMedia.CODEC_AV1;
+		;;
+		if not (MdMedia.Decodes: codec)
+			throw 'an IVF file of a codec medialib doesn\'t decode';
+		;;
+		i64 rate: (U32: d + 16) as i64;
+		i64 scale: (U32: d + 20) as i64;
+		if rate <= 0 or scale <= 0
+			throw 'an IVF file with no time base';
+		;;
+		m.format is MdMedia.IVF;
+		m.has_video is true;
+		m.vcodec is codec;
+		m.width is (U16: d + 12) as int;
+		m.height is (U16: d + 14) as int;
+		u32 pos: head;
+		i64 last: 0;
+		while pos + 12 <= n
+			u32 size: (U32: d + pos);
+			if size > n - pos - 12
+				# (cut short: what's whole is played)
+				break;
+			;;
+			# (a time past 2^30 of the time base is taken as 0: no file has one, and the sum below stays in 64 bits)
+			i64 pts: (U32: d + pos + 4) as i64;
+			if pts > 0x40000000 or (U32: d + pos + 8) is not 0
+				pts is 0;
+			;;
+			i64 whole: pts * scale;
+			i64 us: (whole / rate) * 1000000 + (whole % rate) * 1000000 / rate;
+			u32 flags: 0;
+			if (MdEs.Key: codec d + pos + 12 size)
+				flags is MdMedia.KEY;
+			;;
+			call m.AddVideoPacket: pos + 12 size us flags;
+			last is us;
+			pos++ 12 + size;
+		;;
+		if m.vcount is 0
+			throw 'an IVF file with no frames';
+		;;
+		m.duration_us is last;
+	[end: true]
+}

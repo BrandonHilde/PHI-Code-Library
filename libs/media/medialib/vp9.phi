@@ -24,7 +24,7 @@ use medialib.vp9loop;
 phi.MdVp9Dec:Library
 {
 	const int MOST_PIXELS: 35651584;    # (8192 by 4352, as AV1's and H.264's)
-	const int MOST_SIDE: 16384;
+	const int MOST_SIDE: 65536;         # (as VP9's 16-bit sizes allow: the pixels are what's limited)
 	const int JOB_TILES: 1;
 	const int JOB_LOOP: 2;
 
@@ -154,7 +154,22 @@ phi.MdVp9Dec:Library
 		;;
 	[end: d.shown_n]
 
+	# A packet's frames: of those it shows, only its last is kept, as libvpx gives one picture a packet (a
+	# superframe of spatial layers shows each, and the last is the one to see)
 	[Packet: ptr<MdVp9> d: 0; ptr<u8> data: 0; int n: 0;]
+		int before: d.shown_n;
+		call Frames: d data n;
+		if d.shown_n > before + 1
+			while int i: before; i < d.shown_n - 1; i++;
+				call Release: d d.shown:i;
+			;;
+			d.shown:before is d.shown:(d.shown_n - 1);
+			d.shown_us:before is d.shown_us:(d.shown_n - 1);
+			d.shown_n is before + 1;
+		;;
+	[end]
+
+	[Frames: ptr<MdVp9> d: 0; ptr<u8> data: 0; int n: 0;]
 		if n <= 0 return;
 		int sizes[8];
 		int frames: 0;
@@ -406,8 +421,9 @@ phi.MdVp9Dec:Library
 			call MdVp9Loop.FrameInit: d;
 		;;
 		call NewPicture: d;
+		d.filtered is false;
 		call DecodeTiles: d data + first + d.header_size n - first - d.header_size;
-		if d.filter_level is not 0 and not d.skip_loop
+		if d.filter_level is not 0 and not d.skip_loop and not d.filtered
 			call LoopFilter: d;
 		;;
 		if d.counting
@@ -1072,6 +1088,7 @@ phi.MdVp9Dec:Library
 		;;
 		while int c: 0; c < cols; c++;
 			ptr<MdVp9Tile> t: d.tiles:c as ptr<MdVp9Tile>;
+			t.col_index is c;
 			t.counting is d.counting;
 			t.col_start is (TileOffset: c d.mi_cols d.log2_cols);
 			t.col_end is (TileOffset: c + 1 d.mi_cols d.log2_cols);
@@ -1088,9 +1105,33 @@ phi.MdVp9Dec:Library
 				t.row_start is rs;
 				t.row_end is re;
 			;;
-			if d.run_jobs is not 0 and cols > 1
+			if d.run_jobs is not 0 and rows is 1 and d.filter_level is not 0 and not d.skip_loop and d.sb_rows > 1
+				# the tile columns and the loop filter's rows at once: jobs 0 to cols - 1 the tiles, and then a row
+				# each, which waits for the row below it to be decoded (its intra prediction reads this row's last
+				# samples before they're filtered) and for the row above to be filtered past it
+				d.together is true;
+				while int c: 0; c < cols; c++;
+					d.tile_rows_done:c is 0;
+				;;
+				unsafe
+					while int lr: 0; lr <= d.sb_rows; lr++;
+						d.lf_done:lr is 0;
+					;;
+				;;
 				d.jobs_kind is JOB_TILES;
 				d.job_failed is false;
+				d.work_next is 0;
+				call d.run_jobs: d as ptr<u8> cols + d.sb_rows;
+				d.together is false;
+				if d.job_failed
+					throw d.job_error;
+				;;
+				d.filtered is true;
+			;;
+			elif d.run_jobs is not 0 and cols > 1
+				d.jobs_kind is JOB_TILES;
+				d.job_failed is false;
+				d.work_next is 0;
 				call d.run_jobs: d as ptr<u8> cols;
 				if d.job_failed
 					throw d.job_error;
@@ -1116,10 +1157,21 @@ phi.MdVp9Dec:Library
 	[end]
 
 	# Job i of the decoder at ctx: called by the program's run_jobs, on any of its threads
-	[Job: ptr<u8> ctx: 0; int i: 0;]
+	[Job: ptr<u8> ctx: 0; int job: 0;]
 		ptr<MdVp9> d: ctx as ptr<MdVp9>;
+		# (each job takes the next piece of work, whatever its number: so a row waits only for pieces already
+		# taken, which are being done, however the program runs its jobs)
+		int i: 0;
+		locked d.job_lock
+			i is d.work_next;
+			d.work_next++;
+		;;
 		if d.jobs_kind is JOB_LOOP
 			call LoopRow: d i;
+			return;
+		;;
+		if d.together and i >= d.tile_cols
+			call LoopRow: d i - d.tile_cols;
 			return;
 		;;
 		if call Tile: d i throws err
@@ -1128,6 +1180,12 @@ phi.MdVp9Dec:Library
 					d.job_failed is true;
 					d.job_error is err.text;
 				;;
+			;;
+		;;
+		if d.together
+			# (done, or failed: the rows waiting for it go on)
+			locked d.job_lock
+				d.tile_rows_done:i is d.sb_rows;
 			;;
 		;;
 	[end]
@@ -1149,11 +1207,43 @@ phi.MdVp9Dec:Library
 			;;
 		;;
 		d.jobs_kind is JOB_LOOP;
+		d.work_next is 0;
 		call d.run_jobs: d as ptr<u8> d.sb_rows;
 	[end]
 
 	[LoopRow: ptr<MdVp9> d: 0; int r: 0;]
 		volatile ptr<int> done: d.lf_done;
+		if d.together
+			# (the rows decoded: this one and the one below it, in every tile column)
+			int need_rows: r + 2;
+			if need_rows > d.sb_rows
+				need_rows is d.sb_rows;
+			;;
+			int spins: 0;
+			while true
+				bln ready: true;
+				locked d.job_lock
+					while int c: 0; c < d.tile_cols; c++;
+						if d.tile_rows_done:c < need_rows
+							ready is false;
+						;;
+					;;
+				;;
+				if ready
+					break;
+				;;
+				spins++;
+				if d.idle is not 0 and spins > 64
+					call d.idle: 0;
+				;;
+			;;
+			if d.job_failed
+				locked d.job_lock
+					done:r is d.sb_cols;
+				;;
+				return;
+			;;
+		;;
 		while int c: 0; c < d.sb_cols; c++;
 			if r > 0
 				int need: c + 2;
