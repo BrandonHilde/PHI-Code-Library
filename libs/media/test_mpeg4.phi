@@ -1,0 +1,51 @@
+# medialib's MPEG-4 Part 2 video (DivX, Xvid), every day: a second of each kind a DivX or Xvid file has
+# (tests/media/video/, made by tools/media/make_mpeg4_test.py): ffmpeg's encoder's Simple profile
+# with resync markers, Advanced Simple with B-VOPs and quarter samples at a size that isn't whole
+# macroblocks, MPEG's quantiser with matrices of its own, a stream by itself; libxvid's, packed in
+# its AVI, and with global motion; DivX's packed B-VOPs; interlaced, with B-VOPs. Every picture and when it's shown against
+# ffmpeg's decoding with the same inverse DCT (its CRCs), a seek to the middle, each damaged at
+# random; then a kind it refuses, and why.
+use medialib;
+use test_video;
+
+phi.TestMpeg4:Library
+{
+	[SuiteMain]
+		call MediaLib.Start;
+		# (test_video's damage, with a seed of our own: what it leaves is test_video's again)
+		u32 was: TestVideo.seed;
+		TestVideo.seed is 0x2468ACE;
+		str names: 'mpeg4.sp.avi' 'mpeg4.asp.mp4' 'mpeg4.mq.mkv' 'mpeg4.m4v' 'xvid.avi' 'xvid.gmc.avi' 'divx.avi' 'mpeg4.ilace.mkv';
+		while int i: 0; i < names.len; i++;
+			call TestVideo.One: names:i false;
+		;;
+		while int i: 0; i < names.len; i++;
+			call TestVideo.Damaged: names:i;
+		;;
+		call Refused: 'mpeg4.dp.avi';
+		TestVideo.seed is was;
+	[end]
+
+	# a file of a kind it doesn't play: what it says on its first packet
+	[Refused: str name: '';]
+		u32 len: 0;
+		ptr<u8> data: (TestVideo.Load: ('tests/media/video/' name) addr len);
+		ptr<MdMedia> m: (MdMedia.Open: data len);
+		if m is 0 or not m.has_video
+			log name ': ' MdMedia.error '\n';
+			free data;
+			return;
+		;;
+		ptr<MdVideo> v: (MdVideo.Open: m);
+		if v is 0
+			log name ': ' MdMedia.error '\n';
+		;;
+		else
+			int r: (v.Decode: m.vpackets);
+			log name ': ' r ' (' v.error ')\n';
+			call MdVideo.Free: v;
+		;;
+		call MdMedia.Close: m;
+		free data;
+	[end]
+}

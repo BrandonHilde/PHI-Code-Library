@@ -1,0 +1,1007 @@
+# DTS Coherent Acoustics, its core (ETSI TS 102 114, clause 5): DVDs', Blu-rays' and DTS-HD's first
+# layer. A frame is 256 to 4096 samples of up to five channels and an LFE, each split by a 32-band QMF
+# bank into subbands, whose samples are quantised (step sizes by a bit allocation, scaled by a scale
+# factor or two), the indexes coded plainly, as Huffman codes or as block codes; at low rates the
+# highest subbands are vectors from a codebook, and channels may share subbands (joint intensity) or be
+# coded as sum and difference. A subband may be ADPCM: its samples predicted from the four before by
+# coefficients from a codebook.
+#
+#   ptr<MdDts> d: (MdDts.New);
+#   int n: (d.Decode: frame length);           # one frame or more: n of left, right in d.pcm; or -1
+#                                              # (d.error)
+#
+# Up to five channels are mixed to two as medialib mixes (MdMix: centre and surrounds at -3 dB, each
+# side scaled to add up to 1), the LFE left out. DTS-HD's extensions (XCH, X96, XLL, XBR and the
+# extension substream after the core) are passed over: the core is played. Dynamic range and dialogue
+# normalisation aren't applied (as other decoders don't, by default).
+#
+# The standard leaves out its two vector codebooks ("due to its extensive size"): ADPCM's prediction
+# coefficients and the high frequency subbands' vectors. A program that has them may give them
+# (MdDts.Codebooks); without them a subband coded with prediction is decoded without it (what's left
+# is the prediction's error, so the sound of that subband is wrong), and the high frequency vectors are
+# left silent, which the standard allows ("may be ignored without causing audible distortion").
+#
+# Whole numbers: a subband sample is a 24-bit sample's units; the filter bank works in 64 bits.
+
+use memory.mem;
+use medialib.bits;
+use medialib.mix;
+use medialib.dtstables;
+
+phi.MdDts:Library
+{
+	# what Header found
+	u32 h_size: 0;              # the core frame's bytes, as they are in the stream (14-bit ones: more)
+	u32 h_more: 0;              # an extension substream's after it (DTS-HD), as h_size counts
+	int h_samples: 0;
+	int h_rate: 0;
+	int h_channels: 0;
+	int h_kind: 0;              # how the stream's words are: 0 16 bits, high byte first; 1 low first;
+	                            # 2 14 bits in 16, high first; 3 14 bits, low first
+
+	int rates: 0 8000 16000 32000 0 0 11025 22050 44100 0 0 12000 24000 48000 0 0;
+	int amode_channels: 1 2 2 2 2 3 3 4 4 5 6 6 6 7 8 8;
+
+	# the codebooks the standard leaves out, if a program has them: ADPCM's 4096 vectors of 4
+	# coefficients (times 2^13), and the high frequency subbands' 1024 vectors of 32 (the standard's
+	# entries: times 24)
+	ptr<i16> adpcm_book: 0;
+	ptr<i8> hf_book: 0;
+
+	[Codebooks: ptr<i16> adpcm: 0; ptr<i8> hf: 0;]
+		adpcm_book is adpcm;
+		hf_book is hf;
+	[end]
+
+	[New: : ptr<MdDts>]
+		ptr<MdDts> d: new MdDts;
+		if d is 0 return 0 as ptr<MdDts>;
+		call Mem.Fill: d as ptr<u8> 0 sizeof MdDts;
+		d.sub is new int[5 * 32 * 128];
+		d.qx is new i64[5 * 512];
+		d.qz is new i64[5 * 32];
+		d.out_ is new int[5 * 4096];
+		d.work is new u8[16384 + 64];
+		if d.sub is 0 or d.qx is 0 or d.qz is 0 or d.out_ is 0 or d.work is 0
+			call Free: d;
+			return 0 as ptr<MdDts>;
+		;;
+		call d.Start;
+	[end: d]
+
+	[Free: ptr<MdDts> d: 0;]
+		if d is 0 return;
+		call FreeIf: d.sub as ptr<u8>;
+		call FreeIf: d.qx as ptr<u8>;
+		call FreeIf: d.qz as ptr<u8>;
+		call FreeIf: d.out_ as ptr<u8>;
+		call FreeIf: d.work;
+		free d;
+	[end]
+
+	[FreeIf: ptr<u8> p: 0;]
+		if p is not 0
+			free p;
+		;;
+	[end]
+
+	# whether a core frame starts at p: its size, samples, rate and channels in h_*
+	[Header: ptr<u8> p: 0; u32 n: 0; : bln]
+		if n < 16 return false;
+		h_kind is -1;
+		if p:0 is 0x7F and p:1 is 0xFE and p:2 is 0x80 and p:3 is 0x01
+			h_kind is 0;
+		;;
+		elif p:0 is 0xFE and p:1 is 0x7F and p:2 is 0x01 and p:3 is 0x80
+			h_kind is 1;
+		;;
+		elif p:0 is 0x1F and p:1 is 0xFF and p:2 is 0xE8 and p:3 is 0x00 and p:4 is 0x07 and (p:5 & 0xF0) is 0xF0
+			h_kind is 2;
+		;;
+		elif p:0 is 0xFF and p:1 is 0x1F and p:2 is 0x00 and p:3 is 0xE8 and (p:4 & 0xF0) is 0xF0 and p:5 is 0x07
+			h_kind is 3;
+		;;
+		if h_kind < 0 return false;
+		# the header's first 96 bits, as 16-bit words high byte first
+		u8 hb[16];
+		call Words: p 16 h_kind addr hb 12;
+		MdBits b;
+		call b.Init: addr hb 12;
+		call b.Skip: 32;
+		int ftype: (b.Get: 1) as int;
+		int short_: (b.Get: 5) as int;
+		call b.Skip: 1;
+		int nblks: (b.Get: 7) as int;
+		int fsize: (b.Get: 14) as int;
+		int amode: (b.Get: 6) as int;
+		int sfreq: (b.Get: 4) as int;
+		call b.Skip: 5 + 1 + 1 + 1 + 1 + 1 + 3 + 1 + 1;
+		int lff: (b.Get: 2) as int;
+		if nblks < 5 or fsize < 95 or rates:sfreq is 0 or lff is 3
+			return false;
+		;;
+		if ftype is 1 and short_ is not 31 return false;
+		h_samples is (nblks + 1) * 32;
+		h_rate is rates:sfreq;
+		h_channels is 2;
+		if amode < 16
+			h_channels is amode_channels:amode;
+		;;
+		if lff > 0
+			h_channels++;
+		;;
+		h_size is (fsize + 1) as u32;
+		if h_kind >= 2
+			# (14 bits in each 16: 8 bytes for each 7 of the frame)
+			h_size is ((fsize + 1) * 8 / 7) as u32;
+		;;
+		# DTS-HD's extension substream after the core frame: a part of the frame, which isn't played
+		h_more is 0;
+		if h_kind is 0 and h_size + 16 <= n
+			ptr<u8> x: p + h_size;
+			if x:0 is 0x64 and x:1 is 0x58 and x:2 is 0x20 and x:3 is 0x25
+				MdBits e;
+				call e.Init: x + 4 12;
+				call e.Skip: 8 + 2;
+				u32 sub_size: 0;
+				if (e.Get: 1) is 0
+					call e.Skip: 8;
+					sub_size is (e.Get: 16) + 1;
+				;;
+				else
+					call e.Skip: 12;
+					sub_size is (e.Get: 20) + 1;
+				;;
+				if h_size + sub_size <= n
+					h_more is sub_size;
+				;;
+			;;
+		;;
+	[end: true]
+
+	# m bytes from p, whose words are of the given kind, as 16-bit words high byte first in o (as many
+	# whole bytes as there's room for in n of the input)
+	[Words: ptr<u8> p: 0; u32 n: 0; int kind: 0; ptr<u8> o: 0; u32 m: 0;]
+		unsafe
+			if kind is 0
+				call Mem.Copy: o p m;
+				return;
+			;;
+			if kind is 1
+				u32 i: 0;
+				while i + 1 < m and i + 1 < n
+					o:i is p:(i + 1);
+					o:(i + 1) is p:i;
+					i++ 2;
+				;;
+				return;
+			;;
+			# 14 bits of each 16-bit word, its top two the sign's copies
+			u64 acc: 0;
+			int have: 0;
+			u32 out_n: 0;
+			u32 i: 0;
+			while out_n < m and i + 1 < n
+				u32 w: 0;
+				if kind is 2
+					w is ((p:i as u32) << 8) | p:(i + 1) as u32;
+				;;
+				else
+					w is ((p:(i + 1) as u32) << 8) | p:i as u32;
+				;;
+				i++ 2;
+				acc is (acc << 14) | (w & 0x3FFF) as u64;
+				have++ 14;
+				while have >= 8 and out_n < m
+					have-- 8;
+					o:out_n is ((acc >> have) & 255) as u8;
+					out_n++;
+				;;
+			;;
+			while out_n < m
+				o:out_n is 0;
+				out_n++;
+			;;
+		;;
+	[end]
+}
+
+struct.MdDts
+{
+	i16 pcm[16384];             # what Decode gave (to 8192 frames)
+	int frames;
+	str error: [100];
+	bln guessed;                # a subband was decoded without its ADPCM prediction (no codebook)
+	MdBits b;
+	MdMix mix;
+	int mix_amode;
+	ptr<u8> work;               # a frame's bytes as 16-bit words high byte first
+	# the frame header
+	int nblks;
+	int amode;
+	int rate;
+	bln aspf;
+	int lff;
+	bln hflag;
+	bln cpf;
+	bln dynf;
+	bln filts;
+	bln sumf;
+	bln sums;
+	bln lossless;
+	int subfs;
+	int pchs;
+	int subs[5];
+	int vqsub[5];
+	int joinx[5];
+	int thuff[5];
+	int shuff[5];
+	int bhuff[5];
+	int sel[50];                # [channel][ABITS - 1]
+	int adj[50];                # the scale factor's adjustment: 0 none, else 1 + its index (Table 5-27)
+	# the subframe
+	int ssc;
+	u8 pmode[160];              # [channel][subband]
+	int pvq[160];
+	int abits[160];
+	int tmode[160];
+	int scales[320];            # [channel][subband][before, after a transient]
+	int jshuff[5];
+	int jscale[160];
+	int active[5];              # the subbands the filter bank takes (joint intensity's source's)
+	int hist[640];              # [channel][subband][4]: the last samples, for ADPCM
+	int audio[8];
+	# the frame's subband samples, [channel][subband][to 128]
+	ptr<int> sub;
+	# the filter bank's, per channel: the 512 kept (Q4), and the 32 carried to the next block (Q28)
+	ptr<i64> qx;
+	ptr<i64> qz;
+	ptr<int> out_;              # [channel][to 4096]: its samples
+	bln made;
+	int cos_a[256];             # Q30
+	int cos_b[256];
+	int c3[16];                 # Q24
+	int c4[16];
+
+	[Start]
+		f64 pi: 3.14159265358979323846;
+		int j: 0;
+		while int k: 0; k < 16; k++;
+			while int i: 0; i < 16; i++;
+				cos_a:j is (Q: (Float.Cos: ((2 * i + 1) * (2 * k + 1)) as f64 * pi / 64.0) 30);
+				cos_b:j is (Q: (Float.Cos: (i * (2 * k + 1)) as f64 * pi / 32.0) 30);
+				j++;
+			;;
+		;;
+		while int k: 0; k < 16; k++;
+			c3:k is (Q: 0.25 / (2.0 * (Float.Cos: ((2 * k + 1) as f64) * pi / 128.0)) 24);
+			c4:k is (Q: -0.25 / (2.0 * (Float.Sin: ((2 * k + 1) as f64) * pi / 128.0)) 24);
+		;;
+		mix_amode is -1;
+		call Reset;
+	[end]
+
+	[Q: f64 v: 0.0; int bits: 0; : int]
+		f64 one: 1.0;
+		while int i: 0; i < bits; i++;
+			one is one * 2.0;
+		;;
+	[end: (Float.Round: v * one) as int]
+
+	# back to a clean start, for a seek
+	[Reset]
+		call Mem.Fill: addr hist as ptr<u8> 0 640 * 4;
+		call Mem.Fill: qx as ptr<u8> 0 5 * 512 * 8;
+		call Mem.Fill: qz as ptr<u8> 0 5 * 32 * 8;
+	[end]
+
+	[Decode: ptr<u8> p: 0; int length: 0; : int]
+		frames is 0;
+		error is '';
+		guessed is false;
+		int at_byte: 0;
+		bln any: false;
+		while at_byte + 16 <= length and frames <= 8192 - 4096
+			if not (MdDts.Header: p + at_byte (length - at_byte) as u32)
+				break;
+			;;
+			int size: MdDts.h_size as int;
+			if size > length - at_byte
+				size is length - at_byte;
+			;;
+			any is true;
+			int was: frames;
+			int n: MdDts.h_samples;
+			# (as 16-bit words, high byte first)
+			int bytes: (MdDts.h_size as int * 7) / 8;
+			if MdDts.h_kind < 2
+				bytes is MdDts.h_size as int;
+			;;
+			if bytes > 16384
+				bytes is 16384;
+			;;
+			call MdDts.Words: p + at_byte size as u32 MdDts.h_kind work bytes as u32;
+			if call Frame: work bytes throws err
+				error is err.message;
+				# (the rest of it is silence)
+				call Mem.Fill: (addr pcm as ptr<u8>) + was * 4 0 (n * 4) as u32;
+				frames is was + n;
+			;;
+			at_byte++ size + MdDts.h_more as int;
+		;;
+		if not any
+			error is 'not a DTS frame';
+			return -1;
+		;;
+	[end: frames]
+
+	# ---- a frame
+
+	[Frame: ptr<u8> p: 0; int size: 0;]
+		call b.Init: p size;
+		call b.Skip: 32 + 1 + 5;
+		cpf is (b.Flag);
+		nblks is (b.Get: 7) as int;
+		call b.Skip: 14;
+		amode is (b.Get: 6) as int;
+		int sfreq: (b.Get: 4) as int;
+		rate is (b.Get: 5) as int;
+		call b.Skip: 1;
+		dynf is (b.Flag);
+		call b.Skip: 1 + 1 + 1 + 3 + 1;
+		aspf is (b.Flag);
+		lff is (b.Get: 2) as int;
+		hflag is (b.Flag);
+		if cpf
+			call b.Skip: 16;
+		;;
+		filts is (b.Flag);
+		int vernum: (b.Get: 4) as int;
+		call b.Skip: 2 + 3;
+		sumf is (b.Flag);
+		sums is (b.Flag);
+		call b.Skip: 4;
+		lossless is (rate is 31);
+		if amode > 9
+			throw 'DTS of more than five channels in its core (AMODE ' amode ') isn\'t played yet';
+		;;
+		if vernum > 7
+			throw 'DTS from an encoder newer than the standard (VERNUM ' vernum ')';
+		;;
+		if lff is 3
+			throw 'a damaged DTS frame header (LFF)';
+		;;
+		# the primary audio coding header
+		subfs is (b.Get: 4) as int + 1;
+		pchs is (b.Get: 3) as int + 1;
+		if pchs > 5 or pchs > MdDts.amode_channels:amode + 1
+			throw 'a damaged DTS frame header (channels)';
+		;;
+		while int ch: 0; ch < pchs; ch++;
+			subs:ch is (b.Get: 5) as int + 2;
+			if subs:ch > 32
+				throw 'a damaged DTS frame header (subbands)';
+			;;
+		;;
+		while int ch: 0; ch < pchs; ch++;
+			vqsub:ch is (b.Get: 5) as int + 1;
+		;;
+		while int ch: 0; ch < pchs; ch++;
+			joinx:ch is (b.Get: 3) as int;
+			if joinx:ch > pchs or joinx:ch is ch + 1
+				throw 'a damaged DTS frame header (joint intensity)';
+			;;
+		;;
+		while int ch: 0; ch < pchs; ch++;
+			thuff:ch is (b.Get: 2) as int;
+		;;
+		while int ch: 0; ch < pchs; ch++;
+			shuff:ch is (b.Get: 3) as int;
+			if shuff:ch is 7
+				throw 'a damaged DTS frame header (SHUFF)';
+			;;
+		;;
+		while int ch: 0; ch < pchs; ch++;
+			bhuff:ch is (b.Get: 3) as int;
+			if bhuff:ch is 7
+				throw 'a damaged DTS frame header (BHUFF)';
+			;;
+		;;
+		while int n: 0; n < 10; n++;
+			int bits: 3;
+			if n is 0
+				bits is 1;
+			;;
+			elif n < 5
+				bits is 2;
+			;;
+			while int ch: 0; ch < pchs; ch++;
+				sel:(ch * 10 + n) is (b.Get: bits) as int;
+			;;
+		;;
+		while int n: 0; n < 10; n++;
+			int huffs: 7;
+			if n is 0
+				huffs is 1;
+			;;
+			elif n < 5
+				huffs is 3;
+			;;
+			while int ch: 0; ch < pchs; ch++;
+				int a: 0;
+				if sel:(ch * 10 + n) < huffs
+					int k: (b.Get: 2) as int;
+					a is k + 1;
+				;;
+				adj:(ch * 10 + n) is a;
+			;;
+		;;
+		if cpf
+			call b.Skip: 16;
+		;;
+		if not hflag
+			call Mem.Fill: addr hist as ptr<u8> 0 640 * 4;
+		;;
+		int pos: 0;
+		int samples: nblks + 1;
+		if samples > 128
+			throw 'a damaged DTS frame header (blocks)';
+		;;
+		while int sf: 0; sf < subfs; sf++;
+			if b.over
+				throw 'a DTS frame cut short';
+			;;
+			call Subframe: pos samples;
+			pos++ ssc * 8;
+		;;
+		if pos is not samples
+			throw 'a damaged DTS frame (its subframes aren\'t its length)';
+		;;
+		# the filter bank, and the channels mixed to two
+		while int ch: 0; ch < pchs; ch++;
+			call Synthesis: ch samples;
+		;;
+		call Mixed: samples * 32;
+	[end]
+
+	# a Huffman code from book k (MdDtsTables' order)
+	[Huff: int k: 0; : int]
+		int at0: MdDtsTables.book_at:k;
+		int rb: MdDtsTables.book_bits:k;
+		int e: MdDtsTables.huff:(at0 + (b.Peek: rb) as int);
+		if (e & 0x8000) is not 0
+			int sb: e & 15;
+			int sat: (e >> 4) & 2047;
+			int v: (b.Peek: rb + sb) as int;
+			e is MdDtsTables.huff:(at0 + sat + (v & ((1 << sb) - 1)));
+		;;
+		call b.Skip: e & 31;
+	[end: (e >> 5) - 128]
+
+	# a scale factor's index, by its code book (SHUFF): Huffman's a difference from the sum before
+	[ScaleIndex: int code: 0; int sum: 0; : int]
+		if code < 5 return sum + (Huff: 57 + code);
+		if code is 5 return (b.Get: 6) as int;
+	[end: (b.Get: 7) as int]
+
+	[Scale: int code: 0; int i: 0; : int]
+		if code is 6
+			if i < 0 or i > 124
+				throw 'damaged DTS data (a scale factor)';
+			;;
+			return MdDtsTables.scale7:i;
+		;;
+		if i < 0 or i > 62
+			throw 'damaged DTS data (a scale factor)';
+		;;
+	[end: MdDtsTables.scale6:i]
+
+	[Subframe: int pos: 0; int samples: 0;]
+		ssc is (b.Get: 2) as int + 1;
+		int psc: (b.Get: 3) as int;
+		if pos + ssc * 8 > samples
+			throw 'a damaged DTS frame (more subsubframes than its length)';
+		;;
+		while int ch: 0; ch < pchs; ch++;
+			while int n: 0; n < 32; n++;
+				int i: ch * 32 + n;
+				pmode:i is 0;
+				abits:i is 0;
+				tmode:i is 0;
+				scales:(i * 2) is 0;
+				scales:(i * 2 + 1) is 0;
+			;;
+			while int n: 0; n < subs:ch; n++;
+				pmode:(ch * 32 + n) is (b.Get: 1) as u8;
+			;;
+		;;
+		while int ch: 0; ch < pchs; ch++;
+			while int n: 0; n < subs:ch; n++;
+				if pmode:(ch * 32 + n) is not 0
+					pvq:(ch * 32 + n) is (b.Get: 12) as int;
+				;;
+			;;
+		;;
+		while int ch: 0; ch < pchs; ch++;
+			int bh: bhuff:ch;
+			while int n: 0; n < vqsub:ch and n < 32; n++;
+				int a: 0;
+				if bh < 5
+					a is (Huff: 14 + bh);
+				;;
+				else
+					a is (b.Get: bh - 1) as int;
+				;;
+				if a > 26
+					throw 'damaged DTS data (a bit allocation)';
+				;;
+				abits:(ch * 32 + n) is a;
+			;;
+		;;
+		if ssc > 1
+			while int ch: 0; ch < pchs; ch++;
+				while int n: 0; n < vqsub:ch and n < 32; n++;
+					if abits:(ch * 32 + n) > 0
+						tmode:(ch * 32 + n) is (Huff: 1 + thuff:ch);
+					;;
+				;;
+			;;
+		;;
+		while int ch: 0; ch < pchs; ch++;
+			int code: shuff:ch;
+			int sum: 0;
+			while int n: 0; n < vqsub:ch and n < 32; n++;
+				int i: ch * 32 + n;
+				if abits:i > 0
+					sum is (ScaleIndex: code sum);
+					scales:(i * 2) is (Scale: code sum);
+					if tmode:i > 0
+						sum is (ScaleIndex: code sum);
+						scales:(i * 2 + 1) is (Scale: code sum);
+					;;
+				;;
+			;;
+			while int n: vqsub:ch; n < subs:ch; n++;
+				sum is (ScaleIndex: code sum);
+				scales:((ch * 32 + n) * 2) is (Scale: code sum);
+			;;
+		;;
+		while int ch: 0; ch < pchs; ch++;
+			if joinx:ch > 0
+				jshuff:ch is (b.Get: 3) as int;
+				if jshuff:ch is 7
+					throw 'damaged DTS data (joint intensity\'s code book)';
+				;;
+			;;
+		;;
+		while int ch: 0; ch < pchs; ch++;
+			active:ch is subs:ch;
+			if joinx:ch > 0
+				int src: joinx:ch - 1;
+				while int n: subs:ch; n < subs:src; n++;
+					int j: 0;
+					if jshuff:ch < 5
+						j is (Huff: 57 + jshuff:ch);
+					;;
+					elif jshuff:ch is 5
+						j is (b.Get: 6) as int;
+					;;
+					else
+						j is (b.Get: 7) as int;
+					;;
+					j++ 64;
+					if j < 0
+						j is 0;
+					;;
+					if j > 128
+						j is 128;
+					;;
+					jscale:(ch * 32 + n) is MdDtsTables.joint:j;
+				;;
+				if subs:src > subs:ch
+					active:ch is subs:src;
+				;;
+			;;
+		;;
+		if dynf
+			call b.Skip: 8;
+		;;
+		if cpf
+			call b.Skip: 16;
+		;;
+		# the high frequency subbands' vectors
+		while int ch: 0; ch < pchs; ch++;
+			while int n: vqsub:ch; n < subs:ch; n++;
+				int k: (b.Get: 10) as int;
+				call Vector: ch n k pos;
+			;;
+		;;
+		# the LFE (not in the mix: read past)
+		if lff > 0
+			call b.Skip: 8 * 2 * lff * ssc + 8;
+		;;
+		# the subband samples
+		ptr<int> steps: addr MdDtsTables.step_lossy;
+		if lossless
+			steps is addr MdDtsTables.step_lossless;
+		;;
+		while int s: 0; s < ssc; s++;
+			while int ch: 0; ch < pchs; ch++;
+				while int n: 0; n < vqsub:ch and n < 32; n++;
+					call Samples: ch n pos + s * 8 s steps;
+				;;
+			;;
+			if s is ssc - 1 or aspf
+				if (b.Get: 16) is not 0xFFFF
+					throw 'damaged DTS data (DSYNC)';
+				;;
+			;;
+		;;
+		# joint intensity: subbands copied from the source channel, at their own scale
+		while int ch: 0; ch < pchs; ch++;
+			if joinx:ch > 0
+				int src: joinx:ch - 1;
+				while int n: subs:ch; n < subs:src; n++;
+					i64 f: jscale:(ch * 32 + n) as i64;
+					ptr<int> o: sub + ((ch * 32 + n) * 128 + pos) * 4;
+					ptr<int> q: sub + ((src * 32 + n) * 128 + pos) * 4;
+					while int m: 0; m < ssc * 8; m++;
+						o:m is (Clip23: (q:m as i64 * f + 65536) >> 17);
+					;;
+				;;
+			;;
+		;;
+		# sum and difference: front left and right, surrounds
+		int fl: -1;
+		int sl: -1;
+		if amode is 2 or amode is 3 or amode is 4 or amode is 6 or amode is 8
+			fl is 0;
+		;;
+		elif amode is 5 or amode is 7 or amode is 9
+			fl is 1;
+		;;
+		if amode is 8
+			sl is 2;
+		;;
+		elif amode is 9
+			sl is 3;
+		;;
+		if fl >= 0 and (sumf or amode is 3) and fl + 1 < pchs
+			call SumDiff: fl pos;
+		;;
+		if sl >= 0 and sums and sl + 1 < pchs
+			call SumDiff: sl pos;
+		;;
+	[end]
+
+	[SumDiff: int c: 0; int pos: 0;]
+		while int n: 0; n < 32; n++;
+			ptr<int> a: sub + ((c * 32 + n) * 128 + pos) * 4;
+			ptr<int> z: sub + (((c + 1) * 32 + n) * 128 + pos) * 4;
+			while int m: 0; m < ssc * 8; m++;
+				int l: a:m;
+				int r: z:m;
+				a:m is (Clip23: l as i64 + r as i64);
+				z:m is (Clip23: l as i64 - r as i64);
+			;;
+		;;
+	[end]
+
+	# a high frequency subband's samples: its vector k, scaled (silent without the codebook)
+	[Vector: int ch: 0; int n: 0; int k: 0; int pos: 0;]
+		ptr<int> o: sub + ((ch * 32 + n) * 128 + pos) * 4;
+		ptr<i8> book: MdDts.hf_book;
+		i64 scale: scales:((ch * 32 + n) * 2) as i64;
+		while int m: 0; m < ssc * 8; m++;
+			int v: 0;
+			if book is not 0 and m < 32
+				# (the standard's entries are the vector's elements times 24)
+				v is ((book:(k * 32 + m) as i64 * scale + 12) / 24) as int;
+			;;
+			o:m is v;
+		;;
+		# (its ADPCM history goes on as if they were samples)
+		ptr<int> h: addr hist + (ch * 32 + n) * 16;
+		int last: ssc * 8;
+		while int j: 0; j < 4; j++;
+			int at_: last - 1 - j;
+			if at_ >= 0
+				h:j is o:at_;
+			;;
+		;;
+	[end]
+
+	# a subsubframe's 8 samples of a subband: decoded, scaled, ADPCM undone
+	[Samples: int ch: 0; int n: 0; int at_: 0; int s: 0; ptr<int> steps: 0;]
+		int i: ch * 32 + n;
+		int a: abits:i;
+		ptr<int> o: sub + (i * 128 + at_) * 4;
+		ptr<int> h: addr hist + i * 16;
+		if a is 0
+			while int m: 0; m < 8; m++;
+				o:m is 0;
+			;;
+		;;
+		else
+			int sl: 0;
+			int ad: 0;
+			if a <= 10
+				sl is sel:(ch * 10 + a - 1);
+				ad is adj:(ch * 10 + a - 1);
+			;;
+			if a > 10
+				call Plain: a - 3;
+			;;
+			elif a >= 8
+				if sl is 7
+					call Plain: a - 3;
+				;;
+				else
+					call Huffs: (a - 8) * 7 + 36 + sl;
+				;;
+			;;
+			else
+				int choices: 4;
+				if a is 1
+					choices is 2;
+				;;
+				elif a >= 6
+					choices is 8;
+				;;
+				if sl >= choices
+					throw 'damaged DTS data (a quantiser\'s code book)';
+				;;
+				if sl is choices - 1
+					call Blocks: a;
+				;;
+				else
+					int first: 0 5 8 11 19 22 29;
+					call Huffs: first:(a - 1) + sl;
+				;;
+			;;
+			# step size times the scale factor (the one before or after a transient) times the adjustment
+			int t: tmode:i;
+			if t is 0
+				t is ssc;
+			;;
+			int sc: scales:(i * 2);
+			if s >= t
+				sc is scales:(i * 2 + 1);
+			;;
+			# (as the reference decoder does it in its 24 bits: the adjustment's 1.125, 1.25 and 1.4375 in
+			# Q23; the step times the scale kept to 23 bits; each sample to 24)
+			if ad > 0
+				int adjs: 8388608 9437184 10485760 12058624;
+				sc is ((sc as i64 * adjs:(ad - 1) as i64 + 4194304) >> 23) as int;
+			;;
+			i64 f: steps:a as i64 * sc as i64;
+			int shift: 0;
+			if f > 8388608
+				i64 over: f >> 23;
+				while over > 0
+					shift++;
+					over is over >> 1;
+				;;
+				f is f >> shift;
+			;;
+			int bits: 22 - shift;
+			while int m: 0; m < 8; m++;
+				i64 v: audio:m as i64 * f;
+				if bits > 0
+					v is (v + ((1 as i64) << (bits - 1))) >> bits;
+				;;
+				o:m is (Clip23: v);
+			;;
+		;;
+		# ADPCM: each sample plus its prediction from the four before
+		if pmode:i is not 0
+			ptr<i16> book: MdDts.adpcm_book;
+			if book is 0
+				guessed is true;
+			;;
+			else
+				ptr<i16> c: book + pvq:i * 8;
+				int x1: h:0;
+				int x2: h:1;
+				int x3: h:2;
+				int x4: h:3;
+				while int m: 0; m < 8; m++;
+					i64 pred: c:0 as i64 * x1 as i64 + c:1 as i64 * x2 as i64 + c:2 as i64 * x3 as i64 + c:3 as i64 * x4 as i64;
+					int v: (Clip23: o:m as i64 + ((pred + 4096) >> 13));
+					o:m is v;
+					x4 is x3;
+					x3 is x2;
+					x2 is x1;
+					x1 is v;
+				;;
+			;;
+		;;
+		h:0 is o:7;
+		h:1 is o:6;
+		h:2 is o:5;
+		h:3 is o:4;
+	[end]
+
+	[Clip23: i64 v: 0; : int]
+		if v > 8388607 return 8388607;
+		if v < -8388608 return -8388608;
+	[end: v as int]
+
+	# 8 indexes of bits bits each, two's complement
+	[Plain: int bits: 0;]
+		while int m: 0; m < 8; m++;
+			audio:m is (b.Signed: bits);
+		;;
+	[end]
+
+	[Huffs: int k: 0;]
+		while int m: 0; m < 8; m++;
+			audio:m is (Huff: k);
+		;;
+	[end]
+
+	# two block codes, each 4 indexes as the digits of a number in base levels (C.3.2)
+	[Blocks: int a: 0;]
+		int levels: 3 5 7 9 13 17 25;
+		int bits: 7 10 12 13 15 17 19;
+		int lv: levels:(a - 1);
+		int half: (lv - 1) >> 1;
+		while int k: 0; k < 2; k++;
+			int code: (b.Get: bits:(a - 1)) as int;
+			while int e: 0; e < 4; e++;
+				audio:(k * 4 + e) is code % lv - half;
+				code is code / lv;
+			;;
+			if code is not 0
+				throw 'damaged DTS data (a block code)';
+			;;
+		;;
+	[end]
+
+	# ---- the 32-band filter bank (C.3.6), for a channel's samples of the frame
+
+	[Synthesis: int ch: 0; int samples: 0;]
+		ptr<int> coef: addr MdDtsTables.fir_lossy;
+		if filts
+			coef is addr MdDtsTables.fir_perfect;
+		;;
+		ptr<i64> x: qx + ch * 512 * 8;
+		ptr<i64> z: qz + ch * 32 * 8;
+		ptr<int> o: out_ + ch * 4096 * 4;
+		int nsub: active:ch;
+		i64 sum[16];
+		i64 dif[16];
+		i64 zz[64];
+		unsafe
+			while int t: 0; t < samples; t++;
+				int xin[32];
+				while int i: 0; i < 32; i++;
+					int v: 0;
+					if i < nsub
+						v is sub:((ch * 32 + i) * 128 + t);
+						if v > 0x3FFFFFF
+							v is 0x3FFFFFF;
+						;;
+						if v < -0x3FFFFFF
+							v is -0x3FFFFFF;
+						;;
+					;;
+					xin:i is v;
+				;;
+				int j: 0;
+				while int k: 0; k < 16; k++;
+					i64 a: 0;
+					while int i: 0; i < 16; i++;
+						a++ (xin:(2 * i) + xin:(2 * i + 1)) as i64 * cos_a:j as i64;
+						j++;
+					;;
+					sum:k is a;
+				;;
+				j is 0;
+				while int k: 0; k < 16; k++;
+					i64 bb: xin:0 as i64 * cos_b:j as i64;
+					j++;
+					while int i: 1; i < 16; i++;
+						bb++ (xin:(2 * i) + xin:(2 * i - 1)) as i64 * cos_b:j as i64;
+						j++;
+					;;
+					i64 a: sum:k;
+					# (Q30 to Q4)
+					sum:k is (a + bb) >> 26;
+					dif:k is (a - bb) >> 26;
+				;;
+				# the history moves up by 32, and the new 32 go in its start
+				call Mem.Move: (x + 32 * 8) as ptr<u8> x as ptr<u8> (480 * 8) as u32;
+				while int k: 0; k < 16; k++;
+					x:k is (c3:k as i64 * sum:k) >> 24;
+					x:(31 - k) is (c4:k as i64 * dif:k) >> 24;
+				;;
+				# (the filter: Q30 coefficients on Q4 samples, kept as Q28 by taking 6 bits first)
+				while int i: 0; i < 32; i++;
+					int k: 31 - i;
+					i64 a: 0;
+					i64 c: 0;
+					int jj: 0;
+					while jj < 512
+						i64 xa: x:(i + jj);
+						i64 xb: x:(jj + k);
+						a++ (coef:(i + jj) as i64 >> 6) * (xa - xb);
+						c++ (coef:(32 + i + jj) as i64 >> 6) * (0 - xa - xb);
+						jj++ 64;
+					;;
+					zz:i is a;
+					zz:(32 + i) is c;
+				;;
+				ptr<int> out_t: o + t * 32 * 4;
+				while int i: 0; i < 32; i++;
+					i64 v: zz:i + z:i;
+					# (Q28 back to whole samples, times what the standard calls rScale: 128 times the
+					# square root of 2, as 741455 / 4096, the output other decoders give)
+					out_t:i is ((((v >> 12) * 741455) + 134217728) >> 28) as int;
+					z:i is zz:(32 + i);
+				;;
+			;;
+		;;
+	[end]
+
+	# the channels, mixed to two, as 16-bit samples into pcm
+	[Mixed: int n: 0;]
+		if mix_amode is not amode
+			str speakers: 'M';
+			if amode is 1 or amode is 2 or amode is 3 or amode is 4
+				speakers is 'LR';
+			;;
+			elif amode is 5
+				speakers is 'CLR';
+			;;
+			elif amode is 6
+				speakers is 'LRc';
+			;;
+			elif amode is 7
+				speakers is 'CLRc';
+			;;
+			elif amode is 8
+				speakers is 'LRlr';
+			;;
+			elif amode is 9
+				speakers is 'CLRlr';
+			;;
+			call mix.Layout: speakers;
+			mix_amode is amode;
+		;;
+		ptr<i16> pc: (addr pcm) + frames * 4;
+		int chans: pchs;
+		if chans > mix.n
+			chans is mix.n;
+		;;
+		unsafe
+			while int t: 0; t < n; t++;
+				i64 l: 0;
+				i64 r: 0;
+				while int c: 0; c < chans; c++;
+					i64 v: out_:(c * 4096 + t) as i64;
+					l++ v * mix.l:c as i64;
+					r++ v * mix.r:c as i64;
+				;;
+				# (Q14 shares on 24-bit samples: 22 bits off for 16-bit ones)
+				int lv: ((l + 2097152) >> 22) as int;
+				int rv: ((r + 2097152) >> 22) as int;
+				if lv > 32767
+					lv is 32767;
+				;;
+				if lv < -32768
+					lv is -32768;
+				;;
+				if rv > 32767
+					rv is 32767;
+				;;
+				if rv < -32768
+					rv is -32768;
+				;;
+				pc:(t * 2) is lv as i16;
+				pc:(t * 2 + 1) is rv as i16;
+			;;
+		;;
+		frames++ n;
+	[end]
+}

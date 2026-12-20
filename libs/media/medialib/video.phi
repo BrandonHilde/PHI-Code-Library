@@ -1,4 +1,4 @@
-# One video decoder, whatever the codec (VP8, VP9, H.264, HEVC, AV1, MPEG-1 and MPEG-2): packets in the order they're stored, pictures
+# One video decoder, whatever the codec (VP8, VP9, H.264, HEVC, AV1, MPEG-1 and MPEG-2, MPEG-4 Part 2): packets in the order they're stored, pictures
 # out in the order they're shown, each with its time. A picture taken is good until the next Decode.
 #
 #   ptr<MdVideo> v: (MdVideo.Open: m);       # 0 if medialib can't decode m's video (MdMedia.error)
@@ -27,6 +27,7 @@ use medialib.hevc;
 use medialib.av1;
 use medialib.vp9;
 use medialib.mpeg2;
+use medialib.mpeg4;
 
 struct.MdVideo
 {
@@ -39,6 +40,7 @@ struct.MdVideo
 	ptr<MdAv1> av1;
 	ptr<MdVp9> vp9;
 	ptr<MdMpeg2> mpeg2;
+	ptr<MdMpeg4> mpeg4;
 	bln vp8_ready;              # VP8: a picture from the last packet, not taken
 	i64 vp8_us;
 	i64 ahead_us;               # (Peek) when the next picture ready is shown
@@ -65,6 +67,8 @@ struct.MdVideo
 	int setup_now;              # which of m's setups it's set up for (MdMedia.SetupOf; 0: m.v_priv, as Open left it)
 	i64 in_order[17];           # (m.v_in_order) the times of packets whose pictures aren't taken yet, sorted
 	int in_order_n;
+	i64 given_us;               # (m.v_in_order, MPEG-4 Part 2) the last time given, and the step before it: for pictures
+	i64 given_step;             # past the packets' times (a packed AVI's B-VOPs that its empty chunks kept places for)
 	bln setup_flushed;          # (Setup: the pictures of the setup before have been let out)
 
 	[Decode: ptr<MdPacket> pk: 0;]
@@ -126,6 +130,20 @@ struct.MdVideo
 			;;
 			return got;
 		;;
+		if codec is MdMedia.CODEC_MPEG4
+			int got: (mpeg4.Decode: data pk.size pk.us);
+			if got < 0
+				error is mpeg4.error;
+				if m.v_in_order and in_order_n > 0
+					call Waited;
+				;;
+			;;
+			elif mpeg4.skipped > 0 and m.v_in_order
+				# (a VOP not coded: a picture that's not there, and its time with it)
+				call Unwait: pk.us;
+			;;
+			return got;
+		;;
 		if codec is MdMedia.CODEC_HEVC
 			int n: (hevc.Decode: data pk.size pk.us);
 			if n < 0
@@ -147,11 +165,27 @@ struct.MdVideo
 		;;
 	[end]
 
+	# a time of in_order taken out (the latest that's it)
+	[Unwait: i64 t: 0;]
+		int k: in_order_n - 1;
+		while k >= 0 and in_order:k is not t
+			k--;
+		;;
+		if k < 0 return;
+		in_order_n--;
+		while int i: k; i < in_order_n; i++;
+			in_order:i is in_order:(i + 1);
+		;;
+	[end]
+
 	# a picture ready: true, its time in ahead_us
 	[Peek: : bln]
 		if not (PeekOne) return false;
 		if m.v_in_order and in_order_n > 0
 			ahead_us is in_order:0;
+		;;
+		elif m.v_in_order and codec is MdMedia.CODEC_MPEG4 and given_step > 0
+			ahead_us is given_us + given_step;
 		;;
 	[end: true]
 
@@ -176,6 +210,11 @@ struct.MdVideo
 			ahead_us is (mpeg2.Ahead);
 			return true;
 		;;
+		if codec is MdMedia.CODEC_MPEG4
+			if mpeg4.ready_n is 0 return false;
+			ahead_us is (mpeg4.Ahead);
+			return true;
+		;;
 		if codec is MdMedia.CODEC_HEVC
 			if hevc.ready_n is 0 return false;
 			ahead_us is hevc.pics:(hevc.ready_q:0).us;
@@ -191,6 +230,13 @@ struct.MdVideo
 			us is in_order:0;
 			call Waited;
 		;;
+		elif m.v_in_order and codec is MdMedia.CODEC_MPEG4 and given_step > 0
+			us is given_us + given_step;
+		;;
+		if us > given_us
+			given_step is us - given_us;
+		;;
+		given_us is us;
 	[end: true]
 
 	[TakeOne: : bln]
@@ -249,6 +295,21 @@ struct.MdVideo
 			aspect_h is mpeg2.aspect_h;
 			return true;
 		;;
+		if codec is MdMedia.CODEC_MPEG4
+			if not (mpeg4.Take) return false;
+			out_y is mpeg4.out_y;
+			out_u is mpeg4.out_u;
+			out_v is mpeg4.out_v;
+			ys is mpeg4.ys;
+			uvs is mpeg4.uvs;
+			bit_depth is 8;
+			w is mpeg4.w;
+			h is mpeg4.h;
+			us is mpeg4.out_us;
+			aspect_w is mpeg4.aspect_w;
+			aspect_h is mpeg4.aspect_h;
+			return true;
+		;;
 		if codec is MdMedia.CODEC_HEVC
 			if not (hevc.Take) return false;
 			out_y is hevc.out_y;
@@ -290,6 +351,9 @@ struct.MdVideo
 		;;
 		if codec is MdMedia.CODEC_MPEG2
 			call mpeg2.Flush;
+		;;
+		if codec is MdMedia.CODEC_MPEG4
+			call mpeg4.Flush;
 		;;
 	[end]
 
@@ -336,6 +400,8 @@ struct.MdVideo
 	[Reset]
 		vp8_ready is false;
 		in_order_n is 0;
+		given_us is 0;
+		given_step is 0;
 		if codec is MdMedia.CODEC_AV1
 			call MdAv1Dec.Reset: av1;
 		;;
@@ -350,6 +416,9 @@ struct.MdVideo
 		;;
 		if codec is MdMedia.CODEC_MPEG2
 			call mpeg2.Reset;
+		;;
+		if codec is MdMedia.CODEC_MPEG4
+			call mpeg4.Reset;
 		;;
 	[end]
 
@@ -390,6 +459,9 @@ struct.MdVideo
 				matrix is 9;
 			;;
 			full is (vp9.out_color_range is 1);
+		;;
+		elif codec is MdMedia.CODEC_MPEG4
+			matrix is mpeg4.matrix;
 		;;
 		elif codec is MdMedia.CODEC_HEVC
 			matrix is hevc.own.matrix;
@@ -569,7 +641,7 @@ phi.MdVideo:Library
 
 	[Open: ptr<MdMedia> m: 0;]
 		if m is 0 or not m.has_video return 0 as ptr<MdVideo>;
-		if m.vcodec is not MdMedia.CODEC_VP8 and m.vcodec is not MdMedia.CODEC_H264 and m.vcodec is not MdMedia.CODEC_AV1 and m.vcodec is not MdMedia.CODEC_MPEG2 and m.vcodec is not MdMedia.CODEC_HEVC and m.vcodec is not MdMedia.CODEC_VP9
+		if m.vcodec is not MdMedia.CODEC_VP8 and m.vcodec is not MdMedia.CODEC_H264 and m.vcodec is not MdMedia.CODEC_AV1 and m.vcodec is not MdMedia.CODEC_MPEG2 and m.vcodec is not MdMedia.CODEC_HEVC and m.vcodec is not MdMedia.CODEC_VP9 and m.vcodec is not MdMedia.CODEC_MPEG4
 			MdMedia.error is 'a video codec medialib doesn't decode';
 			return 0 as ptr<MdVideo>;
 		;;
@@ -619,6 +691,22 @@ phi.MdVideo:Library
 			;;
 			return v;
 		;;
+		if v.codec is MdMedia.CODEC_MPEG4
+			v.mpeg4 is (MdMpeg4.New);
+			if v.mpeg4 is 0
+				free v;
+				return 0 as ptr<MdVideo>;
+			;;
+			if m.v_priv_len > 4
+				# (the video object layer, as MP4's esds, AVI's and Matroska's keep it)
+				int none: (v.mpeg4.Decode: m.v_priv m.v_priv_len 0);
+			;;
+			elif m.vcount > 0
+				# (or in the first packet only, which a seek may not start from)
+				call v.mpeg4.Headers: m.data + m.vpackets.pos m.vpackets.size;
+			;;
+			return v;
+		;;
 		if v.codec is MdMedia.CODEC_HEVC
 			v.hevc is (MdHevcDec.New);
 			if v.hevc is 0
@@ -663,6 +751,9 @@ phi.MdVideo:Library
 		;;
 		if v.vp9 is not 0
 			call MdVp9Dec.Free: v.vp9;
+		;;
+		if v.mpeg4 is not 0
+			call MdMpeg4.Free: v.mpeg4;
 		;;
 		free v;
 	[end]

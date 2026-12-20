@@ -209,11 +209,19 @@ phi.MdMpeg:Library
 				codec is MdMedia.CODEC_HEVC;
 				video is true;
 			;;
+			is 0x10
+				codec is MdMedia.CODEC_MPEG4;
+				video is true;
+			;;
 			is 0x81 0xC1
 				codec is MdMedia.CODEC_AC3;
 			;;
 			is 0x84 0x87 0xC2
 				codec is MdMedia.CODEC_EAC3;
+			;;
+			is 0x82 0x85 0x86 0x8A
+				# (DTS, and DTS-HD's, whose core is played)
+				codec is MdMedia.CODEC_DTS;
 			;;
 			is 0x06
 				# (private data: a descriptor says what it is, as DVB has it, or a registration does)
@@ -227,12 +235,18 @@ phi.MdMpeg:Library
 					elif tag is 0x7A
 						codec is MdMedia.CODEC_EAC3;
 					;;
+					elif tag is 0x7B
+						codec is MdMedia.CODEC_DTS;
+					;;
 					elif tag is 5 and len >= 4 and i + 6 <= n
 						if (MdMedia.Is: info + i + 2 'AC-3')
 							codec is MdMedia.CODEC_AC3;
 						;;
 						elif (MdMedia.Is: info + i + 2 'EAC3')
 							codec is MdMedia.CODEC_EAC3;
+						;;
+						elif (MdMedia.Is: info + i + 2 'DTS1') or (MdMedia.Is: info + i + 2 'DTS2') or (MdMedia.Is: info + i + 2 'DTS3')
+							codec is MdMedia.CODEC_DTS;
 						;;
 					;;
 					i++ 2 + len;
@@ -434,12 +448,18 @@ phi.MdMpeg:Library
 							call aes.Start: codec;
 						;;
 					;;
-					if id is 0xBD and size_ > 4 and b:0 >= 0x80 and b:0 <= 0x87
-						# (a DVD's AC-3: which of its sounds, how many frames start, and where the first does)
+					if id is 0xBD and size_ > 4 and b:0 >= 0x80 and b:0 <= 0x8F
+						# (a DVD's AC-3, or from 0x88 its DTS: which of its sounds, how many frames start,
+						# and where the first does)
 						if apid < 0
 							apid is 0xBD;
 							sub is b:0;
-							call aes.Start: MdMedia.CODEC_AC3;
+							if b:0 >= 0x88
+								call aes.Start: MdMedia.CODEC_DTS;
+							;;
+							else
+								call aes.Start: MdMedia.CODEC_AC3;
+							;;
 						;;
 						if apid is 0xBD and sub is b:0
 							call Piece: false b + 4 size_ - 4 pes_pts;
@@ -463,6 +483,7 @@ phi.MdMpeg:Library
 		while i + 5 < n and i < 256
 			if b:i is 0 and b:(i + 1) is 0 and b:(i + 2) is 1
 				if b:(i + 3) is 0xB3 return MdMedia.CODEC_MPEG2;
+				if (MdEs.Mpeg4At: b + i n - i) return MdMedia.CODEC_MPEG4;
 				if (b:(i + 3) is 0x40 or b:(i + 3) is 0x42 or b:(i + 3) is 0x46) and b:(i + 4) is 1 return MdMedia.CODEC_HEVC;
 				if (b:(i + 3) & 0x9F) is 7 or (b:(i + 3) is 9 and b:(i + 4) is not 0) return MdMedia.CODEC_H264;
 			;;

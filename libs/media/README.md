@@ -50,6 +50,8 @@ call MdMedia.Close: m;
 | AVIF | Pictures: 8, 10 and 12 bits, 4:2:0, 4:2:2, 4:4:4 and gray, lossless, alpha, grids, cropped, turned and mirrored; image sequences (that move: `MdAvif.OpenMoving`, through `MdMedia` and `MdVideo` as a video's track; without their alpha) | libavif 1's `avifdec`; a sequence's pictures, ffmpeg's (`test_video`'s `moving.avif`, every picture exact) | 53 made with `avifenc` (`tools/media/avif_check.py`): the decoded planes exact in all; pixels within 2, which is each decoder's own way of bringing up colours kept at half size. ICC profiles and HDR's curves aren't applied |
 | HEIC | Pictures, as phones take them: every depth and chroma above, grids, alpha, cropped, turned and mirrored, made from one another | libheif | The format's conformance pictures that have a still HEVC picture, and 28 made here: the planes exactly (`tools/media/heic_check.py`) |
 | MPEG TS and PS (VOB), MP4, QuickTime, Matroska, AVI, and streams by themselves (`.m2v`, `.m1v`) | MPEG-2 and MPEG-1 video: frame and field pictures, every kind of prediction, interlaced blocks, 4:2:0 and 4:2:2 (given out as 4:2:0) | ffmpeg's decoder, with its floating point inverse DCT (decoders may round theirs differently) | 21 made files and ten of ffmpeg's test clips (DVD, HDV, XDCAM, broadcasts in field pictures): every picture there, on time, the worst 57 dB from ffmpeg's. Frame dual prime is the one kind no clip had. 1920x1080 at 20 Mbit/s: about 74 pictures a second on one thread |
+| DTS, Matroska, MP4, MPEG TS and PS (DVD), AVI, WAV (DTS CDs' 14-bit words too) | DTS Coherent Acoustics, its core: mono to 5.1 (mixed to two, the LFE left out), Huffman and block codes, joint intensity, sum and difference, both filter banks, 16- and 14-bit streams either end first; DTS-HD's and DTS-ES's streams by their core (the extensions are passed over) | ffmpeg's decoder (`-c:a pcm_s16le`, and its unclipped channels for more than two), `tools/media/make_dts_test.py`, `sound_check.py` | Every sample within 1 in 14 files by ffmpeg's `dca` encoder (2026-12-19): stereo and mono 81 to 82 dB (the reference is ffmpeg's 16 bits, cut where ours are rounded), 4 to 6 channels 91 to 95 dB; every frame decoded its subband samples as the reference decoder does in its 24 bits (as ffmpeg does). Not done: ADPCM prediction and the high frequency vectors, whose codebooks the standard leaves out (see below) |
+| AVI, MP4, Matroska, MPEG TS, streams by themselves (`.m4v`) | MPEG-4 Part 2 video (DivX 4 and later, Xvid, ffmpeg's `mpeg4`, the `mp4v` of old MP4 and 3GP files): the Simple and Advanced Simple profiles: I-, P- and B-VOPs (direct prediction too), AC/DC prediction, H.263's and MPEG's quantisers (with matrices of their own), four vectors, unrestricted vectors, quarter samples, global motion (GMC, by any of 0 to 3 points, as Xvid makes it), not-coded VOPs, resync markers, DivX's and Xvid's packed B-VOPs (two VOPs in an AVI chunk), interlacing (field DCT, field prediction, B-VOPs' direct prediction from fields) | ffmpeg's decoder on one thread, told to use the inverse DCT medialib's is (`-threads 1 -idct simple`: the standard leaves each decoder its own, to IEEE 1180's accuracy), `tools/media/make_mpeg4_test.py`, `video_check.py`'s `mpeg4` set | Every picture the same to the bit (2026-12-19): the eight files `test_mpeg4` checks and the 21 of `video_check.py mpeg4` (ffmpeg's encoder with B-VOPs, quarter samples, four vectors, MPEG's quantiser, resync markers, interlacing, a size that isn't whole macroblocks, in AVI, MP4, Matroska, TS and alone; libxvid's with B-VOPs, quarter samples, global motion, MPEG's quantiser and interlacing, packed in AVI), and 300 pictures at 1280x720 of each, ffmpeg's and libxvid's. On more than one thread, ffmpeg 8.1 decodes an interlaced B-VOP's direct prediction from fields differently: its frame threads don't hand each other the field vectors it takes (each sees zeros), so the reference is made on one. One more picture than ffmpeg where a packed AVI ends with its pair (ffmpeg drops the B-VOP it held back). Against ffmpeg's decoding as it is by default (`-idct auto`: its NEON one on this Mac, and Xvid's own for an Xvid stream), the pictures drift by a step here and there until the next I-VOP: over 300 pictures at 1280x720 with I-VOPs 250 apart, libxvid's stream 54.5 dB at worst (57.6 dB on average), ffmpeg's 57.9 (66.5) |
 | AAC (ADTS and LATM), MP4, Matroska, AVI, MPEG TS and PS | HE-AAC, versions 1 and 2 (SBR and parametric stereo, said in any of the ways a stream can say it), and AAC of up to 8 channels, mixed to two | ffmpeg's decoder, and through it the standard's test streams | The standard's SBR and PS streams: 69 to 79 dB; random streams of every grid, coupling and header (`tools/media/sbr_streams.py`): 71 to 73 dB for SBR and 51 to 69 with parametric stereo, whose blocks that go between 20 and 34 bands decoders each do in their own way; 3 to 8 channels: 85 dB |
 | Ogg, WebM, MP4 | Opus: SILK, CELT and hybrid, every bandwidth, frame length (2.5 to 60 ms) and packet code (0 to 3), mono and stereo, changes of mode (with their redundant CELT frames); channel mapping family 1 (up to 8 channels, several streams) mixed to two | libopus 1.5.2 (ffmpeg's `-c:a libopus`), `tools/media/make_opus_test.py` | Files made by libopus's encoder (2026-12-14): SILK (narrow, medium and wide band; 10 to 60 ms; mono and stereo; in-band FEC data; a stream switching between all of them) the same to the bit; hybrid 97 to 98 dB, within 1; CELT 80 to 83 dB, within 2 (libopus's float build is the reference: against its float output before rounding, 87 to 89 dB); streams changing between hybrid and CELT 84 and 88 dB; 5.1 mixed to two 79 dB; every length the reference's (pre-skip, and the end by Ogg's granule position, WebM's DiscardPadding or MP4's edit) |
 
@@ -59,7 +61,7 @@ checking heap: none read past a block, none ended but in the decoder's own error
 
 The everyday test (`test_media`) checks VP8 and H.264 to the bit, MP3's length and samples, and
 Vorbis and AAC against those references (`tests/media/*.ref.raw`); `test_opus` checks a file of
-each Opus mode in each container (and 5.1); `test_sound` a file of each other sound codec, and `test_video` of each other container and video codec; all of them seeking, damaged files and headers it must refuse.
+each Opus mode in each container (and 5.1); `test_sound` a file of each other sound codec, and `test_video` of each other container and video codec; `test_mpeg4` of each kind of MPEG-4 Part 2, `test_dts` of DTS in each container; all of them seeking, damaged files and headers it must refuse.
 
 Opus is decoded at 200 to 600 times real time on a 64-bit Linux PC (2026-12-14: CELT stereo at
 128 kbit/s about 225 times, hybrid about 200, SILK about 600). A seek decodes from 80 ms before the
@@ -126,7 +128,35 @@ stream of film grain at 13.6 Mbit/s, the hardest kind for VP9 (most of the time 
 on one thread (32 without `vp9vec.phi`) and 83 on four. So 1080p at 30 pictures a second is real time on one thread,
 with or without the quicker loops.
 
-Not yet: VP9's profiles 1 and 3 (4:4:4, 4:2:2 and 4:4:0: refused by name); MPEG-4 Part 2 (DivX, Xvid); interlaced video shown as anything but whole frames; AV1's High and
+MPEG-4 Part 2 is written from the standard (ISO/IEC 14496-2) in `mpeg4.phi`. Its inverse DCT is ffmpeg's "simple" one
+(Michael Niedermayer's: its constants, cos(k pi / 16) times 2^14 with W4 one less, and its rounding, written here from that
+description), and where the standard leaves room or encoders went their own way it does as ffmpeg's decoder does, so that
+the two are the same to the bit: how far past the picture a reference reaches (its macroblocks' edge, or its own for Xvid
+before build 13, DivX before 5 and old ffmpeg), the DC kept for prediction (clipped, but for old Xvid and ffmpeg), the
+quarter sample filter's steps, global motion by more than one point (ffmpeg's way of putting the standard's warping in
+powers of two), and DivX's packed B-VOPs (told by its user data, "DivX503b1393p"; Xvid writes it too). 1280x720 from
+libxvid at 3 Mbit/s with two B-VOPs decodes at about 350 pictures a second on one thread of this Mac (an M-series, 2026-12-19,
+`tools/media/vbench.phi`, the best of a few runs), and 1920x1080 at 6 Mbit/s at about 155; ffmpeg's encoder's with quarter
+samples, four vectors and two B-VOPs, about 137 at 1280x720 and 63 at 1920x1080 (quarter samples' filter is most of it). Not yet, each refused by name: data
+partitioning (and its reversible codes), static sprites and perspective global motion (4 points), shapes,
+scalability, NEWPRED, reduced resolution VOPs, complexity estimation headers, studio profiles, more than 8 bits, and
+H.263's "short video header" streams; nor what ffmpeg does for old DivX 5 builds' quarter sample chroma and DivX 5.00's
+global motion. A damaged video packet shows the picture before's where it was, and decoding goes on at the next resync marker.
+
+DTS is written from the standard (ETSI TS 102 114: clause 5 and Annex C), its tables read from its own text by
+`tools/media/dts_tables.py`. Its subband samples are made in 24 bits as the reference decoder makes them (the step size
+times the scale factor kept to 23 bits, each sample to 24), which is what other decoders do; the filter bank works in 64
+bits, a minute of 5.1 at 1509 kbit/s decoding in about a second on this Mac (about 57 times real time on one thread).
+The standard leaves out two codebooks ("due to its extensive size, this table is not included here"): the ADPCM
+prediction coefficients' 4096 vectors and the high frequency subbands' 1024. Without them a subband an encoder coded with
+ADPCM prediction (ffmpeg's encoder does with `-dca_adpcm 1`) is decoded without its prediction, which leaves that
+subband's sound wrong (`d.guessed` says when), and the high frequency vectors (low bit rates) are left silent, which the
+standard allows. A program that has the codebooks under a licence that lets it may give them (`MdDts.Codebooks`).
+Not yet: more than five channels in the core (AMODE above 9, refused by name), the extensions' channels and rates (XCH,
+XXCH, X96, XBR, XLL, LBR: the core is played), dynamic range and dialogue normalisation (not applied, as ffmpeg doesn't by
+default), termination frames' partial last block.
+
+Not yet: VP9's profiles 1 and 3 (4:4:4, 4:2:2 and 4:4:0: refused by name); interlaced video shown as anything but whole frames; AV1's High and
 Professional profiles (12 bits, 4:2:2 and 4:4:4) and its large scale tiles and spatial layers; H.264's interlacing (fields, MBAFF), 4:2:2, 4:4:4 and more than 8 bits,
 and Baseline's slice groups (FMO); AAC's other profiles (Main,
 LTP, LD, xHE-AAC), its coupling channels (left out of the sound) and its blocks of 960 samples;
@@ -173,8 +203,8 @@ file opens with `MdSource.OpenFile`.
 | `MdVp8.New` → / `MdVp8.Free: d` | A VP8 decoder, which keeps the frames a stream's next frames are made from |
 | `d.Decode: frame length` → | 1: a picture (`d.out_y`, `out_u`, `out_v`, rows `d.ys` and `d.uvs` apart, `d.w` by `d.h`); 0: a frame not to show; -1: `d.error` says why |
 | `d.ToArgb: pixels` | The picture as `0xAARRGGBB` (BT.601, as libwebp converts) |
-| `MdVideo.Open: m` → / `MdVideo.Free: v` | A decoder for `m`'s video, whatever its codec (VP8, VP9, H.264, HEVC, AV1, MPEG-1 and MPEG-2), or 0 (`MdMedia.error`) |
-| `v.Decode: packet` → | A packet of `m.vpackets`, in order: how many pictures are ready, or -1 (`v.error` says why: each decoder has its own, as `MdH264`'s, `MdHevc`'s, `MdAv1`'s, `MdVp9`'s, `MdVp8`'s and `MdMpeg2`'s do, so threads that each decode a video don't share one), or `MdVideo.AGAIN`: the packet's of another setup than the last (a Media Source that changed quality) and pictures of the one before are still to take; take them and give it again |
+| `MdVideo.Open: m` → / `MdVideo.Free: v` | A decoder for `m`'s video, whatever its codec (VP8, VP9, H.264, HEVC, AV1, MPEG-1 and 2, MPEG-4 Part 2: `MdMedia.CODEC_MPEG4`), or 0 (`MdMedia.error`) |
+| `v.Decode: packet` → | A packet of `m.vpackets`, in order: how many pictures are ready, or -1 (`v.error` says why: each decoder has its own, as `MdH264`'s, `MdHevc`'s, `MdAv1`'s, `MdVp9`'s, `MdVp8`'s, `MdMpeg2`'s and `MdMpeg4`'s do, so threads that each decode a video don't share one), or `MdVideo.AGAIN`: the packet's of another setup than the last (a Media Source that changed quality) and pictures of the one before are still to take; take them and give it again |
 | `v.Setup: config n` → | Another setup (H.264's avcC, HEVC's hvcC, AV1's av1C) for the packets from now on, for a caller that has no `m.v_setups` (a decoder fed copies of packets on another thread): false while pictures of the one before are still to take |
 | `v.Peek` → / `v.Take` → | Whether a picture is ready (shown at `v.ahead_us`); taking it: `v.out_y`, `out_u`, `out_v`, rows `v.ys` and `v.uvs` apart, `v.w` by `v.h`, shown at `v.us`, good until the next `Decode`. Pictures come in the order they're shown. `v.bit_depth` is 8 (a byte a sample) or more (10-bit AV1; 10- and 12-bit VP9): each sample a `u16`, and `ys` and `uvs` still count bytes |
 | `v.Flush` / `v.Reset` | After the last packet (what the decoder holds back is ready) / before a seek (it goes on from a key frame; a stream that stopped at a packet it couldn't decode starts again too) |
@@ -193,6 +223,7 @@ file opens with `MdSource.OpenFile`.
 | `MdVorbis.New` → / `d.Header: packet length` → / `d.Decode: packet length` → | A Vorbis decoder by itself: its three headers, then audio packets into `d.pcm` |
 | `MdAvif.Decode: data length most` → | An AVIF picture's pixels, `0xAARRGGBB`, a row at a time from the top, `MdAvif.w` by `MdAvif.h` (free them); 0 with the reason in `MdAvif.error`. `MdAvif.ForImg` is the same for imagelib's `Img.avif`. One picture is read at a time: a thread that asks while another's is read waits for it (since 1.2.1; before, two at once got each other's) |
 | `MdAvif.OpenMoving: data length most` → / `NextMoving: mv px` → / `CloseMoving: mv` | A moving AVIF or HEIC (an image sequence; `MdAvif.Moves: data length` → says whether it is one), a picture at a time: `NextMoving` draws the next into `px` (`mv.w` by `mv.h`) and gives 1, with `mv.delay` the milliseconds it's shown, 0 at the end, -1 if it broke (`mv.error`). `MdAvif.ImgOpen`, `ImgNext` and `ImgClose` are the same for imagelib's `Img.avif_open`, `avif_next` and `avif_close` |
+| `MdDts.New` → / `d.Decode: frame length` → / `MdDts.Free: d` | A DTS decoder by itself: one frame or more (16- or 14-bit words, either end first) into `d.pcm`, left and right; -1 with the reason in `d.error`. `d.guessed`: a frame had ADPCM prediction it couldn't follow. `MdDts.Codebooks: adpcm hf` gives the two codebooks the standard leaves out (ADPCM's 4096 × 4 coefficients times 2^13, as `i16`; the high frequency subbands' 1024 × 32 elements times 24, as `i8`) |
 | `MdAac.New` → / `d.Config: asc length` → / `d.Decode: block length` → | An AAC decoder by itself: its AudioSpecificConfig, then raw data blocks into `d.pcm` (1024 frames, or 2048 with SBR). `d.Sniff: block length` first, if the configuration may not say there's SBR |
 | `MdAv1Dec.New` → / `MdAv1Dec.Free: d` | An AV1 decoder by itself (a `ptr<MdAv1>`) |
 | `MdAv1Dec.Configure: d av1c length` → / `MdAv1Dec.Decode: d sample length us` → | Its setup (an av1C's, from MP4 or WebM: the sequence header), then a temporal unit's OBUs: the pictures ready, or -1 (`d.error`) |
@@ -209,6 +240,8 @@ Everything else (`MdMp3Math`, `MdMp3Tables`, `MdMp3Bands`, `MdWebm`, `MdOgg`, `M
 `MdVp8Tables`, `MdVp8Bool`, `MdVp8Frame`, `MdVp8Mb`, `MdVorbisTables`, `MdVorbisBook`, `MdVorbisFloor`,
 `MdVorbisResidue`, `MdVorbisMapping`, `MdAacTables`, `MdSbr`, `MdPs`, `MdSbrTables`, `MdLatm`, `MdMpeg2`, `MdMpeg2Tables`, `MdOpusStream`, `MdOpusRange`, `MdOpusSilk`,
 `MdOpusCelt` and the rest of `MdOpus*`, `MdAv1` (the decoder's state) and the rest of `MdAv1*`, `MdVp9` (the decoder's state) and the rest of `MdVp9*` (but `MdVp9Dec` and `MdVp9Vec`), `MdIvf`, `MdH264Tables`, `MdH264Bits`, `MdH264Cabac`,
+`MdVorbisResidue`, `MdVorbisMapping`, `MdAacTables`, `MdSbr`, `MdPs`, `MdSbrTables`, `MdLatm`, `MdMpeg2`, `MdMpeg2Tables`, `MdMpeg4`, `MdMpeg4Pic`, `MdMpeg4Tables`, `MdDtsTables`, `MdOpusStream`, `MdOpusRange`, `MdOpusSilk`,
+`MdOpusCelt` and the rest of `MdOpus*`, `MdAv1` (the decoder's state) and the rest of `MdAv1*`, `MdH264Tables`, `MdH264Bits`, `MdH264Cabac`,
 `MdH264Sps`, `MdH264Pps`, `MdH264Pic`, `MdH264Rec`, `MdH264Loop`, `MdH264Cavlc`) is how it works, and
 may change.
 
@@ -223,6 +256,7 @@ so that a small file can't ask for gigabytes:
 | VP8 | 16384 by 16384 (the most VP8's 14-bit sizes give) | |
 | H.264 | 8192 by 4352 (35,651,584) | at most 1024 macroblocks each way |
 | VP9 (`MdVp9Dec.MOST_PIXELS`) | 8192 by 4352 (35,651,584) | at most 65536 each way (`MOST_SIDE`, what VP9's sizes can say) |
+| MPEG-4 Part 2 (`MdMpeg4.MOST_PIXELS`; `v.mpeg4.limit`) | 8192 by 4352 (35,651,584), from its video object layer's size | |
 | AV1 (`MdAv1Dec.MOST_PIXELS`) | 8192 by 4352 (35,651,584: AV1's levels 6 to 6.3) | at most 16384 by 9216 (`MOST_WIDE`, `MOST_HIGH`) and 4096 tiles (`MOST_TILES`, the specification's most); the widest of the frame's coded and upscaled (superres) widths counts |
 
 A frame past them is refused with a reason (the decoder's `Decode` answers -1) before anything its
@@ -243,6 +277,14 @@ size sets is made.
   PacketVideo AAC decoder in Android's source and Ittiam's libxaac (both Apache 2.0); the Huffman
   codebooks, the filter bank's window and the noise, which no formula gives, are read from those two by
   `tools/media/sbr_tables.py`. In floating point, unlike the rest.
+- MPEG-4 Part 2: written from the standard (ISO/IEC 14496-2), its code tables read by `tools/media/mpeg4_tables.py`
+  from the PacketVideo MPEG-4 decoder in Android's source (Apache 2.0), which checks each set of codes is whole and the
+  escapes' largest levels and runs are what the codes give. Where it does as ffmpeg's decoder does (above), that's from
+  comparing the two, picture by picture; no ffmpeg code is in it.
+- DTS: written from ETSI TS 102 114 (V1.6.1 of 2019, and V1.2.1 of 2002, whose tables are laid out a column each: its
+  Huffman books and perfect reconstruction filter are taken from there), its tables read from the two PDFs' own text by
+  `tools/media/dts_tables.py`, which checks every Huffman book is a whole prefix code of its levels and the same in both
+  where both can be read whole, and the block codes against C.3.2's rule (V.7 has a misprint: 47 for 147).
 - AC-3 and E-AC-3: written from ATSC A/52B (the 2005 edition, as the FreeBSD project's
   people.freebsd.org has it), its tables read from its text by `tools/media/ac3_tables.py`, which
   checks each against what's known of it.
@@ -294,7 +336,9 @@ size sets is made.
   `sound/`, made sounds in the other sound codecs (`tools/media/make_sound_test.py`).
   `sound/` and `video/` aren't in the repository: make them with that and
   `tools/media/make_video_test.py` (they need ffmpeg; another version of it than 7.1's may make them a
-  little differently) before running `test_sound` and `test_video`, which stop without them.
+  little differently) before running `test_sound` and `test_video`, which stop without them; and
+  `video/`'s MPEG-4 Part 2 files with `tools/media/make_mpeg4_test.py` (ffmpeg with libxvid) before `test_mpeg4`, and
+  `sound/`'s DTS files with `tools/media/make_dts_test.py` before `test_dts`.
 
 The AV1, VP9 and Opus test files aren't in the repository, which keeps to code and documents: `test_opus`
 needs `make_opus_test.py` run first (with ffmpeg), `test_vp9` and `test_vp9_fuzz` need
