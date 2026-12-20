@@ -1,4 +1,4 @@
-# One video decoder, whatever the codec (VP8, H.264, AV1, MPEG-1 and MPEG-2): packets in the order they're stored, pictures
+# One video decoder, whatever the codec (VP8, VP9, H.264, HEVC, AV1, MPEG-1 and MPEG-2): packets in the order they're stored, pictures
 # out in the order they're shown, each with its time. A picture taken is good until the next Decode.
 #
 #   ptr<MdVideo> v: (MdVideo.Open: m);       # 0 if medialib can't decode m's video (MdMedia.error)
@@ -16,8 +16,8 @@
 #
 # The picture taken: planes out_y, out_u and out_v (4:2:0: U and V are (w + 1) / 2 by (h + 1) / 2),
 # rows ys (Y) and uvs (U, V) bytes apart. Its samples are bit_depth bits: 8, one u8 each; or 10 (AV1's
-# Main profile can be), one u16 each (two bytes, in the system's own order), and ys and uvs still
-# count bytes. VP8 and H.264 are always 8 bits. ToArgb and ArgbRows take either.
+# Main profile and VP9's profile 2 can be), one u16 each (two bytes, in the system's own order), and ys
+# and uvs still count bytes. VP8 and H.264 are always 8 bits. ToArgb and ArgbRows take either.
 
 use memory.mem;
 use medialib.media;
@@ -25,6 +25,7 @@ use medialib.vp8;
 use medialib.h264;
 use medialib.hevc;
 use medialib.av1;
+use medialib.vp9;
 use medialib.mpeg2;
 
 struct.MdVideo
@@ -36,6 +37,7 @@ struct.MdVideo
 	ptr<MdH264> h264;
 	ptr<MdHevc> hevc;
 	ptr<MdAv1> av1;
+	ptr<MdVp9> vp9;
 	ptr<MdMpeg2> mpeg2;
 	bln vp8_ready;              # VP8: a picture from the last packet, not taken
 	i64 vp8_us;
@@ -106,6 +108,13 @@ struct.MdVideo
 			;;
 			return got;
 		;;
+		if codec is MdMedia.CODEC_VP9
+			int got: (MdVp9Dec.Decode: vp9 data pk.size as int pk.us);
+			if got < 0
+				error is vp9.error;
+			;;
+			return got;
+		;;
 		if codec is MdMedia.CODEC_MPEG2
 			int got: (mpeg2.Decode: data pk.size pk.us);
 			if got < 0
@@ -157,6 +166,11 @@ struct.MdVideo
 			ahead_us is av1.shown:0.us;
 			return true;
 		;;
+		if codec is MdMedia.CODEC_VP9
+			if vp9.shown_n is 0 return false;
+			ahead_us is vp9.shown_us:0;
+			return true;
+		;;
 		if codec is MdMedia.CODEC_MPEG2
 			if mpeg2.ready_n is 0 return false;
 			ahead_us is (mpeg2.Ahead);
@@ -205,6 +219,19 @@ struct.MdVideo
 			w is av1.w;
 			h is av1.h;
 			us is av1.out_us;
+			return true;
+		;;
+		if codec is MdMedia.CODEC_VP9
+			if not (MdVp9Dec.Take: vp9) return false;
+			out_y is vp9.out_y;
+			out_u is vp9.out_u;
+			out_v is vp9.out_v;
+			ys is vp9.ys;
+			uvs is vp9.uvs;
+			bit_depth is vp9.out_bit_depth;
+			w is vp9.w;
+			h is vp9.h;
+			us is vp9.out_us;
 			return true;
 		;;
 		if codec is MdMedia.CODEC_MPEG2
@@ -312,6 +339,9 @@ struct.MdVideo
 		if codec is MdMedia.CODEC_AV1
 			call MdAv1Dec.Reset: av1;
 		;;
+		if codec is MdMedia.CODEC_VP9
+			call MdVp9Dec.Reset: vp9;
+		;;
 		if codec is MdMedia.CODEC_H264
 			call h264.Reset;
 		;;
@@ -346,6 +376,20 @@ struct.MdVideo
 		;;
 		elif codec is MdMedia.CODEC_MPEG2
 			matrix is mpeg2.matrix;
+		;;
+		elif codec is MdMedia.CODEC_VP9
+			# (its color spaces: 0 unknown, 1 BT.601, 2 BT.709, 3 SMPTE 170, 4 SMPTE 240, 5 BT.2020)
+			matrix is 2;
+			if vp9.out_color_space is 1 or vp9.out_color_space is 3
+				matrix is 6;
+			;;
+			elif vp9.out_color_space is 2 or vp9.out_color_space is 4
+				matrix is 1;
+			;;
+			elif vp9.out_color_space is 5
+				matrix is 9;
+			;;
+			full is (vp9.out_color_range is 1);
 		;;
 		elif codec is MdMedia.CODEC_HEVC
 			matrix is hevc.own.matrix;
@@ -525,7 +569,7 @@ phi.MdVideo:Library
 
 	[Open: ptr<MdMedia> m: 0;]
 		if m is 0 or not m.has_video return 0 as ptr<MdVideo>;
-		if m.vcodec is not MdMedia.CODEC_VP8 and m.vcodec is not MdMedia.CODEC_H264 and m.vcodec is not MdMedia.CODEC_AV1 and m.vcodec is not MdMedia.CODEC_MPEG2 and m.vcodec is not MdMedia.CODEC_HEVC
+		if m.vcodec is not MdMedia.CODEC_VP8 and m.vcodec is not MdMedia.CODEC_H264 and m.vcodec is not MdMedia.CODEC_AV1 and m.vcodec is not MdMedia.CODEC_MPEG2 and m.vcodec is not MdMedia.CODEC_HEVC and m.vcodec is not MdMedia.CODEC_VP9
 			MdMedia.error is 'a video codec medialib doesn't decode';
 			return 0 as ptr<MdVideo>;
 		;;
@@ -551,6 +595,14 @@ phi.MdVideo:Library
 			if not (MdAv1Dec.Configure: v.av1 m.v_priv m.v_priv_len as int)
 				MdMedia.error is v.av1.error;
 				call Free: v;
+				return 0 as ptr<MdVideo>;
+			;;
+			return v;
+		;;
+		if v.codec is MdMedia.CODEC_VP9
+			v.vp9 is (MdVp9Dec.New);
+			if v.vp9 is 0
+				free v;
 				return 0 as ptr<MdVideo>;
 			;;
 			return v;
@@ -608,6 +660,9 @@ phi.MdVideo:Library
 		;;
 		if v.mpeg2 is not 0
 			call MdMpeg2.Free: v.mpeg2;
+		;;
+		if v.vp9 is not 0
+			call MdVp9Dec.Free: v.vp9;
 		;;
 		free v;
 	[end]

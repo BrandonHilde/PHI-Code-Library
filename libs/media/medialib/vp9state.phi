@@ -1,0 +1,257 @@
+# VP9's decoder state: the pictures it makes and keeps, what it knows of each 8x8 of a frame, its
+# probabilities and their counts, and the decoder itself (MdVp9). The methods are MdVp9Dec's
+# (vp9.phi), the tiles' (MdVp9Tile, vp9tile.phi), MdVp9Recon's (vp9recon.phi) and MdVp9Loop's
+# (vp9loop.phi).
+
+use medialib.vp9tables;
+
+# A picture: its planes (u8 samples at 8 bits; u16, bps 2, above), and the motion vectors of each 8x8
+# a later frame predicts its own from
+struct.MdVp9Pic
+{
+	int refs;                   # reference slots, the output queue and the frame being made holding it
+	ptr<u8> mem;
+	ptr<u8> plane[3];
+	int stride[3];              # bytes from row to row
+	int w;                      # its size (Y's; U and V are (w + ss_x) >> ss_x by (h + ss_y) >> ss_y)
+	int h;
+	int cw;
+	int ch;
+	int alloc_w;                # what its planes have room for (64-aligned)
+	int alloc_h;
+	int bps;
+	int bit_depth;
+	int ss_x;
+	int ss_y;
+	int color_space;
+	int color_range;
+	ptr<int> mvs;               # an 8x8's [mv0, mv1, ref0 + 1 + (ref1 + 1) * 256], mi_rows by mi_cols
+	int mvs_room;
+	int mi_rows;
+	int mi_cols;
+	i64 us;
+}
+
+# What's known of a block: kept at its top left 8x8 (MdVp9.mi), the others pointing to it (MdVp9.grid)
+struct.MdVp9Mi
+{
+	int mv0;                    # (motion vectors: row in the low 16 bits, column in the high)
+	int mv1;
+	int bmv[8];                 # a block under 8x8's: its four 4x4s' [block * 2 + ref]
+	u8 sb_type;
+	u8 skip;
+	u8 tx_size;
+	u8 mode;                    # its y mode (a block under 8x8's: its last 4x4's)
+	u8 uv_mode;
+	u8 interp;
+	u8 segment;
+	u8 seg_pred;
+	i8 ref0;                    # 0 intra, 1 last, 2 golden, 3 altref
+	i8 ref1;                    # -1 if none
+	u8 sub_modes[4];            # a block under 8x8's intra modes
+}
+
+# A frame context: every probability that's coded with (libvpx's FRAME_CONTEXT)
+struct.MdVp9Probs
+{
+	u8 coef[1728];              # [tx size][plane type][ref][band][context][3]
+	u8 y_mode[36];
+	u8 uv_mode[90];
+	u8 partition[48];
+	u8 interp[8];
+	u8 inter_mode[21];
+	u8 intra_inter[4];
+	u8 comp_inter[5];
+	u8 single_ref[10];
+	u8 comp_ref[5];
+	u8 tx[12];                  # 32x32's [2][3], 16x16's [2][2], 8x8's [2][1]
+	u8 skip[3];
+	u8 mv[69];                  # joints[3], then each component's 33 (MdVp9Tables.mv's layout)
+	bln initialized;
+}
+
+# What a frame decoded, to adapt the probabilities by (libvpx's FRAME_COUNTS)
+struct.MdVp9Counts
+{
+	int coef[2304];             # [tx][plane][ref][band][ctx][zero one more eob]
+	int eob_branch[576];        # [tx][plane][ref][band][ctx]
+	int y_mode[40];
+	int uv_mode[100];
+	int partition[64];
+	int interp[12];
+	int inter_mode[28];
+	int intra_inter[8];
+	int comp_inter[10];
+	int single_ref[20];         # [ctx][which][bit]
+	int comp_ref[10];
+	int tx32[8];                # [ctx][size]
+	int tx16[6];
+	int tx8[4];
+	int skip[6];
+	int mv_joints[4];
+	int mv_sign[4];             # [comp][bit]
+	int mv_classes[22];
+	int mv_class0[4];
+	int mv_bits[40];            # [comp][bit][value]
+	int mv_class0_fp[16];       # [comp][class0][fp]
+	int mv_fp[8];
+	int mv_class0_hp[4];
+	int mv_hp[4];
+}
+
+# A 64x64's loop filter masks (libvpx's LOOP_FILTER_MASK): bit (row * 8 + col) for each 8x8 of Y, (row * 4 +
+# col) for 4:2:0's U and V
+struct.MdVp9Lfm
+{
+	u64 left_y[4];
+	u64 above_y[4];
+	u64 int_4x4_y;
+	u16 left_uv[4];
+	u16 above_uv[4];
+	u16 int_4x4_uv;
+	u8 lfl_y[64];
+}
+
+struct.MdVp9
+{
+	str error: [120];
+	u32 limit;                  # the most pixels a frame may have
+	method<ptr<u8> int> run_jobs;   # the program's threads, if it gives them (MdVp9Dec.Job)
+	method<int> idle;           # what a thread waiting for another's row does, if the program says
+	bln skip_loop;              # (for checking: the loop filter left out, as ffmpeg's -skip_loop_filter all)
+	int jobs_kind;
+	bln job_failed;
+	str job_error: [120];
+	lock job_lock;
+
+	# ---------------------------------------------------------------- the frame's header
+	ptr<u8> hb;                 # (the uncompressed header's bytes, hn of them, read at bit hp)
+	int hn;
+	int hp;
+	int profile;
+	int show_existing;
+	int frame_type;             # 0 key frame, 1 not
+	int show_frame;
+	int error_res;
+	int intra_only;
+	int reset_ctx;
+	int refresh;                # refresh_frame_flags
+	int ref_idx[3];
+	int sign_bias[4];           # by reference frame (0 intra, 1 last, 2 golden, 3 altref)
+	int allow_hp;
+	int interp_filter;          # 0 regular, 1 smooth, 2 sharp, 3 bilinear, 4 switchable
+	int refresh_ctx;
+	int parallel;               # frame_parallel_decoding_mode
+	int ctx_idx;
+	int width;
+	int height;
+	int bit_depth;
+	int color_space;
+	int color_range;
+	int ss_x;
+	int ss_y;
+	int filter_level;
+	int sharpness;
+	int last_sharpness;
+	int delta_enabled;
+	int ref_deltas[4];
+	int mode_deltas[2];
+	int base_q;
+	int dq_y_dc;
+	int dq_uv_dc;
+	int dq_uv_ac;
+	bln lossless;
+	int seg_enabled;
+	int seg_update_map;
+	int seg_temporal;
+	int seg_update_data;
+	int seg_abs;
+	u8 seg_tree[7];
+	u8 seg_pred_probs[3];
+	int seg_feature[32];        # [segment][feature]: enabled
+	int seg_data[32];
+	int log2_cols;
+	int log2_rows;
+	int tx_mode;
+	int ref_mode;               # 0 single, 1 compound, 2 select
+	int comp_fixed;
+	int comp_var0;
+	int comp_var1;
+	int header_size;            # the compressed header's bytes
+	bln counting;               # (not error resilient or frame parallel: probabilities adapt)
+	int yq[16];                 # [segment][dc, ac]: Y's quantizer steps; U's and V's
+	int uvq[16];
+
+	# what the frame before was
+	int last_width;
+	int last_height;
+	int last_show;
+	int last_type;
+	int last_intra_only;
+	bln use_prev;               # the last frame's motion vectors are candidates
+	bln need_key;               # (after an error or a reset: nothing until a key frame)
+
+	# ---------------------------------------------------------------- probabilities
+	MdVp9Probs fc;
+	MdVp9Probs saved[4];
+	MdVp9Counts counts;
+
+	# ---------------------------------------------------------------- pictures
+	ptr<MdVp9Pic> ref_map[8];
+	ptr<MdVp9Pic> refs[3];      # the frame's last, golden and altref
+	int scale_x[3];             # their scale factors (14 bits fixed point; -1 if they can't be used)
+	int scale_y[3];
+	int step_x[3];
+	int step_y[3];
+	ptr<MdVp9Pic> cur;
+	ptr<MdVp9Pic> prev;         # the frame decoded last (its motion vectors)
+	ptr<MdVp9Pic> shown[16];
+	i64 shown_us[16];
+	int shown_n;
+	ptr<MdVp9Pic> taken;
+	ptr<MdVp9Pic> spare[8];
+	int spare_n;
+	i64 sample_us;
+
+	# the picture taken: its planes, rows ys and uvs bytes apart, w by h, shown at out_us
+	ptr<u8> out_y;
+	ptr<u8> out_u;
+	ptr<u8> out_v;
+	int ys;
+	int uvs;
+	int w;
+	int h;
+	i64 out_us;
+	int out_bit_depth;
+	int out_color_space;
+	int out_color_range;
+
+	# ---------------------------------------------------------------- the frame's arrays
+	int mi_cols;
+	int mi_rows;
+	int sb_cols;
+	int sb_rows;
+	int mi_room;                # cells the arrays below have room for
+	int cols_room;              # 8x8 columns the above contexts have room for (a multiple of 8)
+	ptr<MdVp9Mi> mi;            # mi_rows by mi_cols
+	ptr<int> grid;              # each cell: its block's cell
+	ptr<u8> seg_map[2];         # segments by cell: this frame's, the last's
+	int seg_cur;
+	ptr<u8> above_part;         # partition contexts by 8x8 column
+	ptr<u8> above_nz;           # nonzero contexts by 4x4 column: Y's (cols_room * 2), then U's and V's
+	ptr<MdVp9Lfm> lfm;          # sb_rows by sb_cols
+	volatile ptr<int> lf_done;  # (the loop filter on threads: 64x64s done of each row)
+	u8 lvl[256];                # loop filter levels [segment][ref][mode]
+	u8 lim[64];                 # by level: limit, block limit, high edge variance threshold
+	u8 mblim[64];
+	u8 hev[64];
+
+	# ---------------------------------------------------------------- tiles
+	int tile_cols;
+	int tile_rows;
+	int tile_row;               # (the row being decoded)
+	ptr<u8> tile_data[256];     # each tile's bytes [row * 64 + col]
+	int tile_size[256];
+	ptr<u8> tiles[64];          # a tile column's worker (an MdVp9Tile)
+	int tiles_n;
+}

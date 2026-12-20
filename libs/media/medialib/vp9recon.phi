@@ -1,0 +1,1066 @@
+# VP9's samples made, for 8-bit video (vp9hbd.phi has the same for 10 and 12 bits): intra prediction
+# from the samples around a transform block, the inverse transforms added to a prediction, and
+# inter prediction from up to two reference pictures, moved by motion vectors to a sixteenth of a
+# sample and scaled when a reference is of another size. Each is libvpx's (vp9_reconintra.c,
+# vpx_dsp/intrapred.c, vp9/decoder/vp9_decodeframe.c's dec_build_inter_predictors, vpx_convolve.c,
+# vp9_idct.c, inv_txfm.c), which the VP9 specification's prediction processes describe.
+#
+# A tile's scratch memory (MdVp9Tile.scratch, SCRATCH bytes) holds the samples around an intra block
+# and an inter block's edge copies and filtered rows.
+
+use memory.mem;
+use medialib.vp9tables;
+use medialib.vp9state;
+use medialib.vp9dct;
+use medialib.vp9tile;
+use medialib.vp9hbd;
+
+phi.MdVp9Recon:Library
+{
+	const int ABOVE: 64;                # the row above (ABOVE - 1 is the sample above and left), up to 64 samples
+	const int LEFT: 320;                # the column left, up to 32
+	const int BORDER: 384;              # (D135's border, up to 63 samples)
+	const int EDGE: 640;                # an inter block's edge copy, ES samples from row to row
+	const int ES: 160;
+	const int TMP: 52224;               # filtered rows (64 samples a row)
+	const int IDCT: 70912;              # a transform's column
+	const int SCRATCH: 79104;
+
+	# fast loops, where the program has them (64-bit: vp9vec.phi's)
+	method<ptr<u8> int ptr<u8> int int int int int ptr<i16> bln> fast_filter;
+	bln fast_ready;
+
+	# ---------------------------------------------------------------- intra
+
+	# Transform block (col, row) (in 4x4s from the block's corner) of plane predicted by mode: the block is
+	# 2^n4wl 4x4s across
+	[Intra: ptr<MdVp9Tile> t: 0; int plane: 0; int col: 0; int row: 0; int tx: 0; int mode: 0; int n4wl: 0;]
+		ptr<MdVp9> d: t.d;
+		ptr<MdVp9Pic> pic: d.cur;
+		if pic.bps is 2
+			call MdVp9Hbd.Intra: t plane col row tx mode n4wl;
+			return;
+		;;
+		int ssx: 0;
+		int ssy: 0;
+		if plane > 0
+			ssx is d.ss_x;
+			ssy is d.ss_y;
+		;;
+		int x0: ((t.mi_col * 8) >> ssx) + col * 4;
+		int y0: ((t.mi_row * 8) >> ssy) + row * 4;
+		int stride: pic.stride:plane;
+		ptr<u8> dst: pic.plane:plane + y0 * stride + x0;
+		int bs: 4 << tx;
+		bln have_top: (row > 0 or t.up is not 0);
+		bln have_left: (col > 0 or t.left is not 0);
+		bln have_right: ((col + (1 << tx)) < (1 << n4wl));
+		int fw: (d.mi_cols * 8) >> ssx;
+		int fh: (d.mi_rows * 8) >> ssy;
+		ptr<u8> up: t.scratch + ABOVE;
+		ptr<u8> left: t.scratch + LEFT;
+		unsafe
+			# (which samples each mode needs: libvpx's extend_modes)
+			bln need_left: (mode is not 1 and mode is not 3 and mode is not 8);
+			bln need_above: (mode is 0 or mode is 1 or mode is 4 or mode is 5 or mode is 6 or mode is 9);
+			bln need_right: (mode is 3 or mode is 8);
+			if need_left
+				if have_left
+					int n: bs;
+					if t.to_bottom < 0 and y0 + bs > fh
+						n is fh - y0;
+					;;
+					ptr<u8> s: dst - 1;
+					while int i: 0; i < n; i++;
+						left:i is s:0;
+						s is s + stride;
+					;;
+					while int i: n; i < bs; i++;
+						left:i is left:(n - 1);
+					;;
+				;;
+				else
+					call Mem.Fill: left 129 bs;
+				;;
+			;;
+			if need_above
+				if have_top
+					ptr<u8> s: dst - stride;
+					int n: bs;
+					if t.to_right < 0 and x0 + bs > fw
+						n is fw - x0;
+					;;
+					call Mem.Copy: up s n;
+					while int i: n; i < bs; i++;
+						up:i is up:(n - 1);
+					;;
+					up:(-1) is 129;
+					if have_left
+						up:(-1) is s:(-1);
+					;;
+				;;
+				else
+					call Mem.Fill: up - 1 127 bs + 1;
+				;;
+			;;
+			if need_right
+				if have_top
+					ptr<u8> s: dst - stride;
+					int n: bs;
+					if t.to_right < 0
+						if x0 + 2 * bs <= fw
+							if have_right and bs is 4
+								n is 2 * bs;
+							;;
+						;;
+						elif x0 + bs <= fw
+							if have_right and bs is 4
+								n is fw - x0;
+							;;
+						;;
+						else
+							n is fw - x0;
+						;;
+					;;
+					elif have_right and bs is 4
+						n is 8;
+					;;
+					call Mem.Copy: up s n;
+					while int i: n; i < 2 * bs; i++;
+						up:i is up:(n - 1);
+					;;
+				;;
+				else
+					call Mem.Fill: up 127 2 * bs;
+				;;
+			;;
+			if mode is 0
+				call Dc: dst stride bs up left have_left have_top;
+			;;
+			elif mode is 1
+				while int r: 0; r < bs; r++;
+					call Mem.Copy: dst + r * stride up bs;
+				;;
+			;;
+			elif mode is 2
+				while int r: 0; r < bs; r++;
+					call Mem.Fill: dst + r * stride left:r bs;
+				;;
+			;;
+			elif mode is 9
+				int tl: up:(-1);
+				while int r: 0; r < bs; r++;
+					ptr<u8> o: dst + r * stride;
+					int lr: left:r - tl;
+					while int c: 0; c < bs; c++;
+						int v: lr + up:c;
+						if v < 0
+							v is 0;
+						;;
+						elif v > 255
+							v is 255;
+						;;
+						o:c is v as u8;
+					;;
+				;;
+			;;
+			elif bs is 4
+				call Dir4: dst stride mode up left;
+			;;
+			else
+				call Dir: dst stride bs mode up left t.scratch + BORDER;
+			;;
+		;;
+	[end]
+
+	[Dc: ptr<u8> dst: 0; int stride: 0; int bs: 4; ptr<u8> up: 0; ptr<u8> left: 0; bln have_left: false; bln have_top: false;]
+		int v: 128;
+		unsafe
+			if have_left and have_top
+				int sum: 0;
+				while int i: 0; i < bs; i++;
+					sum++ up:i + left:i;
+				;;
+				v is (sum + bs) / (2 * bs);
+			;;
+			elif have_left
+				int sum: 0;
+				while int i: 0; i < bs; i++;
+					sum++ left:i;
+				;;
+				v is (sum + (bs >> 1)) / bs;
+			;;
+			elif have_top
+				int sum: 0;
+				while int i: 0; i < bs; i++;
+					sum++ up:i;
+				;;
+				v is (sum + (bs >> 1)) / bs;
+			;;
+			while int r: 0; r < bs; r++;
+				call Mem.Fill: dst + r * stride v as u8 bs;
+			;;
+		;;
+	[end]
+
+	[Avg2: int a: 0; int b: 0;]
+	[end: ((a + b + 1) >> 1) as u8]
+
+	[Avg3: int a: 0; int b: 0; int c: 0;]
+	[end: ((a + 2 * b + c + 2) >> 2) as u8]
+
+	# the directional modes of 4x4s (libvpx's vpx_*_predictor_4x4_c)
+	[Dir4: ptr<u8> d: 0; int s: 0; int mode: 0; ptr<u8> up: 0; ptr<u8> left: 0;]
+		unsafe
+			int A: up:0;
+			int B: up:1;
+			int C: up:2;
+			int D: up:3;
+			int E: up:4;
+			int F: up:5;
+			int G: up:6;
+			int H: up:7;
+			int I: left:0;
+			int J: left:1;
+			int K: left:2;
+			int L: left:3;
+			int X: up:(-1);
+			ptr<u8> r0: d;
+			ptr<u8> r1: d + s;
+			ptr<u8> r2: d + 2 * s;
+			ptr<u8> r3: d + 3 * s;
+			if mode is 3
+				# D45
+				r0:0 is (Avg3: A B C);
+				r0:1 is (Avg3: B C D);
+				r1:0 is r0:1;
+				r0:2 is (Avg3: C D E);
+				r1:1 is r0:2;
+				r2:0 is r0:2;
+				r0:3 is (Avg3: D E F);
+				r1:2 is r0:3;
+				r2:1 is r0:3;
+				r3:0 is r0:3;
+				r1:3 is (Avg3: E F G);
+				r2:2 is r1:3;
+				r3:1 is r1:3;
+				r2:3 is (Avg3: F G H);
+				r3:2 is r2:3;
+				r3:3 is H as u8;
+			;;
+			elif mode is 8
+				# D63
+				r0:0 is (Avg2: A B);
+				r0:1 is (Avg2: B C);
+				r2:0 is r0:1;
+				r0:2 is (Avg2: C D);
+				r2:1 is r0:2;
+				r0:3 is (Avg2: D E);
+				r2:2 is r0:3;
+				r2:3 is (Avg2: E F);
+				r1:0 is (Avg3: A B C);
+				r1:1 is (Avg3: B C D);
+				r3:0 is r1:1;
+				r1:2 is (Avg3: C D E);
+				r3:1 is r1:2;
+				r1:3 is (Avg3: D E F);
+				r3:2 is r1:3;
+				r3:3 is (Avg3: E F G);
+			;;
+			elif mode is 7
+				# D207
+				r0:0 is (Avg2: I J);
+				r0:2 is (Avg2: J K);
+				r1:0 is r0:2;
+				r1:2 is (Avg2: K L);
+				r2:0 is r1:2;
+				r0:1 is (Avg3: I J K);
+				r0:3 is (Avg3: J K L);
+				r1:1 is r0:3;
+				r1:3 is (Avg3: K L L);
+				r2:1 is r1:3;
+				r2:3 is L as u8;
+				r2:2 is L as u8;
+				r3:0 is L as u8;
+				r3:1 is L as u8;
+				r3:2 is L as u8;
+				r3:3 is L as u8;
+			;;
+			elif mode is 5
+				# D117
+				r0:0 is (Avg2: X A);
+				r2:1 is r0:0;
+				r0:1 is (Avg2: A B);
+				r2:2 is r0:1;
+				r0:2 is (Avg2: B C);
+				r2:3 is r0:2;
+				r0:3 is (Avg2: C D);
+				r3:0 is (Avg3: K J I);
+				r2:0 is (Avg3: J I X);
+				r1:0 is (Avg3: I X A);
+				r3:1 is r1:0;
+				r1:1 is (Avg3: X A B);
+				r3:2 is r1:1;
+				r1:2 is (Avg3: A B C);
+				r3:3 is r1:2;
+				r1:3 is (Avg3: B C D);
+			;;
+			elif mode is 4
+				# D135
+				r3:0 is (Avg3: J K L);
+				r3:1 is (Avg3: I J K);
+				r2:0 is r3:1;
+				r3:2 is (Avg3: X I J);
+				r2:1 is r3:2;
+				r1:0 is r3:2;
+				r3:3 is (Avg3: A X I);
+				r2:2 is r3:3;
+				r1:1 is r3:3;
+				r0:0 is r3:3;
+				r2:3 is (Avg3: B A X);
+				r1:2 is r2:3;
+				r0:1 is r2:3;
+				r1:3 is (Avg3: C B A);
+				r0:2 is r1:3;
+				r0:3 is (Avg3: D C B);
+			;;
+			else
+				# D153
+				r0:0 is (Avg2: I X);
+				r1:2 is r0:0;
+				r1:0 is (Avg2: J I);
+				r2:2 is r1:0;
+				r2:0 is (Avg2: K J);
+				r3:2 is r2:0;
+				r3:0 is (Avg2: L K);
+				r0:3 is (Avg3: A B C);
+				r0:2 is (Avg3: X A B);
+				r0:1 is (Avg3: I X A);
+				r1:3 is r0:1;
+				r1:1 is (Avg3: J I X);
+				r2:3 is r1:1;
+				r2:1 is (Avg3: K J I);
+				r3:3 is r2:1;
+				r3:1 is (Avg3: L K J);
+			;;
+		;;
+	[end]
+
+	# the directional modes of 8x8s and bigger (libvpx's d*_predictor)
+	[Dir: ptr<u8> d: 0; int s: 0; int bs: 8; int mode: 0; ptr<u8> up: 0; ptr<u8> left: 0; ptr<u8> work: 0;]
+		unsafe
+			if mode is 3
+				# D45
+				int ar: up:(bs - 1);
+				while int r: 0; r < bs; r++;
+					ptr<u8> o: d + r * s;
+					while int c: 0; c < bs; c++;
+						if r + c < bs - 1
+							o:c is (Avg3: up:(r + c) up:(r + c + 1) up:(r + c + 2));
+						;;
+						else
+							o:c is ar as u8;
+						;;
+					;;
+				;;
+			;;
+			elif mode is 8
+				# D63
+				while int c: 0; c < bs; c++;
+					d:c is (Avg2: up:c up:(c + 1));
+					d:(s + c) is (Avg3: up:c up:(c + 1) up:(c + 2));
+				;;
+				int size: bs - 2;
+				int r: 2;
+				while r < bs
+					call Mem.Copy: d + r * s d + (r >> 1) size;
+					call Mem.Fill: d + r * s + size up:(bs - 1) bs - size;
+					call Mem.Copy: d + (r + 1) * s d + s + (r >> 1) size;
+					call Mem.Fill: d + (r + 1) * s + size up:(bs - 1) bs - size;
+					r++ 2;
+					size--;
+				;;
+			;;
+			elif mode is 7
+				# D207
+				while int r: 0; r < bs - 1; r++;
+					d:(r * s) is (Avg2: left:r left:(r + 1));
+				;;
+				d:((bs - 1) * s) is left:(bs - 1);
+				while int r: 0; r < bs - 2; r++;
+					d:(r * s + 1) is (Avg3: left:r left:(r + 1) left:(r + 2));
+				;;
+				d:((bs - 2) * s + 1) is (Avg3: left:(bs - 2) left:(bs - 1) left:(bs - 1));
+				d:((bs - 1) * s + 1) is left:(bs - 1);
+				ptr<u8> q: d + 2;
+				while int c: 0; c < bs - 2; c++;
+					q:((bs - 1) * s + c) is left:(bs - 1);
+				;;
+				int r: bs - 2;
+				while r >= 0
+					while int c: 0; c < bs - 2; c++;
+						q:(r * s + c) is q:((r + 1) * s + c - 2);
+					;;
+					r--;
+				;;
+			;;
+			elif mode is 5
+				# D117
+				while int c: 0; c < bs; c++;
+					d:c is (Avg2: up:(c - 1) up:c);
+				;;
+				ptr<u8> o: d + s;
+				o:0 is (Avg3: left:0 up:(-1) up:0);
+				while int c: 1; c < bs; c++;
+					o:c is (Avg3: up:(c - 2) up:(c - 1) up:c);
+				;;
+				o is d + 2 * s;
+				o:0 is (Avg3: up:(-1) left:0 left:1);
+				while int r: 3; r < bs; r++;
+					o:((r - 2) * s) is (Avg3: left:(r - 3) left:(r - 2) left:(r - 1));
+				;;
+				while int r: 2; r < bs; r++;
+					ptr<u8> q: d + r * s;
+					ptr<u8> prev_row: q - 2 * s;
+					while int c: 1; c < bs; c++;
+						q:c is prev_row:(c - 1);
+					;;
+				;;
+			;;
+			elif mode is 4
+				# D135: the border from bottom left to top right, then each row a step along it
+				ptr<u8> border: work;
+				while int i: 0; i < bs - 2; i++;
+					border:i is (Avg3: left:(bs - 3 - i) left:(bs - 2 - i) left:(bs - 1 - i));
+				;;
+				border:(bs - 2) is (Avg3: up:(-1) left:0 left:1);
+				border:(bs - 1) is (Avg3: left:0 up:(-1) up:0);
+				border:bs is (Avg3: up:(-1) up:0 up:1);
+				while int i: 0; i < bs - 2; i++;
+					border:(bs + 1 + i) is (Avg3: up:i up:(i + 1) up:(i + 2));
+				;;
+				while int i: 0; i < bs; i++;
+					call Mem.Copy: d + i * s border + bs - 1 - i bs;
+				;;
+			;;
+			else
+				# D153
+				d:0 is (Avg2: up:(-1) left:0);
+				while int r: 1; r < bs; r++;
+					d:(r * s) is (Avg2: left:(r - 1) left:r);
+				;;
+				ptr<u8> o: d + 1;
+				o:0 is (Avg3: left:0 up:(-1) up:0);
+				o:(s) is (Avg3: up:(-1) left:0 left:1);
+				while int r: 2; r < bs; r++;
+					o:(r * s) is (Avg3: left:(r - 2) left:(r - 1) left:r);
+				;;
+				o is d + 2;
+				while int c: 0; c < bs - 2; c++;
+					o:c is (Avg3: up:(c - 1) up:c up:(c + 1));
+				;;
+				while int r: 1; r < bs; r++;
+					ptr<u8> q: o + r * s;
+					while int c: 0; c < bs - 2; c++;
+						q:c is q:(c - 2 - (s));
+					;;
+				;;
+			;;
+		;;
+	[end]
+
+	# ---------------------------------------------------------------- inverse transforms
+
+	# Transform block (col, row) of plane: its coefficients (t.coefs, eob of them) inverse transformed
+	# and added to its prediction; the coefficients left zero
+	[Residual: ptr<MdVp9Tile> t: 0; int plane: 0; int col: 0; int row: 0; int tx: 0; int tx_type: 0; int eob: 0;]
+		ptr<MdVp9> d: t.d;
+		ptr<MdVp9Pic> pic: d.cur;
+		int ssx: 0;
+		int ssy: 0;
+		if plane > 0
+			ssx is d.ss_x;
+			ssy is d.ss_y;
+		;;
+		int x0: ((t.mi_col * 8) >> ssx) + col * 4;
+		int y0: ((t.mi_row * 8) >> ssy) + row * 4;
+		int stride: pic.stride:plane;
+		ptr<u8> dst: pic.plane:plane + y0 * stride + x0 * pic.bps;
+		ptr<int> c: t.coefs;
+		int n: 4 << tx;
+		if pic.bps is 2
+			call MdVp9Hbd.Residual: t dst stride tx tx_type eob;
+			return;
+		;;
+		if d.lossless
+			call Wht: c dst stride;
+			call Mem.Fill: c as ptr<u8> 0 64;
+			return;
+		;;
+		if tx_type is 0 and eob is 1
+			call DcOnly: c:0 dst stride n;
+			c:0 is 0;
+			return;
+		;;
+		# (it leaves the coefficients zero)
+		call Itx8: t c dst stride tx tx_type;
+	[end]
+
+	[Clip8: int v: 0;]
+		u8 r: 0;
+		if v > 255
+			r is 255;
+		;;
+		elif v > 0
+			r is v as u8;
+		;;
+	[end: r]
+
+	# a DCT of only its DC: the same value added to each sample
+	[DcOnly: int dc: 0; ptr<u8> dst: 0; int stride: 0; int n: 4;]
+		int shift: 4;
+		if n is 8
+			shift is 5;
+		;;
+		elif n >= 16
+			shift is 6;
+		;;
+		int dq_out: (dc * 11585 + 8192) >> 14;
+		dq_out is (dq_out * 11585 + 8192) >> 14;
+		int a: (dq_out + (1 << (shift - 1))) >> shift;
+		unsafe
+			while int r: 0; r < n; r++;
+				ptr<u8> o: dst + r * stride;
+				while int i: 0; i < n; i++;
+					o:i is (Clip8: o:i + a);
+				;;
+			;;
+		;;
+	[end]
+
+	# libvpx's vpx_iwht4x4_16_add_c (lossless)
+	[Wht: ptr<int> c: 0; ptr<u8> dst: 0; int stride: 0;]
+		unsafe
+			while int i: 0; i < 4; i++;
+				ptr<int> ip: c + i * 16;
+				int a1: ip:0 >> 2;
+				int c1: ip:1 >> 2;
+				int d1: ip:2 >> 2;
+				int b1: ip:3 >> 2;
+				a1++ c1;
+				d1-- b1;
+				int e1: (a1 - d1) >> 1;
+				b1 is e1 - b1;
+				c1 is e1 - c1;
+				a1-- b1;
+				d1++ c1;
+				ip:0 is a1;
+				ip:1 is b1;
+				ip:2 is c1;
+				ip:3 is d1;
+			;;
+			while int i: 0; i < 4; i++;
+				int a1: c:i;
+				int c1: c:(4 + i);
+				int d1: c:(8 + i);
+				int b1: c:(12 + i);
+				a1++ c1;
+				d1-- b1;
+				int e1: (a1 - d1) >> 1;
+				b1 is e1 - b1;
+				c1 is e1 - c1;
+				a1-- b1;
+				d1++ c1;
+				dst:(i) is (Clip8: dst:(i) + a1);
+				dst:(stride + i) is (Clip8: dst:(stride + i) + b1);
+				dst:(2 * stride + i) is (Clip8: dst:(2 * stride + i) + c1);
+				dst:(3 * stride + i) is (Clip8: dst:(3 * stride + i) + d1);
+			;;
+		;;
+	[end]
+
+	# one row or column of n by a transform (1: ADST, else DCT), in place
+	[OneD: ptr<int> v: 0; int n: 4; bln adst: false;]
+		if n is 4
+			if adst
+				call MdVp9Dct.Iadst4<int>: v;
+				return;
+			;;
+			call MdVp9Dct.Idct4<int>: v;
+			return;
+		;;
+		if n is 8
+			if adst
+				call MdVp9Dct.Iadst8<int>: v;
+				return;
+			;;
+			call MdVp9Dct.Idct8<int>: v;
+			return;
+		;;
+		if n is 16
+			if adst
+				call MdVp9Dct.Iadst16<int>: v;
+				return;
+			;;
+			call MdVp9Dct.Idct16<int>: v;
+			return;
+		;;
+		call MdVp9Dct.Idct32<int>: v;
+	[end]
+
+	# the 2D inverse transform (libvpx's vp9_iht*_add_c and vpx_idct*_add_c): rows, then columns, each column rounded
+	# and added
+	[Itx8: ptr<MdVp9Tile> t: 0; ptr<int> c: 0; ptr<u8> dst: 0; int stride: 0; int tx: 0; int tx_type: 0;]
+		int n: 4 << tx;
+		int shift: 4;
+		if n is 8
+			shift is 5;
+		;;
+		elif n >= 16
+			shift is 6;
+		;;
+		int rnd: 1 << (shift - 1);
+		# (tx_type 1 is ADST down the columns, 2 across the rows)
+		bln row_adst: (tx_type is 2 or tx_type is 3);
+		bln col_adst: (tx_type is 1 or tx_type is 3);
+		ptr<int> tmp: (t.scratch + IDCT) as ptr<int>;
+		int rows: 0;
+		unsafe
+			while int i: 0; i < n; i++;
+				ptr<int> rw: c + i * n * 4;
+				bln any: false;
+				while int j: 0; j < n; j++;
+					if rw:j is not 0
+						any is true;
+						break;
+					;;
+				;;
+				if any
+					call OneD: rw n row_adst;
+					rows is i + 1;
+				;;
+			;;
+			while int i: 0; i < n; i++;
+				while int j: 0; j < n; j++;
+					tmp:j is c:(j * n + i);
+				;;
+				call OneD: tmp n col_adst;
+				ptr<u8> o: dst + i;
+				while int j: 0; j < n; j++;
+					o:0 is (Clip8: o:0 + ((tmp:j + rnd) >> shift));
+					o is o + stride;
+				;;
+			;;
+		;;
+		call Mem.Fill: c as ptr<u8> 0 rows * n * 4;
+	[end]
+
+	# ---------------------------------------------------------------- inter
+
+	# the block's prediction, from each of its references, in each plane
+	[InterBlock: ptr<MdVp9Tile> t: 0;]
+		ptr<MdVp9> d: t.d;
+		ptr<MdVp9Mi> m: t.m;
+		int nrefs: 1;
+		if m.ref1 > 0
+			nrefs is 2;
+		;;
+		ptr<i16> kernel: (addr MdVp9Tables.filters) + m.interp * 256;
+		while int rf: 0; rf < nrefs; rf++;
+			int frame: m.ref0;
+			if rf is 1
+				frame is m.ref1;
+			;;
+			int ri: frame - 1;
+			if ri < 0 or ri > 2
+				throw 'VP9: an inter block with no reference';
+			;;
+			if d.scale_x:ri < 0
+				throw 'VP9: a reference frame of a size this frame can\'t be predicted from';
+			;;
+			bln scaled: (d.scale_x:ri is not 16384 or d.scale_y:ri is not 16384);
+			ptr<MdVp9Pic> pic: d.refs:ri;
+			while int plane: 0; plane < 3; plane++;
+				int ssx: 0;
+				int ssy: 0;
+				if plane > 0
+					ssx is d.ss_x;
+					ssy is d.ss_y;
+				;;
+				int n4w: (t.bw * 2) >> ssx;
+				int n4h: (t.bh * 2) >> ssy;
+				if m.sb_type < 3
+					int i: 0;
+					while int y: 0; y < n4h; y++;
+						while int x: 0; x < n4w; x++;
+							int mv: (SplitMv: m rf i ssx ssy);
+							i++;
+							call Predict: t pic plane ri scaled x * 4 y * 4 4 4 n4w * 4 n4h * 4 mv kernel (rf is 1);
+						;;
+					;;
+				;;
+				else
+					int mv: m.mv0;
+					if rf is 1
+						mv is m.mv1;
+					;;
+					call Predict: t pic plane ri scaled 0 0 n4w * 4 n4h * 4 n4w * 4 n4h * 4 mv kernel (rf is 1);
+				;;
+			;;
+		;;
+	[end]
+
+	# a 4x4's motion vector in a plane of a block under 8x8 (libvpx's average_split_mvs)
+	[SplitMv: ptr<MdVp9Mi> m: 0; int rf: 0; int b: 0; int ssx: 0; int ssy: 0; : int]
+		int k: ssx * 2 + ssy;
+		if k is 0 return m.bmv:(b * 2 + rf);
+		int r: 0;
+		int c: 0;
+		if k is 3
+			while int i: 0; i < 4; i++;
+				int v: m.bmv:(i * 2 + rf);
+				r++ (v << 16) >> 16;
+				c++ v >> 16;
+			;;
+			r is (Q4: r);
+			c is (Q4: c);
+		;;
+		else
+			int b2: b + 2;
+			if k is 2
+				b2 is b + 1;
+			;;
+			int v0: m.bmv:(b * 2 + rf);
+			int v1: m.bmv:(b2 * 2 + rf);
+			r is ((v0 << 16) >> 16) + ((v1 << 16) >> 16);
+			c is (v0 >> 16) + (v1 >> 16);
+			r is (Q2: r);
+			c is (Q2: c);
+		;;
+	[end: (r & 0xFFFF) | (c << 16)]
+
+	[Q4: int v: 0; : int]
+		if v < 0 return (v - 2) / 4;
+	[end: (v + 2) / 4]
+
+	[Q2: int v: 0; : int]
+		if v < 0 return (v - 1) / 2;
+	[end: (v + 1) / 2]
+
+	# (libvpx's scaled_x and scaled_y)
+	[Scale: int v: 0; int fp: 0; : int]
+	[end: ((v as i64 * fp) >> 14) as int]
+
+	# Part (x, y, w by h, in samples of plane from the block's corner; the block is bw by bh) predicted from pic, moved
+	# by mv (eighths of a Y sample), into the frame, or (avg) averaged with what's there (libvpx's
+	# dec_build_inter_predictors)
+	[Predict: ptr<MdVp9Tile> t: 0; ptr<MdVp9Pic> pic: 0; int plane: 0; int ri: 0; bln scaled: false; int x: 0; int y: 0; int w: 4; int h: 4; int bw: 4; int bh: 4; int mv: 0; ptr<i16> kernel: 0; bln avg: false;]
+		ptr<MdVp9> d: t.d;
+		ptr<MdVp9Pic> cur: d.cur;
+		int ssx: 0;
+		int ssy: 0;
+		int fw: pic.w;
+		int fh: pic.h;
+		if plane > 0
+			ssx is d.ss_x;
+			ssy is d.ss_y;
+			fw is pic.cw;
+			fh is pic.ch;
+		;;
+		int bx: (t.mi_col * 8) >> ssx;
+		int by: (t.mi_row * 8) >> ssy;
+		int dstride: cur.stride:plane;
+		ptr<u8> dst: cur.plane:plane + ((by + y) * dstride) + (bx + x) * cur.bps;
+		int mr: (mv << 16) >> 16;
+		int mc: mv >> 16;
+		int x0: 0;
+		int y0: 0;
+		int x0_16: 0;
+		int y0_16: 0;
+		int xs: 16;
+		int ys: 16;
+		int smr: 0;
+		int smc: 0;
+		if scaled
+			# (the motion vector clamped as libvpx's clamp_mv_to_umv_border_sb does)
+			int spel_left: (4 + bw) << 4;
+			int spel_right: spel_left - 16;
+			int spel_top: (4 + bh) << 4;
+			int spel_bottom: spel_top - 16;
+			int cr: mr * (1 << (1 - ssy));
+			int cc: mc * (1 << (1 - ssx));
+			int lo: t.to_left * (1 << (1 - ssx)) - spel_left;
+			int hi: t.to_right * (1 << (1 - ssx)) + spel_right;
+			if cc < lo
+				cc is lo;
+			;;
+			elif cc > hi
+				cc is hi;
+			;;
+			lo is t.to_top * (1 << (1 - ssy)) - spel_top;
+			hi is t.to_bottom * (1 << (1 - ssy)) + spel_bottom;
+			if cr < lo
+				cr is lo;
+			;;
+			elif cr > hi
+				cr is hi;
+			;;
+			int sx: d.scale_x:ri;
+			int sy: d.scale_y:ri;
+			x0_16 is (Scale: (bx + x) << 4 sx);
+			y0_16 is (Scale: (by + y) << 4 sy);
+			x0 is (Scale: bx + x sx);
+			y0 is (Scale: by + y sy);
+			# (libvpx's vp9_scale_mv, with the block's place in Y samples and the part's in the plane's)
+			smc is (Scale: cc sx) + ((Scale: (t.mi_col * 8 + x) << 4 sx) & 15);
+			smr is (Scale: cr sy) + ((Scale: (t.mi_row * 8 + y) << 4 sy) & 15);
+			xs is d.step_x:ri;
+			ys is d.step_y:ri;
+		;;
+		else
+			x0 is bx + x;
+			y0 is by + y;
+			x0_16 is x0 << 4;
+			y0_16 is y0 << 4;
+			smr is mr * (1 << (1 - ssy));
+			smc is mc * (1 << (1 - ssx));
+		;;
+		int fx: smc & 15;
+		int fy: smr & 15;
+		x0++ smc >> 4;
+		y0++ smr >> 4;
+		x0_16++ smc;
+		y0_16++ smr;
+		int x1: ((x0_16 + (w - 1) * xs) >> 4) + 1;
+		int y1: ((y0_16 + (h - 1) * ys) >> 4) + 1;
+		int rx0: x0;
+		int ry0: y0;
+		int padx: 0;
+		int pady: 0;
+		if fx is not 0 or xs is not 16
+			rx0-- 3;
+			x1++ 4;
+			padx is 3;
+		;;
+		if fy is not 0 or ys is not 16
+			ry0-- 3;
+			y1++ 4;
+			pady is 3;
+		;;
+		int sstride: pic.stride:plane;
+		ptr<u8> src: pic.plane:plane + y0 * sstride + x0 * pic.bps;
+		if rx0 < 0 or x1 > fw - 1 or ry0 < 0 or y1 > fh - 1
+			# (part of it is outside the reference: a copy, its edge samples repeated)
+			int bw2: x1 - rx0 + 1;
+			int bh2: y1 - ry0 + 1;
+			if bw2 > ES or bh2 > ES
+				throw 'VP9: a prediction too far scaled';
+			;;
+			call Edge: pic.plane:plane sstride pic.bps rx0 ry0 bw2 bh2 fw fh t.scratch + EDGE;
+			src is t.scratch + EDGE + (pady * ES + padx) * pic.bps;
+			sstride is ES * pic.bps;
+		;;
+		if pic.bps is 2
+			call MdVp9Hbd.Filter: t src sstride dst dstride w h fx xs fy ys kernel avg d.bit_depth;
+			return;
+		;;
+		if xs is 16 and ys is 16
+			if fast_ready
+				call fast_filter: src sstride dst dstride w h fx fy kernel avg;
+				return;
+			;;
+			call Filter: t src sstride dst dstride w h fx fy kernel avg;
+			return;
+		;;
+		call Scaled: t src sstride dst dstride w h fx xs fy ys kernel avg;
+	[end]
+
+	# a block of a plane, its places outside the picture taking the nearest edge sample's (libvpx's build_mc_border)
+	[Edge: ptr<u8> plane: 0; int stride: 0; int bps: 1; int x0: 0; int y0: 0; int w: 0; int h: 0; int fw: 0; int fh: 0; ptr<u8> to: 0;]
+		unsafe
+			while int r: 0; r < h; r++;
+				int sy: y0 + r;
+				if sy < 0
+					sy is 0;
+				;;
+				elif sy > fh - 1
+					sy is fh - 1;
+				;;
+				ptr<u8> row: plane + sy * stride;
+				ptr<u8> o: to + r * ES * bps;
+				if bps is 2
+					ptr<u16> row16: row as ptr<u16>;
+					ptr<u16> o16: o as ptr<u16>;
+					while int c: 0; c < w; c++;
+						int sx: x0 + c;
+						if sx < 0
+							sx is 0;
+						;;
+						elif sx > fw - 1
+							sx is fw - 1;
+						;;
+						o16:c is row16:sx;
+					;;
+				;;
+				else
+					while int c: 0; c < w; c++;
+						int sx: x0 + c;
+						if sx < 0
+							sx is 0;
+						;;
+						elif sx > fw - 1
+							sx is fw - 1;
+						;;
+						o:c is row:sx;
+					;;
+				;;
+			;;
+		;;
+	[end]
+
+	# An unscaled prediction (libvpx's vpx_convolve8 and its parts): src is the sample the part's corner moves to,
+	# fx and fy the sixteenths past it; across first, each sample kept to 8 bits, then down
+	[Filter: ptr<MdVp9Tile> t: 0; ptr<u8> src: 0; int ss: 0; ptr<u8> dst: 0; int ds: 0; int w: 4; int h: 4; int fx: 0; int fy: 0; ptr<i16> kernel: 0; bln avg: false;]
+		unsafe
+			if fx is 0 and fy is 0
+				while int r: 0; r < h; r++;
+					ptr<u8> s: src + r * ss;
+					ptr<u8> o: dst + r * ds;
+					if avg
+						while int c: 0; c < w; c++;
+							o:c is ((o:c + s:c + 1) >> 1) as u8;
+						;;
+					;;
+					else
+						call Mem.Copy: o s w;
+					;;
+				;;
+				return;
+			;;
+			if fy is 0
+				call Across: src ss dst ds w h kernel + fx * 16 avg;
+				return;
+			;;
+			if fx is 0
+				call Down: src ss dst ds w h kernel + fy * 16 avg;
+				return;
+			;;
+			ptr<u8> tmp: t.scratch + TMP;
+			call Across: src - 3 * ss ss tmp 64 w h + 7 kernel + fx * 16 false;
+			call Down: tmp + 3 * 64 64 dst ds w h kernel + fy * 16 avg;
+		;;
+	[end]
+
+	[Across: ptr<u8> src: 0; int ss: 0; ptr<u8> dst: 0; int ds: 0; int w: 4; int h: 4; ptr<i16> k: 0; bln avg: false;]
+		unsafe
+			int k0: k:0;
+			int k1: k:1;
+			int k2: k:2;
+			int k3: k:3;
+			int k4: k:4;
+			int k5: k:5;
+			int k6: k:6;
+			int k7: k:7;
+			while int r: 0; r < h; r++;
+				ptr<u8> s: src + r * ss - 3;
+				ptr<u8> o: dst + r * ds;
+				while int c: 0; c < w; c++;
+					int sum: s:c * k0 + s:(c + 1) * k1 + s:(c + 2) * k2 + s:(c + 3) * k3 + s:(c + 4) * k4 + s:(c + 5) * k5 + s:(c + 6) * k6 + s:(c + 7) * k7;
+					int v: (sum + 64) >> 7;
+					if v < 0
+						v is 0;
+					;;
+					elif v > 255
+						v is 255;
+					;;
+					if avg
+						v is (o:c + v + 1) >> 1;
+					;;
+					o:c is v as u8;
+				;;
+			;;
+		;;
+	[end]
+
+	[Down: ptr<u8> src: 0; int ss: 0; ptr<u8> dst: 0; int ds: 0; int w: 4; int h: 4; ptr<i16> k: 0; bln avg: false;]
+		unsafe
+			int k0: k:0;
+			int k1: k:1;
+			int k2: k:2;
+			int k3: k:3;
+			int k4: k:4;
+			int k5: k:5;
+			int k6: k:6;
+			int k7: k:7;
+			while int r: 0; r < h; r++;
+				ptr<u8> s: src + (r - 3) * ss;
+				ptr<u8> o: dst + r * ds;
+				while int c: 0; c < w; c++;
+					ptr<u8> q: s + c;
+					int sum: q:0 * k0 + q:(ss) * k1 + q:(2 * ss) * k2 + q:(3 * ss) * k3 + q:(4 * ss) * k4 + q:(5 * ss) * k5 + q:(6 * ss) * k6 + q:(7 * ss) * k7;
+					int v: (sum + 64) >> 7;
+					if v < 0
+						v is 0;
+					;;
+					elif v > 255
+						v is 255;
+					;;
+					if avg
+						v is (o:c + v + 1) >> 1;
+					;;
+					o:c is v as u8;
+				;;
+			;;
+		;;
+	[end]
+
+	# a scaled prediction (libvpx's vpx_scaled_2d, which is vpx_convolve8_c with steps): across into rows of TMP, then
+	# down; fx and fy are where the first sample is, in sixteenths, xs and ys the steps
+	[Scaled: ptr<MdVp9Tile> t: 0; ptr<u8> src: 0; int ss: 0; ptr<u8> dst: 0; int ds: 0; int w: 4; int h: 4; int fx: 0; int xs: 16; int fy: 0; int ys: 16; ptr<i16> kernel: 0; bln avg: false;]
+		ptr<u8> tmp: t.scratch + TMP;
+		int rows: (((h - 1) * ys + fy) >> 4) + 8;
+		unsafe
+			while int r: 0; r < rows; r++;
+				ptr<u8> s: src + (r - 3) * ss - 3;
+				ptr<u8> o: tmp + r * 64;
+				int xq: fx;
+				while int c: 0; c < w; c++;
+					ptr<u8> q: s + (xq >> 4);
+					ptr<i16> k: kernel + (xq & 15) * 16;
+					int sum: q:0 * k:0 + q:1 * k:1 + q:2 * k:2 + q:3 * k:3 + q:4 * k:4 + q:5 * k:5 + q:6 * k:6 + q:7 * k:7;
+					int v: (sum + 64) >> 7;
+					if v < 0
+						v is 0;
+					;;
+					elif v > 255
+						v is 255;
+					;;
+					o:c is v as u8;
+					xq++ xs;
+				;;
+			;;
+			while int c: 0; c < w; c++;
+				int yq: fy;
+				ptr<u8> o: dst + c;
+				while int r: 0; r < h; r++;
+					ptr<u8> q: tmp + (yq >> 4) * 64 + c;
+					ptr<i16> k: kernel + (yq & 15) * 16;
+					int sum: q:0 * k:0 + q:64 * k:1 + q:128 * k:2 + q:192 * k:3 + q:256 * k:4 + q:320 * k:5 + q:384 * k:6 + q:448 * k:7;
+					int v: (sum + 64) >> 7;
+					if v < 0
+						v is 0;
+					;;
+					elif v > 255
+						v is 255;
+					;;
+					if avg
+						v is (o:0 + v + 1) >> 1;
+					;;
+					o:0 is v as u8;
+					o is o + ds;
+					yq++ ys;
+				;;
+			;;
+		;;
+	[end]
+}

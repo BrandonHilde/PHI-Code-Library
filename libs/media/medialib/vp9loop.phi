@@ -1,0 +1,659 @@
+# VP9's loop filter, as libvpx does it (vp9/common/vp9_loopfilter.c, vpx_dsp/loopfilter.c): while a frame's
+# blocks are read, each 64x64's masks say which edges of its 8x8s and 4x4s are filtered and how far
+# (BuildMask); then 64x64 by 64x64, in rows, each plane's edges across the picture (vertical ones) and
+# then down it (horizontal ones) are smoothed by 4, 8 or 16 samples. The order is libvpx's, which the
+# VP9 specification's loop filter process gives too: a 64x64's filtering reads what the ones before
+# it left.
+#
+# 8-bit samples here; vp9hbd.phi has the filters for more.
+
+use memory.mem;
+use medialib.vp9tables;
+use medialib.vp9state;
+use medialib.vp9hbd;
+
+phi.MdVp9Loop:Library
+{
+	u64 left_tx[4];
+	u64 above_tx[4];
+	u64 left_pred[13];
+	u64 above_pred[13];
+	u64 size_mask[13];
+
+	# the 64-bit masks, from the tables' halves (MediaLib.Start)
+	[Start]
+		while int i: 0; i < 4; i++;
+			left_tx:i is (Mask: addr MdVp9Tables.left_64x64_txform_mask i);
+			above_tx:i is (Mask: addr MdVp9Tables.above_64x64_txform_mask i);
+		;;
+		while int i: 0; i < 13; i++;
+			left_pred:i is (Mask: addr MdVp9Tables.left_prediction_mask i);
+			above_pred:i is (Mask: addr MdVp9Tables.above_prediction_mask i);
+			size_mask:i is (Mask: addr MdVp9Tables.size_mask i);
+		;;
+	[end]
+
+	[Mask: ptr<u32> halves: 0; int i: 0; : u64]
+	[end: (halves:(i * 2) as u64) | ((halves:(i * 2 + 1) as u64) << 32)]
+
+	# the frame's levels by segment, reference and mode, and the thresholds by level (libvpx's
+	# vp9_loop_filter_frame_init and update_sharpness)
+	[FrameInit: ptr<MdVp9> d: 0;]
+		int lvl: d.filter_level;
+		int scale: 1 << (lvl >> 5);
+		unsafe
+			while int seg: 0; seg < 8; seg++;
+				int ls: lvl;
+				if d.seg_enabled is 1 and d.seg_feature:(seg * 4 + 1) is not 0
+					int data: d.seg_data:(seg * 4 + 1);
+					if d.seg_abs is 1
+						ls is (Clamp: data);
+					;;
+					else
+						ls is (Clamp: lvl + data);
+					;;
+				;;
+				if d.delta_enabled is 0
+					call Mem.Fill: (addr d.lvl) + seg * 8 ls as u8 8;
+				;;
+				else
+					d.lvl:(seg * 8) is (Clamp: ls + d.ref_deltas:0 * scale) as u8;
+					while int rf: 1; rf < 4; rf++;
+						while int mode: 0; mode < 2; mode++;
+							d.lvl:(seg * 8 + rf * 2 + mode) is (Clamp: ls + d.ref_deltas:rf * scale + d.mode_deltas:mode * scale) as u8;
+						;;
+					;;
+				;;
+			;;
+			int sh: d.sharpness;
+			while int l: 0; l < 64; l++;
+				int shift: 0;
+				if sh > 0
+					shift++;
+				;;
+				if sh > 4
+					shift++;
+				;;
+				int limit: l >> shift;
+				if sh > 0 and limit > 9 - sh
+					limit is 9 - sh;
+				;;
+				if limit < 1
+					limit is 1;
+				;;
+				d.lim:l is limit as u8;
+				d.mblim:l is (2 * (l + 2) + limit) as u8;
+				d.hev:l is (l >> 4) as u8;
+			;;
+		;;
+	[end]
+
+	[Clamp: int v: 0; : int]
+		if v < 0 return 0;
+		if v > 63 return 63;
+	[end: v]
+
+	# a block's part of its 64x64's masks (libvpx's vp9_build_mask): bw by bh 8x8s at (row, col)
+	[BuildMask: ptr<MdVp9> d: 0; ptr<MdVp9Mi> m: 0; int row: 0; int col: 0; int bw: 1; int bh: 1;]
+		int bsize: m.sb_type;
+		int txy: m.tx_size;
+		int txuv: 0;
+		int level: 0;
+		unsafe
+			txuv is MdVp9Tables.uv_txsize:((bsize * 4 + txy) * 4 + 3);
+			int lut: 0;
+			if m.mode is 10 or m.mode is 11 or m.mode is 13
+				lut is 1;
+			;;
+			level is d.lvl:(m.segment * 8 + m.ref0 * 2 + lut);
+		;;
+		if level is 0 return;
+		ptr<MdVp9Lfm> f: d.lfm + ((row >> 3) * d.sb_cols + (col >> 3)) * sizeof MdVp9Lfm;
+		int r: row & 7;
+		int c: col & 7;
+		int sy: c + r * 8;
+		int suv: (c >> 1) + ((r >> 1) << 2);
+		bln uv: ((r & 1) is 0 and (c & 1) is 0);
+		unsafe
+			while int i: 0; i < bh; i++;
+				call Mem.Fill: (addr f.lfl_y) + sy + i * 8 level as u8 bw;
+			;;
+			f.above_y:txy is f.above_y:txy | (above_pred:bsize << sy);
+			f.left_y:txy is f.left_y:txy | (left_pred:bsize << sy);
+			if uv
+				f.above_uv:txuv is (f.above_uv:txuv | (MdVp9Tables.above_prediction_mask_uv:bsize << suv)) as u16;
+				f.left_uv:txuv is (f.left_uv:txuv | (MdVp9Tables.left_prediction_mask_uv:bsize << suv)) as u16;
+			;;
+			if m.skip is 1 and m.ref0 > 0 return;
+			f.above_y:txy is f.above_y:txy | ((size_mask:bsize & above_tx:txy) << sy);
+			f.left_y:txy is f.left_y:txy | ((size_mask:bsize & left_tx:txy) << sy);
+			if uv
+				f.above_uv:txuv is (f.above_uv:txuv | ((MdVp9Tables.size_mask_uv:bsize & MdVp9Tables.above_64x64_txform_mask_uv:txuv) << suv)) as u16;
+				f.left_uv:txuv is (f.left_uv:txuv | ((MdVp9Tables.size_mask_uv:bsize & MdVp9Tables.left_64x64_txform_mask_uv:txuv) << suv)) as u16;
+			;;
+			if txy is 0
+				f.int_4x4_y is f.int_4x4_y | (size_mask:bsize << sy);
+			;;
+			if uv and txuv is 0
+				f.int_4x4_uv is (f.int_4x4_uv | (MdVp9Tables.size_mask_uv:bsize << suv)) as u16;
+			;;
+		;;
+	[end]
+
+	# (libvpx's vp9_adjust_mask: what's past the frame's edges taken off, 32x32's edges filtered as 16x16's, a
+	# 4x4's on an 8x8's edge filtered as 8x8's)
+	[Adjust: ptr<MdVp9> d: 0; ptr<MdVp9Lfm> f: 0; int mi_row: 0; int mi_col: 0;]
+		unsafe
+			f.left_y:2 is f.left_y:2 | f.left_y:3;
+			f.above_y:2 is f.above_y:2 | f.above_y:3;
+			f.left_uv:2 is f.left_uv:2 | f.left_uv:3;
+			f.above_uv:2 is f.above_uv:2 | f.above_uv:3;
+			u64 lb: 0x11111111;
+			lb is lb | (lb << 32);
+			u64 ab: 0xFF;
+			ab is ab | (ab << 32);
+			f.left_y:1 is f.left_y:1 | (f.left_y:0 & lb);
+			f.left_y:0 is f.left_y:0 & ~lb;
+			f.above_y:1 is f.above_y:1 | (f.above_y:0 & ab);
+			f.above_y:0 is f.above_y:0 & ~ab;
+			f.left_uv:1 is (f.left_uv:1 | (f.left_uv:0 & 0x1111)) as u16;
+			f.left_uv:0 is (f.left_uv:0 & 0xEEEE) as u16;
+			f.above_uv:1 is (f.above_uv:1 | (f.above_uv:0 & 0x000F)) as u16;
+			f.above_uv:0 is (f.above_uv:0 & 0xFFF0) as u16;
+			if mi_row + 8 > d.mi_rows
+				int rows: d.mi_rows - mi_row;
+				u64 one: 1;
+				u64 my: (one << (rows << 3)) - 1;
+				int muv: (1 << (((rows + 1) >> 1) << 2)) - 1;
+				while int i: 0; i < 3; i++;
+					f.left_y:i is f.left_y:i & my;
+					f.above_y:i is f.above_y:i & my;
+					f.left_uv:i is (f.left_uv:i & muv) as u16;
+					f.above_uv:i is (f.above_uv:i & muv) as u16;
+				;;
+				f.int_4x4_y is f.int_4x4_y & my;
+				f.int_4x4_uv is (f.int_4x4_uv & muv) as u16;
+				if rows is 1
+					f.above_uv:1 is f.above_uv:1 | f.above_uv:2;
+					f.above_uv:2 is 0;
+				;;
+				if rows is 5
+					f.above_uv:1 is (f.above_uv:1 | (f.above_uv:2 & 0xFF00)) as u16;
+					f.above_uv:2 is (f.above_uv:2 & 0x00FF) as u16;
+				;;
+			;;
+			if mi_col + 8 > d.mi_cols
+				int columns: d.mi_cols - mi_col;
+				u64 per: ((1 << columns) - 1) as u64;
+				u64 rep: 0x01010101;
+				rep is rep | (rep << 32);
+				u64 my: per * rep;
+				int muv: ((1 << ((columns + 1) >> 1)) - 1) * 0x1111;
+				int muv_int: ((1 << (columns >> 1)) - 1) * 0x1111;
+				while int i: 0; i < 3; i++;
+					f.left_y:i is f.left_y:i & my;
+					f.above_y:i is f.above_y:i & my;
+					f.left_uv:i is (f.left_uv:i & muv) as u16;
+					f.above_uv:i is (f.above_uv:i & muv) as u16;
+				;;
+				f.int_4x4_y is f.int_4x4_y & my;
+				f.int_4x4_uv is (f.int_4x4_uv & muv_int) as u16;
+				if columns is 1
+					f.left_uv:1 is f.left_uv:1 | f.left_uv:2;
+					f.left_uv:2 is 0;
+				;;
+				if columns is 5
+					f.left_uv:1 is (f.left_uv:1 | (f.left_uv:2 & 0xCCCC)) as u16;
+					f.left_uv:2 is (f.left_uv:2 & 0x3333) as u16;
+				;;
+			;;
+			if mi_col is 0
+				u64 nf: 0xFEFEFEFE;
+				nf is nf | (nf << 32);
+				while int i: 0; i < 3; i++;
+					f.left_y:i is f.left_y:i & nf;
+					f.left_uv:i is (f.left_uv:i & 0xEEEE) as u16;
+				;;
+			;;
+		;;
+	[end]
+
+	# a row of 64x64s filtered: Y, then U, then V of each, left to right
+	[Row: ptr<MdVp9> d: 0; int sb_row: 0;]
+		ptr<MdVp9Pic> pic: d.cur;
+		int mi_row: sb_row * 8;
+		while int sc: 0; sc < d.sb_cols; sc++;
+			call Block64: d sb_row sc;
+		;;
+	[end]
+
+	[Block64: ptr<MdVp9> d: 0; int sb_row: 0; int sc: 0;]
+		ptr<MdVp9Pic> pic: d.cur;
+		int mi_row: sb_row * 8;
+		int mi_col: sc * 8;
+		ptr<MdVp9Lfm> f: d.lfm + (sb_row * d.sb_cols + sc) * sizeof MdVp9Lfm;
+		call Adjust: d f mi_row mi_col;
+		int bps: pic.bps;
+		ptr<u8> y: pic.plane:0 + mi_row * 8 * pic.stride:0 + mi_col * 8 * bps;
+		call PlaneY: d y pic.stride:0 mi_row f;
+		if d.ss_x is 1 and d.ss_y is 1
+			ptr<u8> u: pic.plane:1 + mi_row * 4 * pic.stride:1 + mi_col * 4 * bps;
+			ptr<u8> v: pic.plane:2 + mi_row * 4 * pic.stride:2 + mi_col * 4 * bps;
+			call PlaneUV: d u pic.stride:1 mi_row f;
+			call PlaneUV: d v pic.stride:2 mi_row f;
+		;;
+		elif d.ss_x is 0 and d.ss_y is 0
+			ptr<u8> u: pic.plane:1 + mi_row * 8 * pic.stride:1 + mi_col * 8 * bps;
+			ptr<u8> v: pic.plane:2 + mi_row * 8 * pic.stride:2 + mi_col * 8 * bps;
+			call PlaneY: d u pic.stride:1 mi_row f;
+			call PlaneY: d v pic.stride:2 mi_row f;
+		;;
+	[end]
+
+	# (libvpx's vp9_filter_block_plane_ss00)
+	[PlaneY: ptr<MdVp9> d: 0; ptr<u8> s: 0; int pitch: 0; int mi_row: 0; ptr<MdVp9Lfm> f: 0;]
+		ptr<u8> lfl: addr f.lfl_y;
+		u64 m16: f.left_y:2;
+		u64 m8: f.left_y:1;
+		u64 m4: f.left_y:0;
+		u64 mi: f.int_4x4_y;
+		ptr<u8> row: s;
+		int r: 0;
+		while r < 8 and mi_row + r < d.mi_rows
+			call VertRow2: d 0 row pitch (m16 & 0xFFFF) as int (m8 & 0xFFFF) as int (m4 & 0xFFFF) as int (mi & 0xFFFF) as int lfl + (r << 3);
+			row is row + 16 * pitch;
+			m16 is m16 >> 16;
+			m8 is m8 >> 16;
+			m4 is m4 >> 16;
+			mi is mi >> 16;
+			r++ 2;
+		;;
+		m16 is f.above_y:2;
+		m8 is f.above_y:1;
+		m4 is f.above_y:0;
+		mi is f.int_4x4_y;
+		row is s;
+		r is 0;
+		while r < 8 and mi_row + r < d.mi_rows
+			int a16: (m16 & 0xFF) as int;
+			int a8: (m8 & 0xFF) as int;
+			int a4: (m4 & 0xFF) as int;
+			if mi_row + r is 0
+				a16 is 0;
+				a8 is 0;
+				a4 is 0;
+			;;
+			call Horiz: d row pitch a16 a8 a4 (mi & 0xFF) as int lfl + (r << 3);
+			row is row + 8 * pitch;
+			m16 is m16 >> 8;
+			m8 is m8 >> 8;
+			m4 is m4 >> 8;
+			mi is mi >> 8;
+			r++;
+		;;
+	[end]
+
+	# (libvpx's vp9_filter_block_plane_ss11)
+	[PlaneUV: ptr<MdVp9> d: 0; ptr<u8> s: 0; int pitch: 0; int mi_row: 0; ptr<MdVp9Lfm> f: 0;]
+		u8 lfl_uv[16];
+		ptr<u8> luma: addr f.lfl_y;
+		int m16: f.left_uv:2;
+		int m8: f.left_uv:1;
+		int m4: f.left_uv:0;
+		int mi: f.int_4x4_uv;
+		ptr<u8> row: s;
+		int r: 0;
+		unsafe
+			while r < 8 and mi_row + r < d.mi_rows
+				while int c: 0; c < 4; c++;
+					lfl_uv:((r << 1) + c) is luma:((r << 3) + (c << 1));
+					lfl_uv:(((r + 2) << 1) + c) is luma:(((r + 2) << 3) + (c << 1));
+				;;
+				call VertRow2: d 1 row pitch m16 m8 m4 mi (addr lfl_uv) + (r << 1);
+				row is row + 16 * pitch;
+				m16 is m16 >> 8;
+				m8 is m8 >> 8;
+				m4 is m4 >> 8;
+				mi is mi >> 8;
+				r++ 4;
+			;;
+			m16 is f.above_uv:2;
+			m8 is f.above_uv:1;
+			m4 is f.above_uv:0;
+			mi is f.int_4x4_uv;
+			row is s;
+			r is 0;
+			while r < 8 and mi_row + r < d.mi_rows
+				int i4: mi & 0xF;
+				if mi_row + r is d.mi_rows - 1
+					i4 is 0;
+				;;
+				int a16: m16 & 0xF;
+				int a8: m8 & 0xF;
+				int a4: m4 & 0xF;
+				if mi_row + r is 0
+					a16 is 0;
+					a8 is 0;
+					a4 is 0;
+				;;
+				call Horiz: d row pitch a16 a8 a4 i4 (addr lfl_uv) + (r << 1);
+				row is row + 8 * pitch;
+				m16 is m16 >> 4;
+				m8 is m8 >> 4;
+				m4 is m4 >> 4;
+				mi is mi >> 4;
+				r++ 2;
+			;;
+		;;
+	[end]
+
+	# (libvpx's filter_selectively_vert_row2): two rows of 8 samples, their vertical edges left to right
+	[VertRow2: ptr<MdVp9> d: 0; int ss: 0; ptr<u8> s: 0; int pitch: 0; int m16: 0; int m8: 0; int m4: 0; int mi: 0; ptr<u8> lfl: 0;]
+		int cutoff: 0xFFFF;
+		int fwd: 8;
+		if ss is 1
+			cutoff is 0xFF;
+			fwd is 4;
+		;;
+		int dual: 1 | (1 << fwd);
+		int mask: (m16 | m8 | m4 | mi) & cutoff;
+		ptr<u8> s0: s;
+		int bps: d.cur.bps;
+		unsafe
+			while mask is not 0
+				if (mask & dual) is not 0
+					int l0: lfl:0;
+					int l1: lfl:fwd;
+					ptr<u8> s1: s0 + 8 * pitch;
+					if (m16 & dual) is not 0
+						if (m16 & dual) is dual
+							call Filter: d s0 bps pitch 16 l0 16;
+						;;
+						elif (m16 & 1) is not 0
+							call Filter: d s0 bps pitch 16 l0 8;
+						;;
+						else
+							call Filter: d s1 bps pitch 16 l1 8;
+						;;
+					;;
+					if (m8 & dual) is not 0
+						if (m8 & 1) is not 0
+							call Filter: d s0 bps pitch 8 l0 8;
+						;;
+						if (m8 & dual) is not (m8 & 1)
+							call Filter: d s1 bps pitch 8 l1 8;
+						;;
+					;;
+					if (m4 & dual) is not 0
+						if (m4 & 1) is not 0
+							call Filter: d s0 bps pitch 4 l0 8;
+						;;
+						if (m4 & dual) is not (m4 & 1)
+							call Filter: d s1 bps pitch 4 l1 8;
+						;;
+					;;
+					if (mi & dual) is not 0
+						if (mi & 1) is not 0
+							call Filter: d s0 + 4 * bps bps pitch 4 l0 8;
+						;;
+						if (mi & dual) is not (mi & 1)
+							call Filter: d s1 + 4 * bps bps pitch 4 l1 8;
+						;;
+					;;
+				;;
+				s0 is s0 + 8 * bps;
+				lfl is lfl + 1;
+				m16 is m16 >> 1;
+				m8 is m8 >> 1;
+				m4 is m4 >> 1;
+				mi is mi >> 1;
+				mask is (mask & ~dual) >> 1;
+			;;
+		;;
+	[end]
+
+	# (libvpx's filter_selectively_horiz): a row's horizontal edges, left to right
+	[Horiz: ptr<MdVp9> d: 0; ptr<u8> s: 0; int pitch: 0; int m16: 0; int m8: 0; int m4: 0; int mi: 0; ptr<u8> lfl: 0;]
+		int mask: m16 | m8 | m4 | mi;
+		int bps: d.cur.bps;
+		unsafe
+			while mask is not 0
+				int count: 1;
+				if (mask & 1) is not 0
+					int l0: lfl:0;
+					if (m16 & 1) is not 0
+						if (m16 & 3) is 3
+							call Filter: d s pitch bps 16 l0 16;
+							count is 2;
+						;;
+						else
+							call Filter: d s pitch bps 16 l0 8;
+						;;
+					;;
+					elif (m8 & 1) is not 0 or (m4 & 1) is not 0
+						int kind: 4;
+						int pm: m4;
+						if (m8 & 1) is not 0
+							kind is 8;
+							pm is m8;
+						;;
+						if (pm & 3) is 3
+							int l1: lfl:1;
+							call Filter: d s pitch bps kind l0 8;
+							call Filter: d s + 8 * bps pitch bps kind l1 8;
+							if (mi & 1) is not 0
+								call Filter: d s + 4 * pitch pitch bps 4 l0 8;
+							;;
+							if (mi & 2) is not 0
+								call Filter: d s + 8 * bps + 4 * pitch pitch bps 4 l1 8;
+							;;
+							count is 2;
+						;;
+						else
+							call Filter: d s pitch bps kind l0 8;
+							if (mi & 1) is not 0
+								call Filter: d s + 4 * pitch pitch bps 4 l0 8;
+							;;
+						;;
+					;;
+					else
+						call Filter: d s + 4 * pitch pitch bps 4 l0 8;
+					;;
+				;;
+				s is s + 8 * bps * count;
+				lfl is lfl + count;
+				m16 is m16 >> count;
+				m8 is m8 >> count;
+				m4 is m4 >> count;
+				mi is mi >> count;
+				mask is mask >> count;
+			;;
+		;;
+	[end]
+
+	# An edge's n samples (8 or 16) filtered by kind (4, 8 or 16 taps a side at most) at level l: step is
+	# the bytes from one sample to the next across the edge, along those to the next along it
+	[Filter: ptr<MdVp9> d: 0; ptr<u8> s: 0; int step: 1; int along: 0; int kind: 4; int l: 0; int n: 8;]
+		if d.cur.bps is 2
+			call MdVp9Hbd.LoopFilter: d s step along kind l n;
+			return;
+		;;
+		int limit: 0;
+		int blimit: 0;
+		int thresh: 0;
+		unsafe
+			limit is d.lim:l;
+			blimit is d.mblim:l;
+			thresh is d.hev:l;
+		;;
+		if kind is 4
+			call Filter4: s step along limit blimit thresh n;
+		;;
+		elif kind is 8
+			call Filter8: s step along limit blimit thresh n;
+		;;
+		else
+			call Filter16: s step along limit blimit thresh n;
+		;;
+	[end]
+
+	[Abs: int v: 0; : int]
+		if v < 0 return 0 - v;
+	[end: v]
+
+	[C8: int v: 0; : int]
+		if v < -128 return -128;
+		if v > 127 return 127;
+	[end: v]
+
+	# whether to filter at all (libvpx's filter_mask)
+	[Mask4: ptr<u8> q: 0; int st: 1; int limit: 0; int blimit: 0; : bln]
+		unsafe
+			int p3: q:(0 - (4 * st));
+			int p2: q:(0 - (3 * st));
+			int p1: q:(0 - (2 * st));
+			int p0: q:(0 - (st));
+			int q0: q:0;
+			int q1: q:(st);
+			int q2: q:(2 * st);
+			int q3: q:(3 * st);
+			if (Abs: p3 - p2) > limit or (Abs: p2 - p1) > limit or (Abs: p1 - p0) > limit return false;
+			if (Abs: q1 - q0) > limit or (Abs: q2 - q1) > limit or (Abs: q3 - q2) > limit return false;
+			if (Abs: p0 - q0) * 2 + (Abs: p1 - q1) / 2 > blimit return false;
+		;;
+	[end: true]
+
+	# whether the samples n out from the edge are within 1 of the edge's (libvpx's flat_mask4 and flat_mask5)
+	[Flat: ptr<u8> q: 0; int st: 1; int from: 1; int to: 3; : bln]
+		unsafe
+			int p0: q:(0 - (st));
+			int q0: q:0;
+			while int k: from; k <= to; k++;
+				if (Abs: q:(0 - ((k + 1) * st)) - p0) > 1 or (Abs: q:(k * st) - q0) > 1 return false;
+			;;
+		;;
+	[end: true]
+
+	# (libvpx's filter4)
+	[Four: ptr<u8> q: 0; int st: 1; int thresh: 0;]
+		unsafe
+			int ps1: q:(0 - (2 * st)) - 128;
+			int ps0: q:(0 - (st)) - 128;
+			int qs0: q:0 - 128;
+			int qs1: q:(st) - 128;
+			bln hev: ((Abs: ps1 - ps0) > thresh or (Abs: qs1 - qs0) > thresh);
+			int f: 0;
+			if hev
+				f is (C8: ps1 - qs1);
+			;;
+			f is (C8: f + 3 * (qs0 - ps0));
+			int f1: (C8: f + 4) >> 3;
+			int f2: (C8: f + 3) >> 3;
+			q:0 is ((C8: qs0 - f1) + 128) as u8;
+			q:(0 - (st)) is ((C8: ps0 + f2) + 128) as u8;
+			if not hev
+				f is (f1 + 1) >> 1;
+				q:(st) is ((C8: qs1 - f) + 128) as u8;
+				q:(0 - (2 * st)) is ((C8: ps1 + f) + 128) as u8;
+			;;
+		;;
+	[end]
+
+	[Filter4: ptr<u8> s: 0; int st: 1; int along: 0; int limit: 0; int blimit: 0; int thresh: 0; int n: 8;]
+		while int i: 0; i < n; i++;
+			ptr<u8> q: s + i * along;
+			if (Mask4: q st limit blimit)
+				call Four: q st thresh;
+			;;
+		;;
+	[end]
+
+	[Filter8: ptr<u8> s: 0; int st: 1; int along: 0; int limit: 0; int blimit: 0; int thresh: 0; int n: 8;]
+		while int i: 0; i < n; i++;
+			ptr<u8> q: s + i * along;
+			if (Mask4: q st limit blimit)
+				if (Flat: q st 1 3)
+					call Seven: q st;
+				;;
+				else
+					call Four: q st thresh;
+				;;
+			;;
+		;;
+	[end]
+
+	[Filter16: ptr<u8> s: 0; int st: 1; int along: 0; int limit: 0; int blimit: 0; int thresh: 0; int n: 8;]
+		while int i: 0; i < n; i++;
+			ptr<u8> q: s + i * along;
+			if (Mask4: q st limit blimit)
+				if (Flat: q st 1 3)
+					if (Flat: q st 4 7)
+						call Fifteen: q st;
+					;;
+					else
+						call Seven: q st;
+					;;
+				;;
+				else
+					call Four: q st thresh;
+				;;
+			;;
+		;;
+	[end]
+
+	# (filter8's 7-tap [1, 1, 1, 2, 1, 1, 1])
+	[Seven: ptr<u8> q: 0; int st: 1;]
+		unsafe
+			int p3: q:(0 - (4 * st));
+			int p2: q:(0 - (3 * st));
+			int p1: q:(0 - (2 * st));
+			int p0: q:(0 - (st));
+			int q0: q:0;
+			int q1: q:(st);
+			int q2: q:(2 * st);
+			int q3: q:(3 * st);
+			q:(0 - (3 * st)) is ((p3 + p3 + p3 + 2 * p2 + p1 + p0 + q0 + 4) >> 3) as u8;
+			q:(0 - (2 * st)) is ((p3 + p3 + p2 + 2 * p1 + p0 + q0 + q1 + 4) >> 3) as u8;
+			q:(0 - (st)) is ((p3 + p2 + p1 + 2 * p0 + q0 + q1 + q2 + 4) >> 3) as u8;
+			q:0 is ((p2 + p1 + p0 + 2 * q0 + q1 + q2 + q3 + 4) >> 3) as u8;
+			q:(st) is ((p1 + p0 + q0 + 2 * q1 + q2 + q3 + q3 + 4) >> 3) as u8;
+			q:(2 * st) is ((p0 + q0 + q1 + 2 * q2 + q3 + q3 + q3 + 4) >> 3) as u8;
+		;;
+	[end]
+
+	# (filter16's 15-tap [1, 1, 1, 1, 1, 1, 1, 2, 1, 1, 1, 1, 1, 1, 1])
+	[Fifteen: ptr<u8> q: 0; int st: 1;]
+		unsafe
+			int p7: q:(0 - (8 * st));
+			int p6: q:(0 - (7 * st));
+			int p5: q:(0 - (6 * st));
+			int p4: q:(0 - (5 * st));
+			int p3: q:(0 - (4 * st));
+			int p2: q:(0 - (3 * st));
+			int p1: q:(0 - (2 * st));
+			int p0: q:(0 - (st));
+			int q0: q:0;
+			int q1: q:(st);
+			int q2: q:(2 * st);
+			int q3: q:(3 * st);
+			int q4: q:(4 * st);
+			int q5: q:(5 * st);
+			int q6: q:(6 * st);
+			int q7: q:(7 * st);
+			q:(0 - (7 * st)) is ((p7 * 7 + p6 * 2 + p5 + p4 + p3 + p2 + p1 + p0 + q0 + 8) >> 4) as u8;
+			q:(0 - (6 * st)) is ((p7 * 6 + p6 + p5 * 2 + p4 + p3 + p2 + p1 + p0 + q0 + q1 + 8) >> 4) as u8;
+			q:(0 - (5 * st)) is ((p7 * 5 + p6 + p5 + p4 * 2 + p3 + p2 + p1 + p0 + q0 + q1 + q2 + 8) >> 4) as u8;
+			q:(0 - (4 * st)) is ((p7 * 4 + p6 + p5 + p4 + p3 * 2 + p2 + p1 + p0 + q0 + q1 + q2 + q3 + 8) >> 4) as u8;
+			q:(0 - (3 * st)) is ((p7 * 3 + p6 + p5 + p4 + p3 + p2 * 2 + p1 + p0 + q0 + q1 + q2 + q3 + q4 + 8) >> 4) as u8;
+			q:(0 - (2 * st)) is ((p7 * 2 + p6 + p5 + p4 + p3 + p2 + p1 * 2 + p0 + q0 + q1 + q2 + q3 + q4 + q5 + 8) >> 4) as u8;
+			q:(0 - (st)) is ((p7 + p6 + p5 + p4 + p3 + p2 + p1 + p0 * 2 + q0 + q1 + q2 + q3 + q4 + q5 + q6 + 8) >> 4) as u8;
+			q:0 is ((p6 + p5 + p4 + p3 + p2 + p1 + p0 + q0 * 2 + q1 + q2 + q3 + q4 + q5 + q6 + q7 + 8) >> 4) as u8;
+			q:(st) is ((p5 + p4 + p3 + p2 + p1 + p0 + q0 + q1 * 2 + q2 + q3 + q4 + q5 + q6 + q7 * 2 + 8) >> 4) as u8;
+			q:(2 * st) is ((p4 + p3 + p2 + p1 + p0 + q0 + q1 + q2 * 2 + q3 + q4 + q5 + q6 + q7 * 3 + 8) >> 4) as u8;
+			q:(3 * st) is ((p3 + p2 + p1 + p0 + q0 + q1 + q2 + q3 * 2 + q4 + q5 + q6 + q7 * 4 + 8) >> 4) as u8;
+			q:(4 * st) is ((p2 + p1 + p0 + q0 + q1 + q2 + q3 + q4 * 2 + q5 + q6 + q7 * 5 + 8) >> 4) as u8;
+			q:(5 * st) is ((p1 + p0 + q0 + q1 + q2 + q3 + q4 + q5 * 2 + q6 + q7 * 6 + 8) >> 4) as u8;
+			q:(6 * st) is ((p0 + q0 + q1 + q2 + q3 + q4 + q5 + q6 * 2 + q7 * 7 + 8) >> 4) as u8;
+		;;
+	[end]
+}

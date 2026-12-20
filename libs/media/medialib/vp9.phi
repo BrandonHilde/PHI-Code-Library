@@ -1,0 +1,1365 @@
+# A VP9 decoder: MdVp9Dec's methods on an MdVp9 (vp9state.phi), as MdVideo uses it.
+#
+#   ptr<MdVp9> d: (MdVp9Dec.New);
+#   int n: (MdVp9Dec.Decode: d sample size us);   # a packet (one frame, or a superframe of several):
+#                                                 # pictures ready, or -1 (d.error)
+#   while (MdVp9Dec.Take: d)                      # d.out_y, out_u, out_v, rows ys and uvs bytes apart,
+#       ...                                       # w by h, at out_us (out_bit_depth above 8: u16 samples)
+#   call MdVp9Dec.Reset: d;                       # before a seek: decoding goes on from a key frame
+#   call MdVp9Dec.Free: d;
+#
+# It follows libvpx's decoder (vp9/decoder/vp9_decodeframe.c, vp9_decoder.c, vp9_dx_iface.c), which the
+# VP9 Bitstream & Decoding Process Specification describes: a frame's uncompressed header, its
+# compressed header (probability updates), its tiles (vp9tile.phi), the loop filter (vp9loop.phi), the
+# probabilities adapted to what the frame had, and the reference slots refreshed. Pictures come out in
+# the order they're shown, each with its packet's time.
+
+use memory.mem;
+use medialib.vp9tables;
+use medialib.vp9state;
+use medialib.vp9tile;
+use medialib.vp9recon;
+use medialib.vp9loop;
+
+phi.MdVp9Dec:Library
+{
+	const int MOST_PIXELS: 35651584;    # (8192 by 4352, as AV1's and H.264's)
+	const int MOST_SIDE: 16384;
+	const int JOB_TILES: 1;
+	const int JOB_LOOP: 2;
+
+	int update_factors: 0 6 12 19 25 32 38 44 51 57 64 70 76 83 89 96 102 108 115 121 128;
+
+	[New: : ptr<MdVp9>]
+		ptr<MdVp9> d: new MdVp9;
+		if d is 0 return 0;
+		call Mem.Fill: d as ptr<u8> 0 sizeof MdVp9;
+		d.limit is MOST_PIXELS as u32;
+		d.need_key is true;
+	[end: d]
+
+	[Free: ptr<MdVp9> d: 0;]
+		if d is 0 return;
+		call Reset: d;
+		while int i: 0; i < d.spare_n; i++;
+			call FreePic: d.spare:i;
+		;;
+		d.spare_n is 0;
+		call Let: d.mi as ptr<u8>;
+		call Let: d.grid as ptr<u8>;
+		call Let: d.seg_map:0;
+		call Let: d.seg_map:1;
+		call Let: d.above_part;
+		call Let: d.above_nz;
+		call Let: d.lfm as ptr<u8>;
+		call Let: d.lf_done as ptr<u8>;
+		while int i: 0; i < d.tiles_n; i++;
+			ptr<MdVp9Tile> t: d.tiles:i as ptr<MdVp9Tile>;
+			call Let: t.coefs as ptr<u8>;
+			call Let: t.token_cache;
+			call Let: t.scratch;
+			free t;
+		;;
+		free d;
+	[end]
+
+	[Let: ptr<u8> p: 0;]
+		if p is not 0
+			free p;
+		;;
+	[end]
+
+	[FreePic: ptr<MdVp9Pic> p: 0;]
+		if p is 0 return;
+		call Let: p.mem;
+		call Let: p.mvs as ptr<u8>;
+		free p;
+	[end]
+
+	# a picture let go by what held it: kept to be used again, or freed
+	[Release: ptr<MdVp9> d: 0; ptr<MdVp9Pic> p: 0;]
+		if p is 0 return;
+		p.refs--;
+		if p.refs > 0 return;
+		if d.spare_n < 8
+			d.spare:(d.spare_n) is p;
+			d.spare_n++;
+			return;
+		;;
+		call FreePic: p;
+	[end]
+
+	# Before a seek: what's waiting is dropped, and so are the references (decoding goes on from a key frame)
+	[Reset: ptr<MdVp9> d: 0;]
+		while int i: 0; i < d.shown_n; i++;
+			call Release: d d.shown:i;
+		;;
+		d.shown_n is 0;
+		if d.taken is not 0
+			call Release: d d.taken;
+			d.taken is 0;
+		;;
+		while int i: 0; i < 8; i++;
+			call Release: d d.ref_map:i;
+			d.ref_map:i is 0;
+		;;
+		call Release: d d.prev;
+		d.prev is 0;
+		if d.cur is not 0
+			call Release: d d.cur;
+			d.cur is 0;
+		;;
+		d.need_key is true;
+	[end]
+
+	# The next picture to be shown: true, with out_y ... set (good until the next Take or Decode)
+	[Take: ptr<MdVp9> d: 0; : bln]
+		if d.shown_n is 0 return false;
+		ptr<MdVp9Pic> p: d.shown:0;
+		i64 us: d.shown_us:0;
+		if d.taken is not 0
+			call Release: d d.taken;
+		;;
+		d.taken is p;
+		while int i: 1; i < d.shown_n; i++;
+			d.shown:(i - 1) is d.shown:i;
+			d.shown_us:(i - 1) is d.shown_us:i;
+		;;
+		d.shown_n--;
+		d.out_y is p.plane:0;
+		d.out_u is p.plane:1;
+		d.out_v is p.plane:2;
+		d.ys is p.stride:0;
+		d.uvs is p.stride:1;
+		d.w is p.w;
+		d.h is p.h;
+		d.out_us is us;
+		d.out_bit_depth is p.bit_depth;
+		d.out_color_space is p.color_space;
+		d.out_color_range is p.color_range;
+	[end: true]
+
+	# A packet: its frames decoded (a superframe's each in turn); how many pictures are ready, or -1 (error says why)
+	[Decode: ptr<MdVp9> d: 0; ptr<u8> data: 0; int n: 0; i64 us: 0; : int]
+		d.sample_us is us;
+		if call Packet: d data n throws err
+			d.error is err.text;
+			if d.cur is not 0
+				call Release: d d.cur;
+				d.cur is 0;
+			;;
+			# (what comes next waits for a key frame, as libvpx's does after a frame it couldn't decode)
+			d.need_key is true;
+			return -1;
+		;;
+	[end: d.shown_n]
+
+	[Packet: ptr<MdVp9> d: 0; ptr<u8> data: 0; int n: 0;]
+		if n <= 0 return;
+		int sizes[8];
+		int frames: 0;
+		unsafe
+			int marker: data:(n - 1);
+			if (marker & 0xE0) is 0xC0
+				int count: (marker & 7) + 1;
+				int mag: ((marker >> 3) & 3) + 1;
+				int index: 2 + mag * count;
+				if n < index
+					throw 'VP9: a superframe index longer than its packet';
+				;;
+				if data:(n - index) is not marker
+					throw 'VP9: a superframe index without its first marker';
+				;;
+				ptr<u8> x: data + n - index + 1;
+				while int i: 0; i < count; i++;
+					int size: 0;
+					while int j: 0; j < mag; j++;
+						size is size | (x:j << (j * 8));
+					;;
+					sizes:i is size;
+					x is x + mag;
+				;;
+				frames is count;
+			;;
+		;;
+		if frames is 0
+			call Frame: d data n;
+			return;
+		;;
+		int at_: 0;
+		while int i: 0; i < frames; i++;
+			int size: sizes:i;
+			if size < 0 or size > n - at_
+				throw 'VP9: a superframe\'s frame runs past its packet';
+			;;
+			call Frame: d data + at_ size;
+			at_++ size;
+		;;
+	[end]
+
+	# ---------------------------------------------------------------- the uncompressed header's bits
+
+	[Bits: ptr<MdVp9> d: 0; int n: 0; : int]
+		int v: 0;
+		unsafe
+			while int i: 0; i < n; i++;
+				int bit: 0;
+				if d.hp < d.hn * 8
+					bit is (d.hb:(d.hp >> 3) >> (7 - (d.hp & 7))) & 1;
+				;;
+				else
+					throw 'VP9: a frame header runs past its frame';
+				;;
+				d.hp++;
+				v is (v << 1) | bit;
+			;;
+		;;
+	[end: v]
+
+	[Signed: ptr<MdVp9> d: 0; int n: 0; : int]
+		int v: (Bits: d n);
+		if (Bits: d 1) is 1 return 0 - v;
+	[end: v]
+
+	# ---------------------------------------------------------------- a frame
+
+	[Frame: ptr<MdVp9> d: 0; ptr<u8> data: 0; int n: 0;]
+		d.hb is data;
+		d.hn is n;
+		d.hp is 0;
+		d.last_type is d.frame_type;
+		d.last_intra_only is d.intra_only;
+		if (Bits: d 2) is not 2
+			throw 'VP9: not a VP9 frame (its marker)';
+		;;
+		int profile: (Bits: d 1);
+		profile is profile | ((Bits: d 1) << 1);
+		if profile > 2
+			profile++ (Bits: d 1);
+		;;
+		if profile > 3
+			throw 'VP9: a profile past 3';
+		;;
+		d.profile is profile;
+		d.show_existing is (Bits: d 1);
+		if d.show_existing is 1
+			int idx: (Bits: d 3);
+			ptr<MdVp9Pic> p: d.ref_map:idx;
+			if p is 0 or d.need_key
+				throw 'VP9: a frame to show again that isn\'t there';
+			;;
+			call Show: d p;
+			return;
+		;;
+		d.frame_type is (Bits: d 1);
+		d.show_frame is (Bits: d 1);
+		d.error_res is (Bits: d 1);
+		int w: 0;
+		int h: 0;
+		if d.frame_type is 0
+			call SyncCode: d;
+			call ColorConfig: d;
+			d.refresh is 255;
+			w is (Bits: d 16) + 1;
+			h is (Bits: d 16) + 1;
+			call RenderSize: d;
+			d.need_key is false;
+		;;
+		else
+			d.intra_only is 0;
+			if d.show_frame is 0
+				d.intra_only is (Bits: d 1);
+			;;
+			d.reset_ctx is 0;
+			if d.error_res is 0
+				d.reset_ctx is (Bits: d 2);
+			;;
+			if d.intra_only is 1
+				call SyncCode: d;
+				if profile > 0
+					call ColorConfig: d;
+				;;
+				else
+					d.color_space is 1;
+					d.color_range is 0;
+					d.ss_x is 1;
+					d.ss_y is 1;
+					d.bit_depth is 8;
+				;;
+				d.refresh is (Bits: d 8);
+				w is (Bits: d 16) + 1;
+				h is (Bits: d 16) + 1;
+				call RenderSize: d;
+				d.need_key is false;
+			;;
+			else
+				if d.need_key
+					throw 'VP9: an inter frame before any key frame';
+				;;
+				d.refresh is (Bits: d 8);
+				while int i: 0; i < 3; i++;
+					int slot: (Bits: d 3);
+					ptr<MdVp9Pic> r: d.ref_map:slot;
+					if r is 0
+						throw 'VP9: a reference frame that isn\'t there';
+					;;
+					d.refs:i is r;
+					d.sign_bias:(i + 1) is (Bits: d 1);
+				;;
+				bln found: false;
+				while int i: 0; i < 3; i++;
+					if (Bits: d 1) is 1
+						w is d.refs:i.w;
+						h is d.refs:i.h;
+						found is true;
+						break;
+					;;
+				;;
+				if not found
+					w is (Bits: d 16) + 1;
+					h is (Bits: d 16) + 1;
+				;;
+				call RenderSize: d;
+				d.allow_hp is (Bits: d 1);
+				if (Bits: d 1) is 1
+					d.interp_filter is 4;
+				;;
+				else
+					int lit: (Bits: d 2);
+					# (literal_to_filter: smooth, regular, sharp, bilinear)
+					d.interp_filter is 1;
+					if lit is 1
+						d.interp_filter is 0;
+					;;
+					elif lit is 2
+						d.interp_filter is 2;
+					;;
+					elif lit is 3
+						d.interp_filter is 3;
+					;;
+				;;
+			;;
+		;;
+		call FrameSize: d w h;
+		if d.frame_type is 1 and d.intra_only is 0
+			# the references: each the same format, and scaled to this size if they're of another
+			bln any: false;
+			while int i: 0; i < 3; i++;
+				ptr<MdVp9Pic> r: d.refs:i;
+				if r.bit_depth is not d.bit_depth or r.ss_x is not d.ss_x or r.ss_y is not d.ss_y
+					throw 'VP9: a reference frame of another format';
+				;;
+				if 2 * w >= r.w and 2 * h >= r.h and w <= 16 * r.w and h <= 16 * r.h
+					any is true;
+					d.scale_x:i is (r.w << 14) / w;
+					d.scale_y:i is (r.h << 14) / h;
+					d.step_x:i is (16 * d.scale_x:i) >> 14;
+					d.step_y:i is (16 * d.scale_y:i) >> 14;
+				;;
+				else
+					d.scale_x:i is -1;
+					d.scale_y:i is -1;
+				;;
+			;;
+			if not any
+				throw 'VP9: no reference frame of a size this frame can be predicted from';
+			;;
+		;;
+		if d.error_res is 0
+			d.refresh_ctx is (Bits: d 1);
+			d.parallel is (Bits: d 1);
+		;;
+		else
+			d.refresh_ctx is 0;
+			d.parallel is 1;
+		;;
+		d.ctx_idx is (Bits: d 2);
+		bln intra: (d.frame_type is 0 or d.intra_only is 1);
+		if intra or d.error_res is 1
+			call PastIndependence: d;
+		;;
+		call LoopFilterParams: d;
+		call QuantParams: d;
+		call SegParams: d;
+		call TileInfo: d;
+		d.header_size is (Bits: d 16);
+		if d.header_size is 0
+			throw 'VP9: a frame with no compressed header';
+		;;
+		int first: (d.hp + 7) >> 3;
+		if first + d.header_size > n
+			throw 'VP9: a compressed header past the frame\'s end';
+		;;
+		d.use_prev is (d.error_res is 0 and w is d.last_width and h is d.last_height and d.last_intra_only is 0 and d.last_show is 1 and d.last_type is 1 and d.prev is not 0);
+		call Mem.Copy: addr d.fc addr d.saved:(d.ctx_idx) sizeof MdVp9Probs;
+		if not d.fc.initialized
+			throw 'VP9: a frame context that was never set';
+		;;
+		call Workers: d;
+		call CompressedHeader: d data + first d.header_size;
+		d.counting is (d.error_res is 0 and d.parallel is 0);
+		call Dequant: d;
+		if d.filter_level is not 0
+			call MdVp9Loop.FrameInit: d;
+		;;
+		call NewPicture: d;
+		call DecodeTiles: d data + first + d.header_size n - first - d.header_size;
+		if d.filter_level is not 0 and not d.skip_loop
+			call LoopFilter: d;
+		;;
+		if d.counting
+			call SumCounts: d;
+			call AdaptCoefs: d;
+			if not intra
+				call AdaptModes: d;
+				call AdaptMvs: d;
+			;;
+		;;
+		if d.refresh_ctx is 1
+			call Mem.Copy: addr d.saved:(d.ctx_idx) addr d.fc sizeof MdVp9Probs;
+		;;
+		# the reference slots refreshed, and the frame shown
+		ptr<MdVp9Pic> p: d.cur;
+		while int i: 0; i < 8; i++;
+			if ((d.refresh >> i) & 1) is not 0
+				call Release: d d.ref_map:i;
+				d.ref_map:i is p;
+				p.refs++;
+			;;
+		;;
+		if d.show_frame is 1
+			call Show: d p;
+		;;
+		call Release: d d.prev;
+		d.prev is p;
+		d.cur is 0;
+		d.last_show is d.show_frame;
+		if d.seg_enabled is 1
+			d.seg_cur is 1 - d.seg_cur;
+		;;
+		d.last_width is d.width;
+		d.last_height is d.height;
+	[end]
+
+	[Show: ptr<MdVp9> d: 0; ptr<MdVp9Pic> p: 0;]
+		if d.shown_n >= 16
+			throw 'VP9: too many pictures waiting to be taken';
+		;;
+		p.refs++;
+		d.shown:(d.shown_n) is p;
+		d.shown_us:(d.shown_n) is d.sample_us;
+		d.shown_n++;
+	[end]
+
+	[SyncCode: ptr<MdVp9> d: 0;]
+		if (Bits: d 8) is not 0x49 or (Bits: d 8) is not 0x83 or (Bits: d 8) is not 0x42
+			throw 'VP9: a frame without its sync code';
+		;;
+	[end]
+
+	# (libvpx's read_bitdepth_colorspace_sampling)
+	[ColorConfig: ptr<MdVp9> d: 0;]
+		d.bit_depth is 8;
+		if d.profile >= 2
+			d.bit_depth is 10;
+			if (Bits: d 1) is 1
+				d.bit_depth is 12;
+			;;
+		;;
+		d.color_space is (Bits: d 3);
+		if d.color_space is not 7
+			d.color_range is (Bits: d 1);
+			if d.profile is 1 or d.profile is 3
+				d.ss_x is (Bits: d 1);
+				d.ss_y is (Bits: d 1);
+				if d.ss_x is 1 and d.ss_y is 1
+					throw 'VP9: 4:2:0 in profile 1 or 3';
+				;;
+				if (Bits: d 1) is 1
+					throw 'VP9: a reserved bit set';
+				;;
+			;;
+			else
+				d.ss_x is 1;
+				d.ss_y is 1;
+			;;
+		;;
+		else
+			d.color_range is 1;
+			if d.profile is 1 or d.profile is 3
+				d.ss_x is 0;
+				d.ss_y is 0;
+				if (Bits: d 1) is 1
+					throw 'VP9: a reserved bit set';
+				;;
+			;;
+			else
+				throw 'VP9: 4:4:4 in profile 0 or 2';
+			;;
+		;;
+		if d.ss_x is not d.ss_y
+			throw 'VP9: 4:2:2 and 4:4:0 aren\'t decoded';
+		;;
+	[end]
+
+	[RenderSize: ptr<MdVp9> d: 0;]
+		if (Bits: d 1) is 1
+			int rw: (Bits: d 16);
+			int rh: (Bits: d 16);
+		;;
+	[end]
+
+	# (libvpx's vp9_setup_past_independence)
+	[PastIndependence: ptr<MdVp9> d: 0;]
+		call Mem.Fill: (addr d.seg_feature) as ptr<u8> 0 sizeof d.seg_feature;
+		call Mem.Fill: (addr d.seg_data) as ptr<u8> 0 sizeof d.seg_data;
+		d.seg_abs is 0;
+		int cells: d.mi_room;
+		if d.seg_map:0 is not 0
+			call Mem.Fill: d.seg_map:0 0 cells;
+			call Mem.Fill: d.seg_map:1 0 cells;
+		;;
+		d.ref_deltas:0 is 1;
+		d.ref_deltas:1 is 0;
+		d.ref_deltas:2 is -1;
+		d.ref_deltas:3 is -1;
+		d.mode_deltas:0 is 0;
+		d.mode_deltas:1 is 0;
+		call DefaultProbs: addr d.fc;
+		if d.frame_type is 0 or d.error_res is 1 or d.reset_ctx is 3
+			while int i: 0; i < 4; i++;
+				call Mem.Copy: addr d.saved:i addr d.fc sizeof MdVp9Probs;
+			;;
+		;;
+		elif d.reset_ctx is 2
+			call Mem.Copy: addr d.saved:(d.ctx_idx) addr d.fc sizeof MdVp9Probs;
+		;;
+		d.sign_bias:0 is 0;
+		d.sign_bias:1 is 0;
+		d.sign_bias:2 is 0;
+		d.sign_bias:3 is 0;
+		d.ctx_idx is 0;
+	[end]
+
+	[DefaultProbs: ptr<MdVp9Probs> f: 0;]
+		call Mem.Copy: addr f.coef addr MdVp9Tables.coef_probs 1728;
+		call Mem.Copy: addr f.y_mode addr MdVp9Tables.y_mode 36;
+		call Mem.Copy: addr f.uv_mode addr MdVp9Tables.uv_mode 90;
+		call Mem.Copy: addr f.partition addr MdVp9Tables.partition 48;
+		call Mem.Copy: addr f.interp addr MdVp9Tables.interp 8;
+		call Mem.Copy: addr f.inter_mode addr MdVp9Tables.inter_mode 21;
+		call Mem.Copy: addr f.intra_inter addr MdVp9Tables.intra_inter 4;
+		call Mem.Copy: addr f.comp_inter addr MdVp9Tables.comp_inter 5;
+		call Mem.Copy: addr f.single_ref addr MdVp9Tables.single_ref 10;
+		call Mem.Copy: addr f.comp_ref addr MdVp9Tables.comp_ref 5;
+		call Mem.Copy: addr f.tx addr MdVp9Tables.tx_probs 12;
+		call Mem.Copy: addr f.skip addr MdVp9Tables.skip 3;
+		call Mem.Copy: addr f.mv addr MdVp9Tables.mv 69;
+		f.initialized is true;
+	[end]
+
+	# (libvpx's setup_loopfilter)
+	[LoopFilterParams: ptr<MdVp9> d: 0;]
+		d.filter_level is (Bits: d 6);
+		d.sharpness is (Bits: d 3);
+		d.delta_enabled is (Bits: d 1);
+		if d.delta_enabled is 1
+			if (Bits: d 1) is 1
+				while int i: 0; i < 4; i++;
+					if (Bits: d 1) is 1
+						d.ref_deltas:i is (Signed: d 6);
+					;;
+				;;
+				while int i: 0; i < 2; i++;
+					if (Bits: d 1) is 1
+						d.mode_deltas:i is (Signed: d 6);
+					;;
+				;;
+			;;
+		;;
+	[end]
+
+	[DeltaQ: ptr<MdVp9> d: 0; : int]
+		if (Bits: d 1) is 1 return (Signed: d 4);
+	[end: 0]
+
+	[QuantParams: ptr<MdVp9> d: 0;]
+		d.base_q is (Bits: d 8);
+		d.dq_y_dc is (DeltaQ: d);
+		d.dq_uv_dc is (DeltaQ: d);
+		d.dq_uv_ac is (DeltaQ: d);
+		d.lossless is (d.base_q is 0 and d.dq_y_dc is 0 and d.dq_uv_dc is 0 and d.dq_uv_ac is 0);
+	[end]
+
+	# (libvpx's setup_segmentation)
+	[SegParams: ptr<MdVp9> d: 0;]
+		d.seg_update_map is 0;
+		d.seg_update_data is 0;
+		d.seg_enabled is (Bits: d 1);
+		if d.seg_enabled is 0 return;
+		d.seg_update_map is (Bits: d 1);
+		if d.seg_update_map is 1
+			while int i: 0; i < 7; i++;
+				d.seg_tree:i is 255;
+				if (Bits: d 1) is 1
+					d.seg_tree:i is (Bits: d 8) as u8;
+				;;
+			;;
+			d.seg_temporal is (Bits: d 1);
+			while int i: 0; i < 3; i++;
+				d.seg_pred_probs:i is 255;
+				if d.seg_temporal is 1 and (Bits: d 1) is 1
+					d.seg_pred_probs:i is (Bits: d 8) as u8;
+				;;
+			;;
+		;;
+		d.seg_update_data is (Bits: d 1);
+		if d.seg_update_data is 1
+			d.seg_abs is (Bits: d 1);
+			while int i: 0; i < 32; i++;
+				d.seg_feature:i is 0;
+				d.seg_data:i is 0;
+			;;
+			while int i: 0; i < 8; i++;
+				while int j: 0; j < 4; j++;
+					int v: 0;
+					if (Bits: d 1) is 1
+						d.seg_feature:(i * 4 + j) is 1;
+						int most: MdVp9Tables.seg_max:j;
+						int nbits: 0;
+						while (1 << nbits) <= most
+							nbits++;
+						;;
+						v is (Bits: d nbits);
+						if v > most
+							v is most;
+						;;
+						if j < 2 and (Bits: d 1) is 1
+							v is 0 - v;
+						;;
+					;;
+					d.seg_data:(i * 4 + j) is v;
+				;;
+			;;
+		;;
+	[end]
+
+	# (libvpx's setup_tile_info)
+	[TileInfo: ptr<MdVp9> d: 0;]
+		int sb64: (d.mi_cols + 7) >> 3;
+		int min_log2: 0;
+		while (64 << min_log2) < sb64
+			min_log2++;
+		;;
+		int max_log2: 1;
+		while (sb64 >> max_log2) >= 4
+			max_log2++;
+		;;
+		max_log2--;
+		d.log2_cols is min_log2;
+		int ones: max_log2 - min_log2;
+		while ones > 0 and (Bits: d 1) is 1
+			d.log2_cols++;
+			ones--;
+		;;
+		if d.log2_cols > 6
+			throw 'VP9: more than 64 tile columns';
+		;;
+		d.log2_rows is (Bits: d 1);
+		if d.log2_rows is 1
+			d.log2_rows++ (Bits: d 1);
+		;;
+	[end]
+
+	# the frame's size: its arrays made for it, if they haven't room (libvpx's resize_context_buffers)
+	[FrameSize: ptr<MdVp9> d: 0; int w: 0; int h: 0;]
+		if w > MOST_SIDE or h > MOST_SIDE or (w as u32) * (h as u32) > d.limit
+			throw 'VP9: a frame of ' w 'x' h ', past the most pixels allowed';
+		;;
+		d.mi_cols is (w + 7) >> 3;
+		d.mi_rows is (h + 7) >> 3;
+		d.sb_cols is (d.mi_cols + 7) >> 3;
+		d.sb_rows is (d.mi_rows + 7) >> 3;
+		int cells: d.mi_cols * d.mi_rows;
+		int cols: d.sb_cols * 8 + 8;
+		if cells > d.mi_room or cols > d.cols_room or d.mi is 0
+			call Let: d.mi as ptr<u8>;
+			call Let: d.grid as ptr<u8>;
+			call Let: d.seg_map:0;
+			call Let: d.seg_map:1;
+			call Let: d.above_part;
+			call Let: d.above_nz;
+			call Let: d.lfm as ptr<u8>;
+			call Let: d.lf_done as ptr<u8>;
+			d.mi_room is 0;
+			d.cols_room is 0;
+			int sbs: (d.sb_cols + 1) * (d.sb_rows + 1);
+			d.mi is new MdVp9Mi[cells];
+			d.grid is new int[cells];
+			d.seg_map:0 is new u8[cells];
+			d.seg_map:1 is new u8[cells];
+			d.above_part is new u8[cols];
+			d.above_nz is new u8[cols * 6];
+			d.lfm is new MdVp9Lfm[sbs];
+			d.lf_done is new int[d.sb_rows + 1];
+			if d.mi is 0 or d.grid is 0 or d.seg_map:0 is 0 or d.seg_map:1 is 0 or d.above_part is 0 or d.above_nz is 0 or d.lfm is 0 or d.lf_done is 0
+				throw 'VP9: no memory for a frame of ' w 'x' h;
+			;;
+			call Mem.Fill: d.mi as ptr<u8> 0 cells * sizeof MdVp9Mi;
+			call Mem.Fill: d.seg_map:0 0 cells;
+			call Mem.Fill: d.seg_map:1 0 cells;
+			d.mi_room is cells;
+			d.cols_room is cols;
+		;;
+		if w is not d.width or h is not d.height
+			call Mem.Fill: d.seg_map:(1 - d.seg_cur) 0 cells;
+			d.width is w;
+			d.height is h;
+		;;
+	[end]
+
+	# the tile workers a frame of this many tile columns needs
+	[Workers: ptr<MdVp9> d: 0;]
+		int need: 1 << d.log2_cols;
+		while d.tiles_n < need
+			ptr<MdVp9Tile> t: new MdVp9Tile;
+			if t is 0
+				throw 'VP9: no memory for a tile';
+			;;
+			call Mem.Fill: t as ptr<u8> 0 sizeof MdVp9Tile;
+			t.coefs is new int[1024];
+			t.token_cache is new u8[1024];
+			t.scratch is new u8[MdVp9Recon.SCRATCH];
+			if t.coefs is 0 or t.token_cache is 0 or t.scratch is 0
+				call Let: t.coefs as ptr<u8>;
+				call Let: t.token_cache;
+				call Let: t.scratch;
+				free t;
+				throw 'VP9: no memory for a tile';
+			;;
+			call Mem.Fill: t.coefs as ptr<u8> 0 4096;
+			call Mem.Fill: t.token_cache 0 1024;
+			d.tiles:(d.tiles_n) is t as ptr<u8>;
+			d.tiles_n++;
+		;;
+		while int i: 0; i < d.tiles_n; i++;
+			ptr<MdVp9Tile> t: d.tiles:i as ptr<MdVp9Tile>;
+			t.d is d;
+		;;
+	[end]
+
+	# the frame's picture (one let go, if one of its size is, or a new one), and its arrays made ready
+	[NewPicture: ptr<MdVp9> d: 0;]
+		int bps: 1;
+		if d.bit_depth > 8
+			bps is 2;
+		;;
+		int aw: (d.width + 63) & ~63;
+		int ah: (d.height + 63) & ~63;
+		ptr<MdVp9Pic> p: 0;
+		while int i: 0; i < d.spare_n; i++;
+			ptr<MdVp9Pic> s: d.spare:i;
+			if s.alloc_w is aw and s.alloc_h is ah and s.bps is bps and s.ss_x is d.ss_x and s.ss_y is d.ss_y
+				p is s;
+				d.spare:i is d.spare:(d.spare_n - 1);
+				d.spare_n--;
+				break;
+			;;
+		;;
+		if p is 0
+			p is new MdVp9Pic;
+			if p is 0
+				throw 'VP9: no memory for a picture';
+			;;
+			call Mem.Fill: p as ptr<u8> 0 sizeof MdVp9Pic;
+			int ys: (aw + 32) * bps;
+			int cw: aw >> d.ss_x;
+			int ch: ah >> d.ss_y;
+			int cs: (cw + 32) * bps;
+			i64 bytes: (ys as i64) * ah + (cs as i64) * ch * 2 + 256;
+			if bytes > 0x7FFFFFFF
+				free p;
+				throw 'VP9: a picture too big';
+			;;
+			p.mem is new u8[bytes as int];
+			if p.mem is 0
+				free p;
+				throw 'VP9: no memory for a picture';
+			;;
+			p.alloc_w is aw;
+			p.alloc_h is ah;
+			p.bps is bps;
+			p.ss_x is d.ss_x;
+			p.ss_y is d.ss_y;
+			p.stride:0 is ys;
+			p.stride:1 is cs;
+			p.stride:2 is cs;
+			p.plane:0 is p.mem + 64;
+			p.plane:1 is p.plane:0 + ys * ah;
+			p.plane:2 is p.plane:1 + cs * ch;
+		;;
+		p.refs is 1;
+		p.w is d.width;
+		p.h is d.height;
+		p.cw is (d.width + d.ss_x) >> d.ss_x;
+		p.ch is (d.height + d.ss_y) >> d.ss_y;
+		p.bit_depth is d.bit_depth;
+		p.color_space is d.color_space;
+		p.color_range is d.color_range;
+		int cells: d.mi_rows * d.mi_cols;
+		if p.mvs_room < cells
+			call Let: p.mvs as ptr<u8>;
+			p.mvs_room is 0;
+			p.mvs is new int[cells * 3];
+			if p.mvs is 0
+				call FreePic: p;
+				throw 'VP9: no memory for a picture\'s motion vectors';
+			;;
+			p.mvs_room is cells;
+		;;
+		p.mi_rows is d.mi_rows;
+		p.mi_cols is d.mi_cols;
+		d.cur is p;
+		# (the contexts above, and the loop filter's masks, start afresh each frame)
+		call Mem.Fill: d.above_part 0 d.cols_room;
+		call Mem.Fill: d.above_nz 0 d.cols_room * 6;
+		call Mem.Fill: d.lfm as ptr<u8> 0 d.sb_rows * d.sb_cols * sizeof MdVp9Lfm;
+	[end]
+
+	# (libvpx's setup_segmentation_dequant)
+	[Dequant: ptr<MdVp9> d: 0;]
+		ptr<i16> dcq: addr MdVp9Tables.dc_q;
+		ptr<i16> acq: addr MdVp9Tables.ac_q;
+		if d.bit_depth is 10
+			dcq is addr MdVp9Tables.dc_q_10;
+			acq is addr MdVp9Tables.ac_q_10;
+		;;
+		elif d.bit_depth is 12
+			dcq is addr MdVp9Tables.dc_q_12;
+			acq is addr MdVp9Tables.ac_q_12;
+		;;
+		unsafe
+			while int s: 0; s < 8; s++;
+				int q: d.base_q;
+				if d.seg_enabled is 1 and d.seg_feature:(s * 4) is not 0
+					int data: d.seg_data:(s * 4);
+					if d.seg_abs is 1
+						q is data;
+					;;
+					else
+						q is d.base_q + data;
+					;;
+					q is (Q: q);
+				;;
+				d.yq:(s * 2) is dcq:(Q: q + d.dq_y_dc);
+				d.yq:(s * 2 + 1) is acq:q;
+				d.uvq:(s * 2) is dcq:(Q: q + d.dq_uv_dc);
+				d.uvq:(s * 2 + 1) is acq:(Q: q + d.dq_uv_ac);
+			;;
+		;;
+	[end]
+
+	[Q: int q: 0; : int]
+		if q < 0 return 0;
+		if q > 255 return 255;
+	[end: q]
+
+	# ---------------------------------------------------------------- the compressed header (libvpx's read_compressed_header)
+
+	[CompressedHeader: ptr<MdVp9> d: 0; ptr<u8> data: 0; int n: 0;]
+		ptr<MdVp9Tile> t: d.tiles:0 as ptr<MdVp9Tile>;
+		if not (t.Start: data n)
+			throw 'VP9: a compressed header without its marker';
+		;;
+		ptr<MdVp9Probs> f: addr d.fc;
+		if d.lossless
+			d.tx_mode is 0;
+		;;
+		else
+			d.tx_mode is (t.Literal: 2);
+			if d.tx_mode is 3
+				d.tx_mode++ (t.Read: 128);
+			;;
+		;;
+		if d.tx_mode is 4
+			call Updates: t (addr f.tx) + 10 2;
+			call Updates: t (addr f.tx) + 6 4;
+			call Updates: t addr f.tx 6;
+		;;
+		int biggest: MdVp9Tables.tx_mode_biggest:(d.tx_mode);
+		while int tx: 0; tx <= biggest; tx++;
+			if (t.Read: 128) is 1
+				ptr<u8> p: (addr f.coef) + tx * 432;
+				while int i: 0; i < 4; i++;
+					while int k: 0; k < 6; k++;
+						int ctxs: 6;
+						if k is 0
+							ctxs is 3;
+						;;
+						call Updates: t p + i * 108 + k * 18 ctxs * 3;
+					;;
+				;;
+			;;
+		;;
+		call Updates: t addr f.skip 3;
+		bln intra: (d.frame_type is 0 or d.intra_only is 1);
+		if not intra
+			call Updates: t addr f.inter_mode 21;
+			if d.interp_filter is 4
+				call Updates: t addr f.interp 8;
+			;;
+			call Updates: t addr f.intra_inter 4;
+			d.ref_mode is 0;
+			if d.sign_bias:2 is not d.sign_bias:1 or d.sign_bias:3 is not d.sign_bias:1
+				if (t.Read: 128) is 1
+					d.ref_mode is 1;
+					if (t.Read: 128) is 1
+						d.ref_mode is 2;
+					;;
+				;;
+			;;
+			if d.ref_mode is not 0
+				call CompoundRefs: d;
+			;;
+			if d.ref_mode is 2
+				call Updates: t addr f.comp_inter 5;
+			;;
+			if d.ref_mode is not 1
+				call Updates: t addr f.single_ref 10;
+			;;
+			if d.ref_mode is not 0
+				call Updates: t addr f.comp_ref 5;
+			;;
+			call Updates: t addr f.y_mode 36;
+			call Updates: t addr f.partition 48;
+			call MvProbs: d t;
+		;;
+		if (t.Damaged)
+			throw 'VP9: a compressed header shorter than its updates';
+		;;
+	[end]
+
+	# n probabilities each updated by a delta, if the bit before it says (libvpx's vp9_diff_update_prob)
+	[Updates: ptr<MdVp9Tile> t: 0; ptr<u8> p: 0; int n: 0;]
+		unsafe
+			while int i: 0; i < n; i++;
+				if (t.Read: 252) is 1
+					int delp: (TermSubexp: t);
+					p:i is (InvRemap: delp p:i) as u8;
+				;;
+			;;
+		;;
+	[end]
+
+	[TermSubexp: ptr<MdVp9Tile> t: 0; : int]
+		if (t.Read: 128) is 0 return (t.Literal: 4);
+		if (t.Read: 128) is 0 return (t.Literal: 4) + 16;
+		if (t.Read: 128) is 0 return (t.Literal: 5) + 32;
+		int v: (t.Literal: 7);
+		if v >= 65
+			v is (v << 1) - 65 + (t.Read: 128);
+		;;
+	[end: v + 64]
+
+	[InvRemap: int v: 0; int m: 0; : int]
+		if v > 254
+			v is 254;
+		;;
+		unsafe
+			v is MdVp9Tables.inv_map:v;
+		;;
+		m--;
+		if (m << 1) <= 255 return 1 + (Recenter: v m);
+	[end: 255 - (Recenter: v 254 - m)]
+
+	[Recenter: int v: 0; int m: 0; : int]
+		if v > 2 * m return v;
+		if (v & 1) is not 0 return m - ((v + 1) >> 1);
+	[end: m + (v >> 1)]
+
+	# (libvpx's vp9_setup_compound_reference_mode)
+	[CompoundRefs: ptr<MdVp9> d: 0;]
+		if d.sign_bias:1 is d.sign_bias:2
+			d.comp_fixed is 3;
+			d.comp_var0 is 1;
+			d.comp_var1 is 2;
+		;;
+		elif d.sign_bias:1 is d.sign_bias:3
+			d.comp_fixed is 2;
+			d.comp_var0 is 1;
+			d.comp_var1 is 3;
+		;;
+		else
+			d.comp_fixed is 1;
+			d.comp_var0 is 2;
+			d.comp_var1 is 3;
+		;;
+	[end]
+
+	# (libvpx's read_mv_probs: each probability a 7-bit value if its bit says)
+	[MvProbs: ptr<MdVp9> d: 0; ptr<MdVp9Tile> t: 0;]
+		ptr<u8> p: addr d.fc.mv;
+		call MvUpdates: t p 3;
+		while int i: 0; i < 2; i++;
+			ptr<u8> c: p + 3 + i * 33;
+			call MvUpdates: t c 22;
+		;;
+		while int i: 0; i < 2; i++;
+			ptr<u8> c: p + 3 + i * 33;
+			call MvUpdates: t c + 22 9;
+		;;
+		if d.allow_hp is 1
+			while int i: 0; i < 2; i++;
+				ptr<u8> c: p + 3 + i * 33;
+				call MvUpdates: t c + 31 2;
+			;;
+		;;
+	[end]
+
+	[MvUpdates: ptr<MdVp9Tile> t: 0; ptr<u8> p: 0; int n: 0;]
+		unsafe
+			while int i: 0; i < n; i++;
+				if (t.Read: 252) is 1
+					p:i is (((t.Literal: 7) << 1) | 1) as u8;
+				;;
+			;;
+		;;
+	[end]
+
+	# ---------------------------------------------------------------- tiles
+
+	[TileOffset: int i: 0; int mis: 0; int log2: 0; : int]
+		int sbs: (mis + 7) >> 3;
+		int off: ((i * sbs) >> log2) << 3;
+		if off > mis return mis;
+	[end: off]
+
+	[DecodeTiles: ptr<MdVp9> d: 0; ptr<u8> data: 0; int n: 0;]
+		int cols: 1 << d.log2_cols;
+		int rows: 1 << d.log2_rows;
+		d.tile_cols is cols;
+		d.tile_rows is rows;
+		# each tile's bytes: a size before each but the last
+		int at_: 0;
+		unsafe
+			while int r: 0; r < rows; r++;
+				while int c: 0; c < cols; c++;
+					int k: r * 64 + c;
+					int size: n - at_;
+					if r is not rows - 1 or c is not cols - 1
+						if n - at_ < 4
+							throw 'VP9: a tile\'s size past the frame\'s end';
+						;;
+						ptr<u8> b: data + at_;
+						u32 s: ((b:0 as u32) << 24) | ((b:1 as u32) << 16) | ((b:2 as u32) << 8) | (b:3 as u32);
+						at_++ 4;
+						if s > (n - at_) as u32
+							throw 'VP9: a tile runs past the frame\'s end';
+						;;
+						size is s as int;
+					;;
+					if size <= 0
+						throw 'VP9: a tile with no bytes';
+					;;
+					d.tile_data:k is data + at_;
+					d.tile_size:k is size;
+					at_++ size;
+				;;
+			;;
+		;;
+		while int c: 0; c < cols; c++;
+			ptr<MdVp9Tile> t: d.tiles:c as ptr<MdVp9Tile>;
+			t.counting is d.counting;
+			t.col_start is (TileOffset: c d.mi_cols d.log2_cols);
+			t.col_end is (TileOffset: c + 1 d.mi_cols d.log2_cols);
+			if d.counting
+				call Mem.Fill: (addr t.counts) as ptr<u8> 0 sizeof MdVp9Counts;
+			;;
+		;;
+		while int r: 0; r < rows; r++;
+			d.tile_row is r;
+			int rs: (TileOffset: r d.mi_rows d.log2_rows);
+			int re: (TileOffset: r + 1 d.mi_rows d.log2_rows);
+			while int c: 0; c < cols; c++;
+				ptr<MdVp9Tile> t: d.tiles:c as ptr<MdVp9Tile>;
+				t.row_start is rs;
+				t.row_end is re;
+			;;
+			if d.run_jobs is not 0 and cols > 1
+				d.jobs_kind is JOB_TILES;
+				d.job_failed is false;
+				call d.run_jobs: d as ptr<u8> cols;
+				if d.job_failed
+					throw d.job_error;
+				;;
+			;;
+			else
+				while int c: 0; c < cols; c++;
+					call Tile: d c;
+				;;
+			;;
+		;;
+	[end]
+
+	# tile column c of the row being decoded
+	[Tile: ptr<MdVp9> d: 0; int c: 0;]
+		ptr<MdVp9Tile> t: d.tiles:c as ptr<MdVp9Tile>;
+		int k: d.tile_row * 64 + c;
+		if t.col_start >= t.col_end or t.row_start >= t.row_end return;
+		if not (t.Start: d.tile_data:k d.tile_size:k)
+			throw 'VP9: a tile without its marker';
+		;;
+		call t.Tile;
+	[end]
+
+	# Job i of the decoder at ctx: called by the program's run_jobs, on any of its threads
+	[Job: ptr<u8> ctx: 0; int i: 0;]
+		ptr<MdVp9> d: ctx as ptr<MdVp9>;
+		if d.jobs_kind is JOB_LOOP
+			call LoopRow: d i;
+			return;
+		;;
+		if call Tile: d i throws err
+			locked d.job_lock
+				if not d.job_failed
+					d.job_failed is true;
+					d.job_error is err.text;
+				;;
+			;;
+		;;
+	[end]
+
+	# ---------------------------------------------------------------- the loop filter
+
+	# The frame's rows of 64x64s filtered: one after another, or on the program's threads, a row at a time, each
+	# 64x64 once the row above has done the one to its right (what it reads the row above left)
+	[LoopFilter: ptr<MdVp9> d: 0;]
+		if d.run_jobs is 0 or d.sb_rows < 2
+			while int r: 0; r < d.sb_rows; r++;
+				call MdVp9Loop.Row: d r;
+			;;
+			return;
+		;;
+		unsafe
+			while int r: 0; r <= d.sb_rows; r++;
+				d.lf_done:r is 0;
+			;;
+		;;
+		d.jobs_kind is JOB_LOOP;
+		call d.run_jobs: d as ptr<u8> d.sb_rows;
+	[end]
+
+	[LoopRow: ptr<MdVp9> d: 0; int r: 0;]
+		volatile ptr<int> done: d.lf_done;
+		while int c: 0; c < d.sb_cols; c++;
+			if r > 0
+				int need: c + 2;
+				if need > d.sb_cols
+					need is d.sb_cols;
+				;;
+				int spins: 0;
+				unsafe
+					while done:(r - 1) < need
+						spins++;
+						if d.idle is not 0 and spins > 64
+							call d.idle: 0;
+						;;
+					;;
+				;;
+			;;
+			call MdVp9Loop.Block64: d r c;
+			unsafe
+				locked d.job_lock
+					done:r is c + 1;
+				;;
+			;;
+		;;
+	[end]
+
+	# ---------------------------------------------------------------- probability adaptation
+
+	[SumCounts: ptr<MdVp9> d: 0;]
+		ptr<int> sum: (addr d.counts) as ptr<int>;
+		int words: sizeof MdVp9Counts / 4;
+		call Mem.Fill: sum as ptr<u8> 0 sizeof MdVp9Counts;
+		unsafe
+			while int c: 0; c < d.tile_cols; c++;
+				ptr<MdVp9Tile> t: d.tiles:c as ptr<MdVp9Tile>;
+				ptr<int> one: (addr t.counts) as ptr<int>;
+				while int i: 0; i < words; i++;
+					sum:i++ one:i;
+				;;
+			;;
+		;;
+	[end]
+
+	[GetProb: int num: 0; int den: 0; : int]
+		if den is 0 return 128;
+		i64 p: ((num as i64) * 256 + (den >> 1)) / den;
+		if p > 255 return 255;
+		if p < 1 return 1;
+	[end: p as int]
+
+	[Weighted: int a: 0; int b: 0; int factor: 0; : int]
+	[end: (a * (256 - factor) + b * factor + 128) >> 8]
+
+	# (libvpx's merge_probs)
+	[Merge: int pre: 0; int c0: 0; int c1: 0; int sat: 24; int most: 112; : int]
+		int prob: (GetProb: c0 c0 + c1);
+		int count: c0 + c1;
+		if count > sat
+			count is sat;
+		;;
+		int factor: most * count / sat;
+	[end: (Weighted: pre prob factor)]
+
+	# (libvpx's mode_mv_merge_probs)
+	[MergeMode: int pre: 0; int c0: 0; int c1: 0; : int]
+		int den: c0 + c1;
+		if den is 0 return pre;
+		int count: den;
+		if count > 20
+			count is 20;
+		;;
+		int factor: update_factors:count;
+	[end: (Weighted: pre (GetProb: c0 den) factor)]
+
+	# (libvpx's vpx_tree_merge_probs): node i's and those under it; the count of all under it
+	[TreeMerge: ptr<i8> tree: 0; ptr<u8> pre: 0; ptr<int> counts: 0; ptr<u8> probs: 0; int i: 0; : int]
+		int l: 0;
+		int r: 0;
+		unsafe
+			int li: tree:i;
+			if li <= 0
+				l is counts:(0 - li);
+			;;
+			else
+				l is (TreeMerge: tree pre counts probs li);
+			;;
+			int ri: tree:(i + 1);
+			if ri <= 0
+				r is counts:(0 - ri);
+			;;
+			else
+				r is (TreeMerge: tree pre counts probs ri);
+			;;
+			probs:(i >> 1) is (MergeMode: pre:(i >> 1) l r) as u8;
+		;;
+	[end: l + r]
+
+	# (libvpx's vp9_adapt_coef_probs)
+	[AdaptCoefs: ptr<MdVp9> d: 0;]
+		int most: 112;
+		if d.frame_type is 1 and d.intra_only is 0 and d.last_type is 0
+			most is 128;
+		;;
+		ptr<u8> pre: addr d.saved:(d.ctx_idx).coef;
+		ptr<u8> probs: addr d.fc.coef;
+		ptr<int> cc: addr d.counts.coef;
+		ptr<int> eb: addr d.counts.eob_branch;
+		unsafe
+			while int i: 0; i < 16; i++;
+				while int k: 0; k < 6; k++;
+					int ctxs: 6;
+					if k is 0
+						ctxs is 3;
+					;;
+					while int l: 0; l < ctxs; l++;
+						int at_: i * 36 + k * 6 + l;
+						ptr<int> c: cc + at_ * 16;
+						int n0: c:0;
+						int n1: c:1;
+						int n2: c:2;
+						int neob: c:3;
+						int branch: eb:at_;
+						ptr<u8> p: probs + at_ * 3;
+						ptr<u8> q: pre + at_ * 3;
+						p:0 is (Merge: q:0 neob branch - neob 24 most) as u8;
+						p:1 is (Merge: q:1 n0 n1 + n2 24 most) as u8;
+						p:2 is (Merge: q:2 n1 n2 24 most) as u8;
+					;;
+				;;
+			;;
+		;;
+	[end]
+
+	# (libvpx's vp9_adapt_mode_probs)
+	[AdaptModes: ptr<MdVp9> d: 0;]
+		ptr<MdVp9Probs> f: addr d.fc;
+		ptr<MdVp9Probs> pre: addr d.saved:(d.ctx_idx);
+		ptr<MdVp9Counts> c: addr d.counts;
+		unsafe
+			while int i: 0; i < 4; i++;
+				f.intra_inter:i is (MergeMode: pre.intra_inter:i c.intra_inter:(i * 2) c.intra_inter:(i * 2 + 1)) as u8;
+			;;
+			while int i: 0; i < 5; i++;
+				f.comp_inter:i is (MergeMode: pre.comp_inter:i c.comp_inter:(i * 2) c.comp_inter:(i * 2 + 1)) as u8;
+				f.comp_ref:i is (MergeMode: pre.comp_ref:i c.comp_ref:(i * 2) c.comp_ref:(i * 2 + 1)) as u8;
+				while int j: 0; j < 2; j++;
+					f.single_ref:(i * 2 + j) is (MergeMode: pre.single_ref:(i * 2 + j) c.single_ref:(i * 4 + j * 2) c.single_ref:(i * 4 + j * 2 + 1)) as u8;
+				;;
+			;;
+			while int i: 0; i < 7; i++;
+				int none: (TreeMerge: addr MdVp9Tables.inter_mode_tree (addr pre.inter_mode) + i * 3 (addr c.inter_mode) + i * 16 (addr f.inter_mode) + i * 3 0);
+			;;
+			while int i: 0; i < 4; i++;
+				int none: (TreeMerge: addr MdVp9Tables.intra_mode_tree (addr pre.y_mode) + i * 9 (addr c.y_mode) + i * 40 (addr f.y_mode) + i * 9 0);
+			;;
+			while int i: 0; i < 10; i++;
+				int none: (TreeMerge: addr MdVp9Tables.intra_mode_tree (addr pre.uv_mode) + i * 9 (addr c.uv_mode) + i * 40 (addr f.uv_mode) + i * 9 0);
+			;;
+			while int i: 0; i < 16; i++;
+				int none: (TreeMerge: addr MdVp9Tables.partition_tree (addr pre.partition) + i * 3 (addr c.partition) + i * 16 (addr f.partition) + i * 3 0);
+			;;
+			if d.interp_filter is 4
+				while int i: 0; i < 4; i++;
+					int none: (TreeMerge: addr MdVp9Tables.interp_tree (addr pre.interp) + i * 2 (addr c.interp) + i * 12 (addr f.interp) + i * 2 0);
+				;;
+			;;
+			if d.tx_mode is 4
+				while int i: 0; i < 2; i++;
+					# (8x8's, 16x16's and 32x32's counts as branches)
+					f.tx:(10 + i) is (MergeMode: pre.tx:(10 + i) c.tx8:(i * 2) c.tx8:(i * 2 + 1)) as u8;
+					ptr<int> t16: (addr c.tx16) + i * 12;
+					f.tx:(6 + i * 2) is (MergeMode: pre.tx:(6 + i * 2) t16:0 t16:1 + t16:2) as u8;
+					f.tx:(7 + i * 2) is (MergeMode: pre.tx:(7 + i * 2) t16:1 t16:2) as u8;
+					ptr<int> t32: (addr c.tx32) + i * 16;
+					f.tx:(i * 3) is (MergeMode: pre.tx:(i * 3) t32:0 t32:1 + t32:2 + t32:3) as u8;
+					f.tx:(i * 3 + 1) is (MergeMode: pre.tx:(i * 3 + 1) t32:1 t32:2 + t32:3) as u8;
+					f.tx:(i * 3 + 2) is (MergeMode: pre.tx:(i * 3 + 2) t32:2 t32:3) as u8;
+				;;
+			;;
+			while int i: 0; i < 3; i++;
+				f.skip:i is (MergeMode: pre.skip:i c.skip:(i * 2) c.skip:(i * 2 + 1)) as u8;
+			;;
+		;;
+	[end]
+
+	# (libvpx's vp9_adapt_mv_probs)
+	[AdaptMvs: ptr<MdVp9> d: 0;]
+		ptr<u8> f: addr d.fc.mv;
+		ptr<u8> pre: addr d.saved:(d.ctx_idx).mv;
+		ptr<MdVp9Counts> c: addr d.counts;
+		unsafe
+			int none: (TreeMerge: addr MdVp9Tables.mv_joint_tree pre addr c.mv_joints f 0);
+			while int i: 0; i < 2; i++;
+				ptr<u8> p: f + 3 + i * 33;
+				ptr<u8> q: pre + 3 + i * 33;
+				p:0 is (MergeMode: q:0 c.mv_sign:(i * 2) c.mv_sign:(i * 2 + 1)) as u8;
+				none is (TreeMerge: addr MdVp9Tables.mv_class_tree q + 1 (addr c.mv_classes) + i * 44 p + 1 0);
+				none is (TreeMerge: addr MdVp9Tables.mv_class0_tree q + 11 (addr c.mv_class0) + i * 8 p + 11 0);
+				while int j: 0; j < 10; j++;
+					p:(12 + j) is (MergeMode: q:(12 + j) c.mv_bits:(i * 20 + j * 2) c.mv_bits:(i * 20 + j * 2 + 1)) as u8;
+				;;
+				while int j: 0; j < 2; j++;
+					none is (TreeMerge: addr MdVp9Tables.mv_fp_tree q + 22 + j * 3 (addr c.mv_class0_fp) + (i * 8 + j * 4) * 4 p + 22 + j * 3 0);
+				;;
+				none is (TreeMerge: addr MdVp9Tables.mv_fp_tree q + 28 (addr c.mv_fp) + i * 16 p + 28 0);
+				if d.allow_hp is 1
+					p:31 is (MergeMode: q:31 c.mv_class0_hp:(i * 2) c.mv_class0_hp:(i * 2 + 1)) as u8;
+					p:32 is (MergeMode: q:32 c.mv_hp:(i * 2) c.mv_hp:(i * 2 + 1)) as u8;
+				;;
+			;;
+		;;
+	[end]
+}

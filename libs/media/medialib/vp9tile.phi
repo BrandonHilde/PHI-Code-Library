@@ -1,0 +1,1939 @@
+# VP9's tiles: a tile's blocks read and made. A tile column is decoded by an MdVp9Tile, its own bool
+# decoder, left contexts, counts and scratch memory, so the columns of a row of tiles can be decoded
+# at once on the program's threads; what they share (the frame's mode info, above contexts, pictures
+# and loop filter masks) each writes only in its own columns.
+#
+# This follows libvpx's decoder (vp9/decoder/vp9_decodeframe.c, vp9_decodemv.c, vp9_detokenize.c,
+# vp9/common/vp9_mvref_common.h, vp9_pred_common.c), which the VP9 specification's decoding process
+# describes, down to what's bit-exact about it: a block of no coefficients becomes a skipped one for
+# the contexts after it, the motion vector search stops as libvpx's does, and the counts are libvpx's.
+
+use memory.mem;
+use medialib.vp9tables;
+use medialib.vp9state;
+use medialib.vp9recon;
+use medialib.vp9loop;
+
+struct.MdVp9Tile
+{
+	ptr<MdVp9> d;
+	# the bool decoder (libvpx's vpx_reader): value's top bits are what's read next
+	u64 value;
+	int count;
+	int range;
+	ptr<u8> pos;
+	ptr<u8> stop;
+	int col_start;              # the tile's 8x8 columns and rows
+	int col_end;
+	int row_start;
+	int row_end;
+	u8 left_part[8];
+	u8 left_nz[48];             # [plane][16]
+	bln counting;
+	MdVp9Counts counts;
+	# the block being decoded
+	ptr<MdVp9Mi> m;
+	ptr<MdVp9Mi> up;         # (0 where there's none)
+	ptr<MdVp9Mi> left;
+	int mi_row;
+	int mi_col;
+	int bw;                     # in 8x8s
+	int bh;
+	int x_mis;
+	int y_mis;
+	int to_left;                # how far its edges are from the frame's, in eighths of a pixel (libvpx's mb_to_*_edge)
+	int to_right;
+	int to_top;
+	int to_bottom;
+	int bmode_wl;
+	int bmode_hl;
+	int eobtotal;
+	int mv_list[2];
+	int mv_count;
+	int best[2];                # (the motion vector a new one is coded against)
+	int best_sub[2];
+	ptr<int> coefs;             # 32x32 of dequantized coefficients, zero but for a block's being read
+	ptr<u8> token_cache;
+	ptr<u8> scratch;            # MdVp9Recon's
+	ptr<u16> scan_now;          # (ScanFor's)
+	ptr<u16> nb_now;
+	str error: [120];
+
+	# ---------------------------------------------------------------- the bool decoder
+
+	# its bytes; false if the first bit (a marker) isn't 0
+	[Start: ptr<u8> data: 0; int n: 0; : bln]
+		pos is data;
+		stop is data + n;
+		value is 0;
+		count is -8;
+		range is 255;
+		call Fill;
+	[end: ((Read: 128) is 0)]
+
+	[Fill]
+		int shift: 48 - count;
+		unsafe
+			while shift >= 0
+				if pos >= stop
+					# (past the end: zeros, and it isn't filled again)
+					count++ 0x40000000;
+					return;
+				;;
+				value is value | ((pos:0 as u64) << shift);
+				pos++ 1;
+				count++ 8;
+				shift-- 8;
+			;;
+		;;
+	[end]
+
+	# whether it read well past its bytes (libvpx's vpx_reader_has_error)
+	[Damaged: : bln]
+	[end: count > 64 and count < 0x40000000]
+
+	# a bit that's 0 with probability prob / 256
+	[Read: int prob: 128; : int]
+		int split: (range * prob + (256 - prob)) >> 8;
+		if count < 0
+			call Fill;
+		;;
+		u64 big: (split as u64) << 56;
+		int bit: 0;
+		if value >= big
+			range is range - split;
+			value is value - big;
+			bit is 1;
+		;;
+		else
+			range is split;
+		;;
+		int shift: 0;
+		unsafe
+			shift is MdVp9Tables.norm:range;
+		;;
+		range is range << shift;
+		value is value << shift;
+		count-- shift;
+	[end: bit]
+
+	[Literal: int n: 0; : int]
+		int v: 0;
+		while n > 0
+			v is (v << 1) | (Read: 128);
+			n--;
+		;;
+	[end: v]
+
+	# a value by a coding tree (pairs of nodes, a leaf its value negated) and its probabilities
+	[Tree: ptr<i8> tree: 0; ptr<u8> probs: 0; : int]
+		int i: 0;
+		unsafe
+			while true
+				i is tree:(i + (Read: probs:(i >> 1)));
+				if i <= 0
+					break;
+				;;
+			;;
+		;;
+	[end: 0 - i]
+
+	# ---------------------------------------------------------------- a tile
+
+	[Tile]
+		ptr<MdVp9> dd: d;
+		int r: row_start;
+		while r < row_end
+			call Mem.Fill: addr left_part 0 8;
+			call Mem.Fill: addr left_nz 0 48;
+			int c: col_start;
+			while c < col_end
+				call Partition: r c 12 4;
+				c++ 8;
+			;;
+			r++ 8;
+		;;
+		if (Damaged)
+			throw 'VP9: a tile is shorter than its blocks';
+		;;
+	[end]
+
+	# ---------------------------------------------------------------- partitions
+
+	[Partition: int row: 0; int col: 0; int bsize: 12; int n4l: 4;]
+		ptr<MdVp9> dd: d;
+		if row >= dd.mi_rows or col >= dd.mi_cols return;
+		int n8l: n4l - 1;
+		int n8: 1 << n8l;
+		int hbs: n8 >> 1;
+		bln has_rows: ((row + hbs) < dd.mi_rows);
+		bln has_cols: ((col + hbs) < dd.mi_cols);
+		int ctx: 0;
+		ptr<u8> probs: 0;
+		unsafe
+			int above_bit: (dd.above_part:col >> n8l) & 1;
+			int left_bit: (left_part:(row & 7) >> n8l) & 1;
+			ctx is left_bit * 2 + above_bit + n8l * 4;
+			if dd.frame_type is 0 or dd.intra_only is 1
+				probs is (addr MdVp9Tables.kf_partition) + ctx * 3;
+			;;
+			else
+				probs is (addr dd.fc.partition) + ctx * 3;
+			;;
+		;;
+		int p: 3;
+		if has_rows and has_cols
+			p is (Tree: addr MdVp9Tables.partition_tree probs);
+		;;
+		elif has_cols
+			p is 1;
+			if (Read: probs:1) is 1
+				p is 3;
+			;;
+		;;
+		elif has_rows
+			p is 2;
+			if (Read: probs:2) is 1
+				p is 3;
+			;;
+		;;
+		if counting
+			unsafe
+				counts.partition:(ctx * 4 + p)++;
+			;;
+		;;
+		int sub: 0;
+		unsafe
+			sub is MdVp9Tables.subsize:(p * 13 + bsize);
+		;;
+		if hbs is 0
+			# (an 8x8: its 4x4s are one block)
+			bmode_wl is 1;
+			bmode_hl is 1;
+			if (p & 2) is not 0
+				bmode_wl is 0;
+			;;
+			if (p & 1) is not 0
+				bmode_hl is 0;
+			;;
+			call Block: row col sub 1 1;
+		;;
+		elif p is 0
+			call Block: row col sub n4l n4l;
+		;;
+		elif p is 1
+			call Block: row col sub n4l n8l;
+			if has_rows
+				call Block: row + hbs col sub n4l n8l;
+			;;
+		;;
+		elif p is 2
+			call Block: row col sub n8l n4l;
+			if has_cols
+				call Block: row col + hbs sub n8l n4l;
+			;;
+		;;
+		else
+			call Partition: row col sub n8l;
+			call Partition: row col + hbs sub n8l;
+			call Partition: row + hbs col sub n8l;
+			call Partition: row + hbs col + hbs sub n8l;
+		;;
+		if bsize >= 3 and (bsize is 3 or p is not 3)
+			unsafe
+				u8 a: MdVp9Tables.partition_ctx:(sub * 2);
+				u8 l: MdVp9Tables.partition_ctx:(sub * 2 + 1);
+				call Mem.Fill: dd.above_part + col a n8;
+				call Mem.Fill: (addr left_part) + (row & 7) l n8;
+			;;
+		;;
+	[end]
+
+	# ---------------------------------------------------------------- a block
+
+	[Block: int row: 0; int col: 0; int bsize: 0; int bwl: 1; int bhl: 1;]
+		ptr<MdVp9> dd: d;
+		int cols: dd.mi_cols;
+		bw is 1 << (bwl - 1);
+		bh is 1 << (bhl - 1);
+		x_mis is bw;
+		if cols - col < x_mis
+			x_mis is cols - col;
+		;;
+		y_mis is bh;
+		if dd.mi_rows - row < y_mis
+			y_mis is dd.mi_rows - row;
+		;;
+		mi_row is row;
+		mi_col is col;
+		int at_: row * cols + col;
+		unsafe
+			m is dd.mi + at_ * sizeof MdVp9Mi;
+			ptr<int> g: dd.grid + at_ * 4;
+			while int y: 0; y < y_mis; y++;
+				while int x: 0; x < x_mis; x++;
+					g:x is at_;
+				;;
+				g is g + cols * 4;
+			;;
+			up is 0;
+			left is 0;
+			if row > 0
+				up is dd.mi + dd.grid:(at_ - cols) * sizeof MdVp9Mi;
+			;;
+			if col > col_start
+				left is dd.mi + dd.grid:(at_ - 1) * sizeof MdVp9Mi;
+			;;
+		;;
+		m.sb_type is bsize as u8;
+		to_left is 0 - col * 64;
+		to_right is (cols - bw - col) * 64;
+		to_top is 0 - row * 64;
+		to_bottom is (dd.mi_rows - bh - row) * 64;
+		if bsize >= 3 and (dd.ss_x is not 0 or dd.ss_y is not 0)
+			unsafe
+				if MdVp9Tables.ss_size:(bsize * 4 + dd.ss_x * 2 + dd.ss_y) is 13
+					throw 'VP9: a block size its chroma can\'t have';
+				;;
+			;;
+		;;
+		if dd.frame_type is 0 or dd.intra_only is 1
+			call IntraFrameModes;
+		;;
+		else
+			call InterFrameModes;
+			# (each 8x8's motion vectors, for the next frame's candidates)
+			unsafe
+				ptr<int> v: dd.cur.mvs + at_ * 12;
+				int refs: (m.ref0 + 1) + (m.ref1 + 1) * 256;
+				int a0: m.mv0;
+				int a1: m.mv1;
+				while int y: 0; y < y_mis; y++;
+					while int x: 0; x < x_mis; x++;
+						v:(x * 3) is a0;
+						v:(x * 3 + 1) is a1;
+						v:(x * 3 + 2) is refs;
+					;;
+					v is v + cols * 12;
+				;;
+			;;
+		;;
+		if m.skip is 1
+			call ResetSkip;
+		;;
+		if m.ref0 <= 0
+			call IntraBlock;
+		;;
+		else
+			call MdVp9Recon.InterBlock: self;
+			if m.skip is 0
+				eobtotal is 0;
+				call InterResidual;
+				if bsize >= 3 and eobtotal is 0
+					m.skip is 1;
+				;;
+			;;
+		;;
+		if dd.filter_level is not 0
+			call MdVp9Loop.BuildMask: dd m row col bw bh;
+		;;
+	[end]
+
+	# the nonzero contexts of a block without coefficients
+	[ResetSkip]
+		ptr<MdVp9> dd: d;
+		int n4w: bw * 2;
+		int n4h: bh * 2;
+		call Mem.Fill: dd.above_nz + mi_col * 2 0 n4w;
+		call Mem.Fill: (addr left_nz) + ((mi_row * 2) & 15) 0 n4h;
+		int cw: n4w >> dd.ss_x;
+		int ch: n4h >> dd.ss_y;
+		call Mem.Fill: dd.above_nz + dd.cols_room * 2 + ((mi_col * 2) >> dd.ss_x) 0 cw;
+		call Mem.Fill: dd.above_nz + dd.cols_room * 4 + ((mi_col * 2) >> dd.ss_x) 0 cw;
+		call Mem.Fill: (addr left_nz) + 16 + (((mi_row * 2) & 15) >> dd.ss_y) 0 ch;
+		call Mem.Fill: (addr left_nz) + 32 + (((mi_row * 2) & 15) >> dd.ss_y) 0 ch;
+	[end]
+
+	# ---------------------------------------------------------------- mode info: intra frames
+
+	[IntraFrameModes]
+		ptr<MdVp9> dd: d;
+		ptr<MdVp9Mi> mm: m;
+		mm.segment is (IntraSegment) as u8;
+		mm.skip is (ReadSkip) as u8;
+		mm.tx_size is (ReadTxSize: true) as u8;
+		mm.ref0 is 0;
+		mm.ref1 is -1;
+		int bsize: mm.sb_type;
+		if bsize is 0
+			while int i: 0; i < 4; i++;
+				mm.sub_modes:i is (KfMode: i) as u8;
+			;;
+			mm.mode is mm.sub_modes:3;
+		;;
+		elif bsize is 1
+			u8 a: (KfMode: 0) as u8;
+			mm.sub_modes:0 is a;
+			mm.sub_modes:2 is a;
+			u8 b: (KfMode: 1) as u8;
+			mm.sub_modes:1 is b;
+			mm.sub_modes:3 is b;
+			mm.mode is b;
+		;;
+		elif bsize is 2
+			u8 a: (KfMode: 0) as u8;
+			mm.sub_modes:0 is a;
+			mm.sub_modes:1 is a;
+			u8 b: (KfMode: 2) as u8;
+			mm.sub_modes:2 is b;
+			mm.sub_modes:3 is b;
+			mm.mode is b;
+		;;
+		else
+			mm.mode is (KfMode: 0) as u8;
+		;;
+		unsafe
+			mm.uv_mode is (Tree: addr MdVp9Tables.intra_mode_tree (addr MdVp9Tables.kf_uv_mode) + mm.mode * 9) as u8;
+		;;
+	[end]
+
+	# a key frame's y mode of 4x4 b (0 for the whole block), by the modes above and left of it
+	[KfMode: int b: 0; : int]
+		int a: 0;
+		int l: 0;
+		unsafe
+			if b is 0 or b is 1
+				if up is not 0 and up.ref0 <= 0
+					a is up.mode;
+					if up.sb_type < 3
+						a is up.sub_modes:(b + 2);
+					;;
+				;;
+			;;
+			else
+				a is m.sub_modes:(b - 2);
+			;;
+			if b is 0 or b is 2
+				if left is not 0 and left.ref0 <= 0
+					l is left.mode;
+					if left.sb_type < 3
+						l is left.sub_modes:(b + 1);
+					;;
+				;;
+			;;
+			else
+				l is m.sub_modes:(b - 1);
+			;;
+		;;
+	[end: (Tree: addr MdVp9Tables.intra_mode_tree (addr MdVp9Tables.kf_y_mode) + (a * 10 + l) * 9)]
+
+	[IntraSegment: : int]
+		ptr<MdVp9> dd: d;
+		if dd.seg_enabled is 0 return 0;
+		if dd.seg_update_map is 0
+			call CopySegments;
+			return 0;
+		;;
+		int s: (Tree: addr MdVp9Tables.segment_tree addr dd.seg_tree);
+		call SetSegments: s;
+	[end: s]
+
+	[CopySegments]
+		ptr<MdVp9> dd: d;
+		ptr<u8> cur: dd.seg_map:(dd.seg_cur);
+		ptr<u8> last: dd.seg_map:(1 - dd.seg_cur);
+		int at_: mi_row * dd.mi_cols + mi_col;
+		unsafe
+			while int y: 0; y < y_mis; y++;
+				while int x: 0; x < x_mis; x++;
+					cur:(at_ + x) is last:(at_ + x);
+				;;
+				at_++ dd.mi_cols;
+			;;
+		;;
+	[end]
+
+	[SetSegments: int s: 0;]
+		ptr<MdVp9> dd: d;
+		ptr<u8> cur: dd.seg_map:(dd.seg_cur);
+		int at_: mi_row * dd.mi_cols + mi_col;
+		unsafe
+			while int y: 0; y < y_mis; y++;
+				while int x: 0; x < x_mis; x++;
+					cur:(at_ + x) is s as u8;
+				;;
+				at_++ dd.mi_cols;
+			;;
+		;;
+	[end]
+
+	[ReadSkip: : int]
+		ptr<MdVp9> dd: d;
+		if (SegFeature: m.segment 3) return 1;
+		int ctx: 0;
+		if up is not 0
+			ctx++ up.skip;
+		;;
+		if left is not 0
+			ctx++ left.skip;
+		;;
+		int s: 0;
+		unsafe
+			s is (Read: dd.fc.skip:ctx);
+			if counting
+				counts.skip:(ctx * 2 + s)++;
+			;;
+		;;
+	[end: s]
+
+	[SegFeature: int seg: 0; int f: 0; : bln]
+		ptr<MdVp9> dd: d;
+		if dd.seg_enabled is 0 return false;
+		bln on: false;
+		unsafe
+			on is (dd.seg_feature:(seg * 4 + f) is not 0);
+		;;
+	[end: on]
+
+	[ReadTxSize: bln allow: true; : int]
+		ptr<MdVp9> dd: d;
+		int bsize: m.sb_type;
+		int most: 0;
+		unsafe
+			most is MdVp9Tables.max_txsize:bsize;
+		;;
+		if allow and dd.tx_mode is 4 and bsize >= 3
+			# (its context: the transform sizes above and left, a skipped block's counted as the largest)
+			int a: most;
+			int l: most;
+			if up is not 0 and up.skip is 0
+				a is up.tx_size;
+			;;
+			if left is not 0 and left.skip is 0
+				l is left.tx_size;
+			;;
+			if left is 0
+				l is a;
+			;;
+			if up is 0
+				a is l;
+			;;
+			int ctx: 0;
+			if a + l > most
+				ctx is 1;
+			;;
+			ptr<u8> p: 0;
+			unsafe
+				if most is 3
+					p is (addr dd.fc.tx) + ctx * 3;
+				;;
+				elif most is 2
+					p is (addr dd.fc.tx) + 6 + ctx * 2;
+				;;
+				else
+					p is (addr dd.fc.tx) + 10 + ctx;
+				;;
+			;;
+			int tx: (Read: p:0);
+			if tx is not 0 and most >= 2
+				tx++ (Read: p:1);
+				if tx is not 1 and most >= 3
+					tx++ (Read: p:2);
+				;;
+			;;
+			if counting
+				unsafe
+					if most is 3
+						counts.tx32:(ctx * 4 + tx)++;
+					;;
+					elif most is 2
+						counts.tx16:(ctx * 3 + tx)++;
+					;;
+					else
+						counts.tx8:(ctx * 2 + tx)++;
+					;;
+				;;
+			;;
+			return tx;
+		;;
+		int big: 0;
+		unsafe
+			big is MdVp9Tables.tx_mode_biggest:(dd.tx_mode);
+		;;
+		if big < most return big;
+	[end: most]
+
+	# ---------------------------------------------------------------- mode info: inter frames
+
+	[InterFrameModes]
+		ptr<MdVp9> dd: d;
+		ptr<MdVp9Mi> mm: m;
+		mm.segment is (InterSegment) as u8;
+		mm.skip is (ReadSkip) as u8;
+		int inter: 0;
+		if (SegFeature: mm.segment 2)
+			unsafe
+				if dd.seg_data:(mm.segment * 4 + 2) is not 0
+					inter is 1;
+				;;
+			;;
+		;;
+		else
+			int ctx: 0;
+			if up is not 0 and left is not 0
+				bln ai: (up.ref0 <= 0);
+				bln li: (left.ref0 <= 0);
+				if ai and li
+					ctx is 3;
+				;;
+				elif ai or li
+					ctx is 1;
+				;;
+			;;
+			elif up is not 0
+				if up.ref0 <= 0
+					ctx is 2;
+				;;
+			;;
+			elif left is not 0
+				if left.ref0 <= 0
+					ctx is 2;
+				;;
+			;;
+			unsafe
+				inter is (Read: dd.fc.intra_inter:ctx);
+				if counting
+					counts.intra_inter:(ctx * 2 + inter)++;
+				;;
+			;;
+		;;
+		mm.tx_size is (ReadTxSize: (mm.skip is 0 or inter is 0)) as u8;
+		if inter is 1
+			call InterBlockModes;
+		;;
+		else
+			call IntraBlockModes;
+		;;
+	[end]
+
+	[InterSegment: : int]
+		ptr<MdVp9> dd: d;
+		if dd.seg_enabled is 0 return 0;
+		ptr<u8> last: dd.seg_map:(1 - dd.seg_cur);
+		int predicted: 8;
+		int at_: mi_row * dd.mi_cols + mi_col;
+		unsafe
+			int a: at_;
+			while int y: 0; y < y_mis; y++;
+				while int x: 0; x < x_mis; x++;
+					if last:(a + x) < predicted
+						predicted is last:(a + x);
+					;;
+				;;
+				a++ dd.mi_cols;
+			;;
+		;;
+		if dd.seg_update_map is 0
+			call CopySegments;
+			return predicted;
+		;;
+		int s: 0;
+		if dd.seg_temporal is 1
+			int ctx: 0;
+			if up is not 0
+				ctx++ up.seg_pred;
+			;;
+			if left is not 0
+				ctx++ left.seg_pred;
+			;;
+			int flag: 0;
+			unsafe
+				flag is (Read: dd.seg_pred_probs:ctx);
+			;;
+			m.seg_pred is flag as u8;
+			if flag is 1
+				s is predicted;
+			;;
+			else
+				s is (Tree: addr MdVp9Tables.segment_tree addr dd.seg_tree);
+			;;
+		;;
+		else
+			s is (Tree: addr MdVp9Tables.segment_tree addr dd.seg_tree);
+		;;
+		call SetSegments: s;
+	[end: s]
+
+	[IntraBlockModes]
+		ptr<MdVp9> dd: d;
+		ptr<MdVp9Mi> mm: m;
+		int bsize: mm.sb_type;
+		if bsize is 0
+			while int i: 0; i < 4; i++;
+				mm.sub_modes:i is (YMode: 0) as u8;
+			;;
+			mm.mode is mm.sub_modes:3;
+		;;
+		elif bsize is 1
+			u8 a: (YMode: 0) as u8;
+			mm.sub_modes:0 is a;
+			mm.sub_modes:2 is a;
+			u8 b: (YMode: 0) as u8;
+			mm.sub_modes:1 is b;
+			mm.sub_modes:3 is b;
+			mm.mode is b;
+		;;
+		elif bsize is 2
+			u8 a: (YMode: 0) as u8;
+			mm.sub_modes:0 is a;
+			mm.sub_modes:1 is a;
+			u8 b: (YMode: 0) as u8;
+			mm.sub_modes:2 is b;
+			mm.sub_modes:3 is b;
+			mm.mode is b;
+		;;
+		else
+			int g: 0;
+			unsafe
+				g is MdVp9Tables.size_group:bsize;
+			;;
+			mm.mode is (YMode: g) as u8;
+		;;
+		int uv: 0;
+		unsafe
+			uv is (Tree: addr MdVp9Tables.intra_mode_tree (addr dd.fc.uv_mode) + mm.mode * 9);
+			if counting
+				counts.uv_mode:(mm.mode * 10 + uv)++;
+			;;
+		;;
+		mm.uv_mode is uv as u8;
+		mm.interp is 3;
+		mm.ref0 is 0;
+		mm.ref1 is -1;
+	[end]
+
+	[YMode: int group: 0; : int]
+		ptr<MdVp9> dd: d;
+		int y: 0;
+		unsafe
+			y is (Tree: addr MdVp9Tables.intra_mode_tree (addr dd.fc.y_mode) + group * 9);
+			if counting
+				counts.y_mode:(group * 10 + y)++;
+			;;
+		;;
+	[end: y]
+
+	[InterMode: int ctx: 0; : int]
+		ptr<MdVp9> dd: d;
+		int k: 0;
+		unsafe
+			k is (Tree: addr MdVp9Tables.inter_mode_tree (addr dd.fc.inter_mode) + ctx * 3);
+			if counting
+				counts.inter_mode:(ctx * 4 + k)++;
+			;;
+		;;
+	[end: 10 + k]
+
+	[InterBlockModes]
+		ptr<MdVp9> dd: d;
+		ptr<MdVp9Mi> mm: m;
+		int bsize: mm.sb_type;
+		call ReadRefFrames;
+		bln compound: (mm.ref1 > 0);
+		# (the mode's context: the first two candidates' modes)
+		int counter: 0;
+		unsafe
+			ptr<i8> search: (addr MdVp9Tables.mv_ref_blocks) + bsize * 16;
+			while int i: 0; i < 2; i++;
+				ptr<MdVp9Mi> c: (Candidate: search:(i * 2) search:(i * 2 + 1));
+				if c is not 0
+					counter++ MdVp9Tables.mode_2_counter:(c.mode);
+				;;
+			;;
+		;;
+		int ctx: 0;
+		unsafe
+			ctx is MdVp9Tables.counter_to_context:counter;
+		;;
+		if (SegFeature: mm.segment 3)
+			mm.mode is 12;
+			if bsize < 3
+				throw 'VP9: a segment skips a block under 8x8';
+			;;
+		;;
+		elif bsize >= 3
+			mm.mode is (InterMode: ctx) as u8;
+		;;
+		if dd.interp_filter is 4
+			# (its context: the filters above and left)
+			int lt: 3;
+			int at_: 3;
+			if left is not 0
+				lt is left.interp;
+			;;
+			if up is not 0
+				at_ is up.interp;
+			;;
+			int fctx: 3;
+			if lt is at_
+				fctx is lt;
+			;;
+			elif lt is 3
+				fctx is at_;
+			;;
+			elif at_ is 3
+				fctx is lt;
+			;;
+			int f: 0;
+			unsafe
+				f is (Tree: addr MdVp9Tables.interp_tree (addr dd.fc.interp) + fctx * 2);
+				if counting
+					counts.interp:(fctx * 3 + f)++;
+				;;
+			;;
+			mm.interp is f as u8;
+		;;
+		else
+			mm.interp is dd.interp_filter as u8;
+		;;
+		int nrefs: 1;
+		if compound
+			nrefs is 2;
+		;;
+		if bsize < 3
+			int n4w: 1 << bmode_wl;
+			int n4h: 1 << bmode_hl;
+			bln got_new: false;
+			int bmode: 0;
+			best:0 is 0;
+			best:1 is 0;
+			best_sub:1 is 0;
+			int idy: 0;
+			while idy < 2
+				int idx: 0;
+				while idx < 2
+					int j: idy * 2 + idx;
+					bmode is (InterMode: ctx);
+					if bmode is 10 or bmode is 11
+						while int r: 0; r < nrefs; r++;
+							call SubMvs: bmode j r;
+						;;
+					;;
+					elif bmode is 13 and not got_new
+						while int r: 0; r < nrefs; r++;
+							int frame: mm.ref0;
+							if r is 1
+								frame is mm.ref1;
+							;;
+							int none: (FindMvRefs: 13 frame (-1));
+							best:r is (LowerPrecision: mv_list:0);
+						;;
+						got_new is true;
+					;;
+					while int r: 0; r < nrefs; r++;
+						int v: 0;
+						if bmode is 13
+							v is (ReadMv: best:r);
+						;;
+						elif bmode is 10 or bmode is 11
+							v is best_sub:r;
+						;;
+						mm.bmv:(j * 2 + r) is v;
+						if n4h is 2
+							mm.bmv:((j + 2) * 2 + r) is v;
+						;;
+						if n4w is 2
+							mm.bmv:((j + 1) * 2 + r) is v;
+						;;
+					;;
+					idx++ n4w;
+				;;
+				idy++ n4h;
+			;;
+			mm.mode is bmode as u8;
+			mm.mv0 is mm.bmv:6;
+			mm.mv1 is mm.bmv:7;
+			return;
+		;;
+		int mode: mm.mode;
+		if mode is not 12
+			while int r: 0; r < nrefs; r++;
+				int frame: mm.ref0;
+				if r is 1
+					frame is mm.ref1;
+				;;
+				int n: (FindMvRefs: mode frame (-1));
+				best:r is (LowerPrecision: mv_list:(n - 1));
+			;;
+		;;
+		if mode is 13
+			mm.mv0 is (ReadMv: best:0);
+			if compound
+				mm.mv1 is (ReadMv: best:1);
+			;;
+		;;
+		elif mode is 12
+			mm.mv0 is 0;
+			mm.mv1 is 0;
+		;;
+		else
+			mm.mv0 is best:0;
+			mm.mv1 is best:1;
+			if not compound
+				mm.mv1 is 0;
+			;;
+		;;
+	[end]
+
+	[ReadRefFrames]
+		ptr<MdVp9> dd: d;
+		ptr<MdVp9Mi> mm: m;
+		if (SegFeature: mm.segment 2)
+			unsafe
+				mm.ref0 is dd.seg_data:(mm.segment * 4 + 2) as i8;
+			;;
+			mm.ref1 is -1;
+			return;
+		;;
+		int mode: dd.ref_mode;
+		if mode is 2
+			int ctx: (CompModeCtx);
+			unsafe
+				mode is (Read: dd.fc.comp_inter:ctx);
+				if counting
+					counts.comp_inter:(ctx * 2 + mode)++;
+				;;
+			;;
+		;;
+		if mode is 1
+			int idx: 0;
+			unsafe
+				idx is dd.sign_bias:(dd.comp_fixed);
+			;;
+			int ctx: (CompRefCtx);
+			int bit: 0;
+			unsafe
+				bit is (Read: dd.fc.comp_ref:ctx);
+				if counting
+					counts.comp_ref:(ctx * 2 + bit)++;
+				;;
+			;;
+			int vr: dd.comp_var0;
+			if bit is 1
+				vr is dd.comp_var1;
+			;;
+			if idx is 0
+				mm.ref0 is dd.comp_fixed as i8;
+				mm.ref1 is vr as i8;
+			;;
+			else
+				mm.ref1 is dd.comp_fixed as i8;
+				mm.ref0 is vr as i8;
+			;;
+			return;
+		;;
+		int ctx0: (SingleRefCtx1);
+		int bit0: 0;
+		unsafe
+			bit0 is (Read: dd.fc.single_ref:(ctx0 * 2));
+			if counting
+				counts.single_ref:(ctx0 * 4 + bit0)++;
+			;;
+		;;
+		if bit0 is 1
+			int ctx1: (SingleRefCtx2);
+			int bit1: 0;
+			unsafe
+				bit1 is (Read: dd.fc.single_ref:(ctx1 * 2 + 1));
+				if counting
+					counts.single_ref:(ctx1 * 4 + 2 + bit1)++;
+				;;
+			;;
+			mm.ref0 is 2;
+			if bit1 is 1
+				mm.ref0 is 3;
+			;;
+		;;
+		else
+			mm.ref0 is 1;
+		;;
+		mm.ref1 is -1;
+	[end]
+
+	# ---------------------------------------------------------------- reference contexts (libvpx's vp9_pred_common.c)
+
+	[CompModeCtx: : int]
+		ptr<MdVp9> dd: d;
+		int fixed: dd.comp_fixed;
+		if up is not 0 and left is not 0
+			bln a2: (up.ref1 > 0);
+			bln l2: (left.ref1 > 0);
+			if not a2 and not l2
+				int x: 0;
+				if up.ref0 is fixed
+					x is 1;
+				;;
+				if left.ref0 is fixed
+					x is x ^ 1;
+				;;
+				return x;
+			;;
+			if not a2
+				if up.ref0 is fixed or up.ref0 <= 0 return 3;
+				return 2;
+			;;
+			if not l2
+				if left.ref0 is fixed or left.ref0 <= 0 return 3;
+				return 2;
+			;;
+			return 4;
+		;;
+		ptr<MdVp9Mi> e: up;
+		if e is 0
+			e is left;
+		;;
+		if e is 0 return 1;
+		if e.ref1 > 0 return 3;
+		if e.ref0 is fixed return 1;
+	[end: 0]
+
+	[CompRefCtx: : int]
+		ptr<MdVp9> dd: d;
+		int fix_idx: dd.sign_bias:(dd.comp_fixed);
+		int var_idx: 1 - fix_idx;
+		int var1: dd.comp_var1;
+		int var0: dd.comp_var0;
+		int fixed: dd.comp_fixed;
+		if up is not 0 and left is not 0
+			bln ai: (up.ref0 <= 0);
+			bln li: (left.ref0 <= 0);
+			if ai and li return 2;
+			if ai or li
+				ptr<MdVp9Mi> e: up;
+				if ai
+					e is left;
+				;;
+				if e.ref1 <= 0
+					if e.ref0 is not var1 return 3;
+					return 1;
+				;;
+				if (RefOf: e var_idx) is not var1 return 3;
+				return 1;
+			;;
+			bln l_sg: (left.ref1 <= 0);
+			bln a_sg: (up.ref1 <= 0);
+			int vrfa: up.ref0;
+			if not a_sg
+				vrfa is (RefOf: up var_idx);
+			;;
+			int vrfl: left.ref0;
+			if not l_sg
+				vrfl is (RefOf: left var_idx);
+			;;
+			if vrfa is vrfl and var1 is vrfa return 0;
+			if l_sg and a_sg
+				if (vrfa is fixed and vrfl is var0) or (vrfl is fixed and vrfa is var0) return 4;
+				if vrfa is vrfl return 3;
+				return 1;
+			;;
+			if l_sg or a_sg
+				int vrfc: vrfl;
+				if l_sg
+					vrfc is vrfa;
+				;;
+				int rfs: vrfl;
+				if a_sg
+					rfs is vrfa;
+				;;
+				if vrfc is var1 and rfs is not var1 return 1;
+				if rfs is var1 and vrfc is not var1 return 2;
+				return 4;
+			;;
+			if vrfa is vrfl return 4;
+			return 2;
+		;;
+		ptr<MdVp9Mi> e: up;
+		if e is 0
+			e is left;
+		;;
+		if e is 0 return 2;
+		if e.ref0 <= 0 return 2;
+		if e.ref1 > 0
+			if (RefOf: e var_idx) is not var1 return 4;
+			return 0;
+		;;
+		if e.ref0 is not var1 return 3;
+	[end: 0]
+
+	[RefOf: ptr<MdVp9Mi> e: 0; int i: 0; : int]
+		if i is 0 return e.ref0;
+	[end: e.ref1]
+
+	[SingleRefCtx1: : int]
+		if up is not 0 and left is not 0
+			bln ai: (up.ref0 <= 0);
+			bln li: (left.ref0 <= 0);
+			if ai and li return 2;
+			if ai or li
+				ptr<MdVp9Mi> e: up;
+				if ai
+					e is left;
+				;;
+				if e.ref1 <= 0
+					if e.ref0 is 1 return 4;
+					return 0;
+				;;
+				if e.ref0 is 1 or e.ref1 is 1 return 2;
+				return 1;
+			;;
+			bln a2: (up.ref1 > 0);
+			bln l2: (left.ref1 > 0);
+			int a0: up.ref0;
+			int a1: up.ref1;
+			int l0: left.ref0;
+			int l1: left.ref1;
+			if a2 and l2
+				if a0 is 1 or a1 is 1 or l0 is 1 or l1 is 1 return 2;
+				return 1;
+			;;
+			if a2 or l2
+				int rfs: l0;
+				int crf1: a0;
+				int crf2: a1;
+				if not a2
+					rfs is a0;
+					crf1 is l0;
+					crf2 is l1;
+				;;
+				int c: 0;
+				if crf1 is 1 or crf2 is 1
+					c is 1;
+				;;
+				if rfs is 1 return 3 + c;
+				return c;
+			;;
+			int x: 0;
+			if a0 is 1
+				x++ 2;
+			;;
+			if l0 is 1
+				x++ 2;
+			;;
+			return x;
+		;;
+		ptr<MdVp9Mi> e: up;
+		if e is 0
+			e is left;
+		;;
+		if e is 0 return 2;
+		if e.ref0 <= 0 return 2;
+		if e.ref1 <= 0
+			if e.ref0 is 1 return 4;
+			return 0;
+		;;
+		if e.ref0 is 1 or e.ref1 is 1 return 2;
+	[end: 1]
+
+	[SingleRefCtx2: : int]
+		if up is not 0 and left is not 0
+			bln ai: (up.ref0 <= 0);
+			bln li: (left.ref0 <= 0);
+			if ai and li return 2;
+			if ai or li
+				ptr<MdVp9Mi> e: up;
+				if ai
+					e is left;
+				;;
+				if e.ref1 <= 0
+					if e.ref0 is 1 return 3;
+					if e.ref0 is 2 return 4;
+					return 0;
+				;;
+				if e.ref0 is 2 or e.ref1 is 2 return 3;
+				return 1;
+			;;
+			bln a2: (up.ref1 > 0);
+			bln l2: (left.ref1 > 0);
+			int a0: up.ref0;
+			int a1: up.ref1;
+			int l0: left.ref0;
+			int l1: left.ref1;
+			if a2 and l2
+				if a0 is l0 and a1 is l1
+					if a0 is 2 or a1 is 2 or l0 is 2 or l1 is 2 return 3;
+					return 0;
+				;;
+				return 2;
+			;;
+			if a2 or l2
+				int rfs: l0;
+				int crf1: a0;
+				int crf2: a1;
+				if not a2
+					rfs is a0;
+					crf1 is l0;
+					crf2 is l1;
+				;;
+				int c: 0;
+				if crf1 is 2 or crf2 is 2
+					c is 1;
+				;;
+				if rfs is 2 return 3 + c;
+				if rfs is 3 return c;
+				return 1 + 2 * c;
+			;;
+			if a0 is 1 and l0 is 1 return 3;
+			if a0 is 1 or l0 is 1
+				int e0: a0;
+				if a0 is 1
+					e0 is l0;
+				;;
+				if e0 is 2 return 4;
+				return 0;
+			;;
+			int x: 0;
+			if a0 is 2
+				x++ 2;
+			;;
+			if l0 is 2
+				x++ 2;
+			;;
+			return x;
+		;;
+		ptr<MdVp9Mi> e: up;
+		if e is 0
+			e is left;
+		;;
+		if e is 0 return 2;
+		if e.ref0 <= 0 or (e.ref0 is 1 and e.ref1 <= 0) return 2;
+		if e.ref1 <= 0
+			if e.ref0 is 2 return 4;
+			return 0;
+		;;
+		if e.ref0 is 2 or e.ref1 is 2 return 3;
+	[end: 0]
+
+	# ---------------------------------------------------------------- motion vectors
+
+	# the block at a candidate's place (rows and columns from this block's), if it's in the frame and the tile
+	[Candidate: int dr: 0; int dc: 0; : ptr<MdVp9Mi>]
+		ptr<MdVp9> dd: d;
+		int r: mi_row + dr;
+		int c: mi_col + dc;
+		if r < 0 or c < col_start or r >= dd.mi_rows or c >= col_end return 0;
+		ptr<MdVp9Mi> x: 0;
+		unsafe
+			x is dd.mi + dd.grid:(r * dd.mi_cols + c) * sizeof MdVp9Mi;
+		;;
+	[end: x]
+
+	# libvpx's dec_find_mv_refs: the candidates for a reference frame, into mv_list; how many to use
+	[FindMvRefs: int mode: 0; int frame: 0; int block: -1; : int]
+		mv_list:0 is 0;
+		mv_list:1 is 0;
+		mv_count is 0;
+		call Search: mode frame block;
+		int n: mv_count;
+		# (clamped to 16 pixels past the frame's edges)
+		while int i: 0; i < n; i++;
+			mv_list:i is (Clamp: mv_list:i to_left - 128 to_right + 128 to_top - 128 to_bottom + 128);
+		;;
+	[end: n]
+
+	[Clamp: int v: 0; int lo_c: 0; int hi_c: 0; int lo_r: 0; int hi_r: 0; : int]
+		int r: (v << 16) >> 16;
+		int c: v >> 16;
+		if c < lo_c
+			c is lo_c;
+		;;
+		elif c > hi_c
+			c is hi_c;
+		;;
+		if r < lo_r
+			r is lo_r;
+		;;
+		elif r > hi_r
+			r is hi_r;
+		;;
+	[end: (r & 0xFFFF) | (c << 16)]
+
+	# (libvpx's ADD_MV_REF_LIST_EB: true when the search is done)
+	[Add: int v: 0; bln early: true; : bln]
+		if mv_count > 0
+			if v is not mv_list:0
+				mv_list:1 is v;
+				mv_count is 2;
+				return true;
+			;;
+			return false;
+		;;
+		mv_list:0 is v;
+		mv_count is 1;
+	[end: early]
+
+	[Search: int mode: 0; int frame: 0; int block: -1;]
+		ptr<MdVp9> dd: d;
+		bln early: (mode is not 11);
+		bln different: false;
+		ptr<int> prev: 0;
+		if dd.use_prev
+			prev is dd.prev.mvs + (mi_row * dd.mi_cols + mi_col) * 12;
+		;;
+		ptr<i8> search: 0;
+		unsafe
+			search is (addr MdVp9Tables.mv_ref_blocks) + m.sb_type * 16;
+		;;
+		int i: 0;
+		if block >= 0
+			while i < 2
+				int sc: search:(i * 2 + 1);
+				ptr<MdVp9Mi> c: (Candidate: search:(i * 2) sc);
+				if c is not 0
+					different is true;
+					if c.ref0 is frame
+						if (Add: (SubMv: c 0 sc block) early) return;
+					;;
+					elif c.ref1 is frame
+						if (Add: (SubMv: c 1 sc block) early) return;
+					;;
+				;;
+				i++;
+			;;
+		;;
+		while i < 8
+			ptr<MdVp9Mi> c: (Candidate: search:(i * 2) search:(i * 2 + 1));
+			if c is not 0
+				different is true;
+				if c.ref0 is frame
+					if (Add: c.mv0 early) return;
+				;;
+				elif c.ref1 is frame
+					if (Add: c.mv1 early) return;
+				;;
+			;;
+			i++;
+		;;
+		int p0: 0;
+		int p1: 0;
+		if prev is not 0
+			unsafe
+				p0 is (prev:2 & 255) - 1;
+				p1 is (prev:2 >> 8) - 1;
+				if p0 is frame
+					if (Add: prev:0 early) return;
+				;;
+				elif p1 is frame
+					if (Add: prev:1 early) return;
+				;;
+			;;
+		;;
+		if different
+			while int k: 0; k < 8; k++;
+				ptr<MdVp9Mi> c: (Candidate: search:(k * 2) search:(k * 2 + 1));
+				if c is not 0 and c.ref0 > 0
+					if c.ref0 is not frame
+						if (Add: (Scaled: c.mv0 c.ref0 frame) early) return;
+					;;
+					if c.ref1 > 0 and c.ref1 is not frame and c.mv1 is not c.mv0
+						if (Add: (Scaled: c.mv1 c.ref1 frame) early) return;
+					;;
+				;;
+			;;
+		;;
+		if prev is not 0
+			unsafe
+				if p0 is not frame and p0 > 0
+					if (Add: (Scaled: prev:0 p0 frame) early) return;
+				;;
+				if p1 > 0 and p1 is not frame and prev:1 is not prev:0
+					if (Add: (Scaled: prev:1 p1 frame) early) return;
+				;;
+			;;
+		;;
+		mv_count is 1;
+		if mode is 11
+			mv_count is 2;
+		;;
+	[end]
+
+	# a candidate's motion vector for another reference frame: turned round if their sign biases differ
+	[Scaled: int v: 0; int from: 0; int to: 0; : int]
+		ptr<MdVp9> dd: d;
+		if dd.sign_bias:from is dd.sign_bias:to return v;
+		int r: 0 - ((v << 16) >> 16);
+		int c: 0 - (v >> 16);
+	[end: (r & 0xFFFF) | (c << 16)]
+
+	# (libvpx's get_sub_block_mv)
+	[SubMv: ptr<MdVp9Mi> c: 0; int which: 0; int search_col: 0; int block: 0; : int]
+		if block >= 0 and c.sb_type < 3
+			int k: 0;
+			unsafe
+				int col0: 0;
+				if search_col is 0
+					col0 is 1;
+				;;
+				k is MdVp9Tables.idx_n_column_to_subblock:(block * 2 + col0);
+				return c.bmv:(k * 2 + which);
+			;;
+		;;
+		if which is 0 return c.mv0;
+	[end: c.mv1]
+
+	# (libvpx's append_sub8x8_mvs_for_idx): the nearest or near motion vector of 4x4 block of a block under 8x8, into best_sub
+	[SubMvs: int bmode: 0; int block: 0; int r: 0;]
+		ptr<MdVp9Mi> mm: m;
+		int frame: mm.ref0;
+		if r is 1
+			frame is mm.ref1;
+		;;
+		if block is 0
+			int n: (FindMvRefs: bmode frame block);
+			best_sub:r is mv_list:(n - 1);
+			return;
+		;;
+		if block is 1 or block is 2
+			int b0: mm.bmv:r;
+			if bmode is 10
+				best_sub:r is b0;
+				return;
+			;;
+			int n: (FindMvRefs: bmode frame block);
+			best_sub:r is 0;
+			while int k: 0; k < 2; k++;
+				if b0 is not mv_list:k
+					best_sub:r is mv_list:k;
+					return;
+				;;
+			;;
+			return;
+		;;
+		int b2: mm.bmv:(4 + r);
+		if bmode is 10
+			best_sub:r is b2;
+			return;
+		;;
+		best_sub:r is 0;
+		int b1: mm.bmv:(2 + r);
+		if b2 is not b1
+			best_sub:r is b1;
+			return;
+		;;
+		int b0: mm.bmv:r;
+		if b2 is not b0
+			best_sub:r is b0;
+			return;
+		;;
+		int n: (FindMvRefs: bmode frame block);
+		while int k: 0; k < 2; k++;
+			if b2 is not mv_list:k
+				best_sub:r is mv_list:k;
+				return;
+			;;
+		;;
+	[end]
+
+	# (libvpx's lower_mv_precision)
+	[LowerPrecision: int v: 0; : int]
+		ptr<MdVp9> dd: d;
+		int r: (v << 16) >> 16;
+		int c: v >> 16;
+		if dd.allow_hp is 1 and r < 64 and r > -64 and c < 64 and c > -64 return v;
+		if (r & 1) is not 0
+			if r > 0
+				r--;
+			;;
+			else
+				r++;
+			;;
+		;;
+		if (c & 1) is not 0
+			if c > 0
+				c--;
+			;;
+			else
+				c++;
+			;;
+		;;
+	[end: (r & 0xFFFF) | (c << 16)]
+
+	# a new motion vector: ref and the difference read
+	[ReadMv: int rf: 0; : int]
+		ptr<MdVp9> dd: d;
+		int rr: (rf << 16) >> 16;
+		int rc: rf >> 16;
+		int j: 0;
+		unsafe
+			j is (Tree: addr MdVp9Tables.mv_joint_tree addr dd.fc.mv);
+		;;
+		bln hp: (dd.allow_hp is 1 and rr < 64 and rr > -64 and rc < 64 and rc > -64);
+		int dr: 0;
+		int dc: 0;
+		if j is 2 or j is 3
+			dr is (MvComponent: 0 hp);
+		;;
+		if j is 1 or j is 3
+			dc is (MvComponent: 1 hp);
+		;;
+		if counting
+			unsafe
+				counts.mv_joints:j++;
+			;;
+			if dr is not 0
+				call CountComponent: 0 dr;
+			;;
+			if dc is not 0
+				call CountComponent: 1 dc;
+			;;
+		;;
+		int r: rr + dr;
+		int c: rc + dc;
+		# (libvpx's is_mv_valid)
+		if r <= -16384 or r >= 16384 or c <= -16384 or c >= 16384
+			throw 'VP9: a motion vector dq_out of range';
+		;;
+	[end: (r & 0xFFFF) | (c << 16)]
+
+	[MvComponent: int comp: 0; bln usehp: false; : int]
+		ptr<MdVp9> dd: d;
+		int mag: 0;
+		int v: 0;
+		unsafe
+			ptr<u8> p: (addr dd.fc.mv) + 3 + comp * 33;
+			int sign: (Read: p:0);
+			int cls: (Tree: addr MdVp9Tables.mv_class_tree p + 1);
+			int dv: 0;
+			int fr: 0;
+			int hp: 1;
+			if cls is 0
+				dv is (Read: p:11);
+				fr is (Tree: addr MdVp9Tables.mv_fp_tree p + 22 + dv * 3);
+				if usehp
+					hp is (Read: p:31);
+				;;
+			;;
+			else
+				while int i: 0; i < cls; i++;
+					dv is dv | ((Read: p:(12 + i)) << i);
+				;;
+				mag is 2 << (cls + 2);
+				fr is (Tree: addr MdVp9Tables.mv_fp_tree p + 28);
+				if usehp
+					hp is (Read: p:32);
+				;;
+			;;
+			mag++ ((dv << 3) | (fr << 1) | hp) + 1;
+			v is mag;
+			if sign is 1
+				v is 0 - mag;
+			;;
+		;;
+	[end: v]
+
+	# (libvpx's inc_mv_component, its high precision bit always counted)
+	[CountComponent: int comp: 0; int v: 0;]
+		int s: 0;
+		int z: v - 1;
+		if v < 0
+			s is 1;
+			z is 0 - v - 1;
+		;;
+		unsafe
+			counts.mv_sign:(comp * 2 + s)++;
+			int c: 10;
+			if z < 16384
+				int q: z >> 3;
+				c is 0;
+				while q > 1
+					q is q >> 1;
+					c++;
+				;;
+			;;
+			int o: z;
+			if c > 0
+				o is z - (2 << (c + 2));
+			;;
+			counts.mv_classes:(comp * 11 + c)++;
+			int dv: o >> 3;
+			int f: (o >> 1) & 3;
+			int e: o & 1;
+			if c is 0
+				counts.mv_class0:(comp * 2 + dv)++;
+				counts.mv_class0_fp:(comp * 8 + dv * 4 + f)++;
+				counts.mv_class0_hp:(comp * 2 + e)++;
+			;;
+			else
+				while int i: 0; i < c; i++;
+					counts.mv_bits:(comp * 20 + i * 2 + ((dv >> i) & 1))++;
+				;;
+				counts.mv_fp:(comp * 4 + f)++;
+				counts.mv_hp:(comp * 2 + e)++;
+			;;
+		;;
+	[end]
+
+	# ---------------------------------------------------------------- residuals
+
+	# an intra block: each transform block predicted, then its coefficients added
+	[IntraBlock]
+		ptr<MdVp9> dd: d;
+		ptr<MdVp9Mi> mm: m;
+		while int plane: 0; plane < 3; plane++;
+			int ssx: 0;
+			int ssy: 0;
+			int tx: mm.tx_size;
+			if plane > 0
+				ssx is dd.ss_x;
+				ssy is dd.ss_y;
+				unsafe
+					tx is MdVp9Tables.uv_txsize:(((mm.sb_type * 4 + mm.tx_size) * 2 + ssx) * 2 + ssy);
+				;;
+			;;
+			int n4w: (bw * 2) >> ssx;
+			int n4h: (bh * 2) >> ssy;
+			int n4wl: 0;
+			while (1 << n4wl) < n4w
+				n4wl++;
+			;;
+			int maxw: n4w;
+			int maxh: n4h;
+			if to_right < 0
+				maxw is n4w + (to_right >> (5 + ssx));
+			;;
+			if to_bottom < 0
+				maxh is n4h + (to_bottom >> (5 + ssy));
+			;;
+			int step: 1 << tx;
+			int row: 0;
+			while row < maxh
+				int col: 0;
+				while col < maxw
+					int mode: mm.uv_mode;
+					if plane is 0
+						mode is mm.mode;
+						if mm.sb_type < 3
+							mode is mm.sub_modes:((row << 1) + col);
+						;;
+					;;
+					call MdVp9Recon.Intra: self plane col row tx mode n4wl;
+					if mm.skip is 0
+						int tx_type: 0;
+						if plane is 0 and not dd.lossless
+							unsafe
+								tx_type is MdVp9Tables.mode_to_tx_type:mode;
+							;;
+						;;
+						int eob: (Tokens: plane col row tx tx_type maxw maxh);
+						if eob > 0
+							call MdVp9Recon.Residual: self plane col row tx tx_type eob;
+						;;
+					;;
+					col++ step;
+				;;
+				row++ step;
+			;;
+		;;
+	[end]
+
+	[InterResidual]
+		ptr<MdVp9> dd: d;
+		ptr<MdVp9Mi> mm: m;
+		while int plane: 0; plane < 3; plane++;
+			int ssx: 0;
+			int ssy: 0;
+			int tx: mm.tx_size;
+			if plane > 0
+				ssx is dd.ss_x;
+				ssy is dd.ss_y;
+				unsafe
+					tx is MdVp9Tables.uv_txsize:(((mm.sb_type * 4 + mm.tx_size) * 2 + ssx) * 2 + ssy);
+				;;
+			;;
+			int n4w: (bw * 2) >> ssx;
+			int n4h: (bh * 2) >> ssy;
+			int maxw: n4w;
+			int maxh: n4h;
+			if to_right < 0
+				maxw is n4w + (to_right >> (5 + ssx));
+			;;
+			if to_bottom < 0
+				maxh is n4h + (to_bottom >> (5 + ssy));
+			;;
+			int step: 1 << tx;
+			int row: 0;
+			while row < maxh
+				int col: 0;
+				while col < maxw
+					int eob: (Tokens: plane col row tx 0 maxw maxh);
+					if eob > 0
+						eobtotal++ eob;
+						call MdVp9Recon.Residual: self plane col row tx 0 eob;
+					;;
+					col++ step;
+				;;
+				row++ step;
+			;;
+		;;
+	[end]
+
+	# A transform block's tokens (libvpx's vp9_decode_block_tokens): its coefficients, dequantized, into coefs at
+	# their raster places, and its above and left nonzero contexts; how many it has (eob). x and y are in 4x4s
+	# from the block's corner, maxw and maxh how many of those are in the frame.
+	[Tokens: int plane: 0; int x: 0; int y: 0; int tx: 0; int tx_type: 0; int maxw: 0; int maxh: 0; : int]
+		ptr<MdVp9> dd: d;
+		int ssx: 0;
+		int ssy: 0;
+		ptr<u8> a: dd.above_nz + mi_col * 2 + x;
+		ptr<u8> l: (addr left_nz) + ((mi_row * 2) & 15) + y;
+		if plane > 0
+			ssx is dd.ss_x;
+			ssy is dd.ss_y;
+			a is dd.above_nz + dd.cols_room * 2 * plane + ((mi_col * 2) >> ssx) + x;
+			l is (addr left_nz) + plane * 16 + (((mi_row * 2) & 15) >> ssy) + y;
+		;;
+		int n: 1 << tx;
+		int ctx: 0;
+		unsafe
+			while int i: 0; i < n; i++;
+				if a:i is not 0
+					ctx is 1;
+					break;
+				;;
+			;;
+			while int i: 0; i < n; i++;
+				if l:i is not 0
+					ctx++;
+					break;
+				;;
+			;;
+		;;
+		ptr<u16> scan: 0;
+		ptr<u16> nb: 0;
+		call ScanFor: tx tx_type;
+		scan is scan_now;
+		nb is nb_now;
+		int seg: m.segment;
+		int dc: 0;
+		int ac: 0;
+		unsafe
+			if plane is 0
+				dc is dd.yq:(seg * 2);
+				ac is dd.yq:(seg * 2 + 1);
+			;;
+			else
+				dc is dd.uvq:(seg * 2);
+				ac is dd.uvq:(seg * 2 + 1);
+			;;
+		;;
+		int rf: 0;
+		if m.ref0 > 0
+			rf is 1;
+		;;
+		int pt: 0;
+		if plane > 0
+			pt is 1;
+		;;
+		int eob: (Coefs: pt rf tx dc ac ctx scan nb);
+		u8 nz: 0;
+		if eob > 0
+			nz is 1;
+		;;
+		unsafe
+			while int i: 0; i < n; i++;
+				if x + i < maxw
+					a:i is nz;
+				;;
+				else
+					a:i is 0;
+				;;
+				if y + i < maxh
+					l:i is nz;
+				;;
+				else
+					l:i is 0;
+				;;
+			;;
+		;;
+	[end: eob]
+
+	[ScanFor: int tx: 0; int tx_type: 0;]
+		unsafe
+			if tx is 3
+				scan_now is addr MdVp9Tables.default_scan_32;
+				nb_now is addr MdVp9Tables.default_nb_32;
+				return;
+			;;
+			if tx_type is 1
+				# (ADST across rows: the row scan)
+				if tx is 0
+					scan_now is addr MdVp9Tables.row_scan_4;
+					nb_now is addr MdVp9Tables.row_nb_4;
+				;;
+				elif tx is 1
+					scan_now is addr MdVp9Tables.row_scan_8;
+					nb_now is addr MdVp9Tables.row_nb_8;
+				;;
+				else
+					scan_now is addr MdVp9Tables.row_scan_16;
+					nb_now is addr MdVp9Tables.row_nb_16;
+				;;
+				return;
+			;;
+			if tx_type is 2
+				if tx is 0
+					scan_now is addr MdVp9Tables.col_scan_4;
+					nb_now is addr MdVp9Tables.col_nb_4;
+				;;
+				elif tx is 1
+					scan_now is addr MdVp9Tables.col_scan_8;
+					nb_now is addr MdVp9Tables.col_nb_8;
+				;;
+				else
+					scan_now is addr MdVp9Tables.col_scan_16;
+					nb_now is addr MdVp9Tables.col_nb_16;
+				;;
+				return;
+			;;
+			if tx is 0
+				scan_now is addr MdVp9Tables.default_scan_4;
+				nb_now is addr MdVp9Tables.default_nb_4;
+			;;
+			elif tx is 1
+				scan_now is addr MdVp9Tables.default_scan_8;
+				nb_now is addr MdVp9Tables.default_nb_8;
+			;;
+			else
+				scan_now is addr MdVp9Tables.default_scan_16;
+				nb_now is addr MdVp9Tables.default_nb_16;
+			;;
+		;;
+	[end]
+
+	# libvpx's decode_coefs: tokens until the end of block one, or the last place
+	[Coefs: int pt: 0; int rf: 0; int tx: 0; int dqdc: 0; int dqac: 0; int ctx: 0; ptr<u16> scan: 0; ptr<u16> nb: 0; : int]
+		ptr<MdVp9> dd: d;
+		int most: 16 << (tx << 1);
+		int dq_shift: 0;
+		if tx is 3
+			dq_shift is 1;
+		;;
+		ptr<u8> bands: addr MdVp9Tables.band_8x8;
+		if tx is 0
+			bands is addr MdVp9Tables.band_4x4;
+		;;
+		int base: ((tx * 2 + pt) * 2 + rf) * 108;
+		ptr<u8> probs: (addr dd.fc.coef) + base;
+		ptr<int> cc: (addr counts.coef) + (base / 3) * 16;
+		ptr<int> eb: (addr counts.eob_branch) + (base / 3) * 4;
+		bln cnt: counting;
+		ptr<u8> cache: token_cache;
+		ptr<int> dq_out: coefs;
+		int cat6_bits: 14;
+		ptr<u8> cat6: (addr MdVp9Tables.cat_probs) + 15;
+		if dd.bit_depth is 10
+			cat6_bits is 16;
+			cat6 is (addr MdVp9Tables.cat6_high12) + 2;
+		;;
+		elif dd.bit_depth is 12
+			cat6_bits is 18;
+			cat6 is addr MdVp9Tables.cat6_high12;
+		;;
+		int c: 0;
+		int dqv: dqdc;
+		unsafe
+			while c < most
+				int band: bands:c;
+				ptr<u8> p: probs + (band * 6 + ctx) * 3;
+				if cnt
+					eb:(band * 6 + ctx)++;
+				;;
+				if (Read: p:0) is 0
+					if cnt
+						cc:((band * 6 + ctx) * 4 + 3)++;
+					;;
+					break;
+				;;
+				while (Read: p:1) is 0
+					if cnt
+						cc:((band * 6 + ctx) * 4)++;
+					;;
+					dqv is dqac;
+					cache:(scan:c) is 0;
+					c++;
+					if c >= most return c;
+					ctx is (1 + cache:(nb:(c * 2)) + cache:(nb:(c * 2 + 1))) >> 1;
+					band is bands:c;
+					p is probs + (band * 6 + ctx) * 3;
+				;;
+				int v: 0;
+				if (Read: p:2) is 1
+					ptr<u8> pp: (addr MdVp9Tables.pareto) + (p:2 - 1) * 8;
+					if cnt
+						cc:((band * 6 + ctx) * 4 + 2)++;
+					;;
+					if (Read: pp:0) is 1
+						int val: 0;
+						if (Read: pp:3) is 1
+							cache:(scan:c) is 5;
+							if (Read: pp:5) is 1
+								if (Read: pp:7) is 1
+									val is 67 + (Bits: cat6 cat6_bits);
+								;;
+								else
+									val is 35 + (Bits: (addr MdVp9Tables.cat_probs) + 10 5);
+								;;
+							;;
+							elif (Read: pp:6) is 1
+								val is 19 + (Bits: (addr MdVp9Tables.cat_probs) + 6 4);
+							;;
+							else
+								val is 11 + (Bits: (addr MdVp9Tables.cat_probs) + 3 3);
+							;;
+						;;
+						else
+							cache:(scan:c) is 4;
+							if (Read: pp:4) is 1
+								val is 7 + (Bits: (addr MdVp9Tables.cat_probs) + 1 2);
+							;;
+							else
+								val is 5 + (Read: MdVp9Tables.cat_probs:0);
+							;;
+						;;
+						v is ((val as i64 * dqv) >> dq_shift) as int;
+					;;
+					elif (Read: pp:1) is 1
+						cache:(scan:c) is 3;
+						v is ((3 + (Read: pp:2)) * dqv) >> dq_shift;
+					;;
+					else
+						cache:(scan:c) is 2;
+						v is (2 * dqv) >> dq_shift;
+					;;
+				;;
+				else
+					if cnt
+						cc:((band * 6 + ctx) * 4 + 1)++;
+					;;
+					cache:(scan:c) is 1;
+					v is dqv >> dq_shift;
+				;;
+				if (Read: 128) is 1
+					v is 0 - v;
+				;;
+				dq_out:(scan:c) is v;
+				c++;
+				ctx is (1 + cache:(nb:(c * 2)) + cache:(nb:(c * 2 + 1))) >> 1;
+				dqv is dqac;
+			;;
+		;;
+	[end: c]
+
+	[Bits: ptr<u8> probs: 0; int n: 0; : int]
+		int v: 0;
+		unsafe
+			while int i: 0; i < n; i++;
+				v is (v << 1) | (Read: probs:i);
+			;;
+		;;
+	[end: v]
+}
