@@ -198,7 +198,7 @@ file opens with `MdSource.OpenFile`.
 Everything else (`MdMp3Math`, `MdMp3Tables`, `MdMp3Bands`, `MdWebm`, `MdOgg`, `MdMp4`, `MdMdct`,
 `MdVp8Tables`, `MdVp8Bool`, `MdVp8Frame`, `MdVp8Mb`, `MdVorbisTables`, `MdVorbisBook`, `MdVorbisFloor`,
 `MdVorbisResidue`, `MdVorbisMapping`, `MdAacTables`, `MdSbr`, `MdPs`, `MdSbrTables`, `MdLatm`, `MdMpeg2`, `MdMpeg2Tables`, `MdOpusStream`, `MdOpusRange`, `MdOpusSilk`,
-`MdOpusCelt` and the rest of `MdOpus*`, `MdAv1` (the decoder's state) and the rest of `MdAv1*`, `MdH264Tables`, `MdH264Bits`, `MdH264Cabac`,
+`MdOpusCelt` and the rest of `MdOpus*`, `MdAv1` (the decoder's state) and the rest of `MdAv1*`, `MdVp9` (the decoder's state) and the rest of `MdVp9*` (but `MdVp9Dec` and `MdVp9Vec`), `MdIvf`, `MdH264Tables`, `MdH264Bits`, `MdH264Cabac`,
 `MdH264Sps`, `MdH264Pps`, `MdH264Pic`, `MdH264Rec`, `MdH264Loop`, `MdH264Cavlc`) is how it works, and
 may change.
 
