@@ -33,8 +33,10 @@ def footer(name):
 
 
 def links():
-    # names that are only other names for a zone (tzdata.zi's "L" lines); ECMA-402 lists "UTC" alone
-    found = {'Etc/UTC', 'Etc/GMT'}
+    # names that are only other names for a zone (tzdata.zi's "L" lines); ECMA-402 lists "UTC" alone. The
+    # zones the "rearguard" form of the database (macOS's) keeps, which its main form has made links since
+    # 2024b, are links too, as in make_temporal.py.
+    found = {'Etc/UTC', 'Etc/GMT', 'CST6CDT', 'EST5EDT', 'MST7MDT', 'PST8PDT', 'EST', 'MST', 'HST'}
     for line in open(os.path.join(ZONEINFO, 'tzdata.zi')):
         if line.startswith('L '):
             found.add(line.split()[2])

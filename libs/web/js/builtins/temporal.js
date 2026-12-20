@@ -18,26 +18,24 @@
 
   // ---- what the script uses, taken now: a page changing these later changes nothing here ----
 
-  var Obj = Object, defProp = Obj.defineProperty, create = Obj.create, getProto = Obj.getPrototypeOf;
+  var Obj = Object, defProp = Obj.defineProperty, create = Obj.create;
   var ObjProto = Obj.prototype, getOwnDesc = Obj.getOwnPropertyDescriptor;
   var ownKeys = Reflect.ownKeys, reflectApply = Reflect.apply;
   var FnProto = Function.prototype, call = FnProto.call, bind = FnProto.bind;
   var uncurry = bind.bind(call);
   var SLOTS = new WeakMap();
   var wmGet = uncurry(WeakMap.prototype.get), wmSet = uncurry(WeakMap.prototype.set);
-  var StringCtor = String, NumberCtor = Number, BigIntCtor = BigInt;
+  var NumberCtor = Number, BigIntCtor = BigInt;
   var TypeErr = TypeError, RangeErr = RangeError;
   var strSlice = uncurry(String.prototype.slice), strIndexOf = uncurry(String.prototype.indexOf);
-  var toLower = uncurry(String.prototype.toLowerCase), toUpper = uncurry(String.prototype.toUpperCase);
+  var toUpper = uncurry(String.prototype.toUpperCase);
   var charCodeAt = uncurry(String.prototype.charCodeAt);
-  var strPadStart = uncurry(String.prototype.padStart), strRepeat = uncurry(String.prototype.repeat);
-  var strSplit = uncurry(String.prototype.split), strReplace = uncurry(String.prototype.replace);
+  var strSplit = uncurry(String.prototype.split);
   var bigToString = uncurry(BigInt.prototype.toString);
   var dateGetTime = uncurry(Date.prototype.getTime);
   var dateOffset = uncurry(Date.prototype.getTimezoneOffset);
   var dateNow = Date.now;
   var NativeDate = Date;
-  var arraySort = uncurry(Array.prototype.sort);
   var symTag = Symbol.toStringTag, symToPrimitive = Symbol.toPrimitive;
 
   // ---- small things ----
@@ -1557,11 +1555,11 @@
     }
     var r = { stdOffset: 0, dstOffset: 0, start: undefined, end: undefined };
     name();
-    r.stdOffset = -clock();
+    r.stdOffset = 0 - clock();
     r.dstOffset = r.stdOffset;
     if (i < text.length && text[i] !== ",") {
       name();
-      r.dstOffset = i < text.length && text[i] !== "," ? -clock() : r.stdOffset + 3600;
+      r.dstOffset = i < text.length && text[i] !== "," ? 0 - clock() : r.stdOffset + 3600;
     }
     if (text[i] === ",") {
       i++;
@@ -1710,7 +1708,7 @@
       checkISODaysRange(balanced.isoDate);
       add(out, utcEpochNs(balanced));
     } else {
-      checkISODaysRange(dt.isoDate);
+      if (!isoDateTimeWithinLimits(dt)) throw new RangeErr("The date-time is too far away");
       local = utcEpochNs(dt);
       if (tz === "UTC") {
         add(out, local);
@@ -2256,8 +2254,8 @@
     if ((type === "date" || type === "year-month") && !hasYear) throw new TypeErr("year is required");
     if ((type === "date" || type === "month-day") && fields.day === undefined) throw new TypeErr("day is required");
     if (fields.month === undefined && fields.monthCode === undefined) throw new TypeErr("month or monthCode is required");
-    if (type === "month-day" && fields.monthCode === undefined && !hasYear) {
-      throw new TypeErr("monthCode is required, or a year with month");
+    if (type === "month-day" && fields.month !== undefined && !hasYear) {
+      throw new TypeErr("A month needs a year in the " + cal + " calendar; or give monthCode");
     }
     if (fields.monthCode !== undefined) {
       var mc = parseMonthCode(fields.monthCode);
@@ -2308,30 +2306,66 @@
     return c.toISO(year, month, day);
   }
 
-  function nonISOMonthDayToISO(c, fields, overflow) {
-    var day = fields.day;
-    if (fields.monthCode === undefined) {
-      // a year and an ordinal month: find its code
-      var m = fields.month, y = fields.year;
-      var n = c.monthsInYear(y);
-      if (m > n) {
-        if (overflow === "reject") throw new RangeErr("No month " + m + " in year " + y);
-        m = n;
-      }
-      var dim0 = c.daysInMonth(y, m);
-      if (day > dim0) {
-        if (overflow === "reject") throw new RangeErr("No day " + day + " in that month");
-        day = dim0;
-      }
-      fields.monthCode = c.monthCode(y, m);
-    } else if (fields.year !== undefined && overflow === "reject") {
-      // the date must be a real one in the year given
-      var code0 = parseMonthCode(fields.monthCode);
-      var m0 = c.monthFromCode(fields.year, code0[0], code0[1]);
-      if (m0 === 0 || day > c.daysInMonth(fields.year, m0)) throw new RangeErr("No such date in year " + fields.year);
+  // the latest ISO date from 1900 to 1972 that is a month code and day in the calendar, else the first
+  // after 1972 (to 2035, as far as test262 has ECMA-402 look), or undefined
+  function findReference(c, number, leap, day) {
+    var top = c.fromISO(isoDate(1972, 12, 31)).year;
+    var bottom = c.fromISO(isoDate(1900, 1, 1)).year;
+    for (var y = top; y >= bottom; y--) {
+      var m = c.monthFromCode(y, number, leap);
+      if (m === 0 || day > c.daysInMonth(y, m)) continue;
+      var r = c.toISO(y, m, day);
+      if (r.year <= 1972 && r.year >= 1900) return r;
     }
-    var code = parseMonthCode(fields.monthCode);
-    return c.referenceDate(code[0], code[1], day, overflow);
+    // (a leap month that didn't come in those years: the first time after)
+    var last = c.fromISO(isoDate(2035, 12, 31)).year;
+    for (var y2 = top; y2 <= last; y2++) {
+      var m2 = c.monthFromCode(y2, number, leap);
+      if (m2 === 0 || day > c.daysInMonth(y2, m2)) continue;
+      var r2 = c.toISO(y2, m2, day);
+      if (r2.year > 1972 && r2.year <= 2035) return r2;
+    }
+    return undefined;
+  }
+
+  // CalendarMonthDayToISOReferenceDate: with a year, the month and day are those of that year (constrained
+  // or rejected), then the date is the latest from 1900 to 1972 with that month code and day
+  function nonISOMonthDayToISO(c, fields, overflow) {
+    var day = fields.day, code;
+    if (fields.year !== undefined) {
+      var y = fields.year;
+      var m = nonISOMonthOf(c, y, fields, overflow);
+      var dim = c.daysInMonth(y, m);
+      if (day > dim) {
+        if (overflow === "reject") throw new RangeErr("No day " + day + " in that month");
+        day = dim;
+      }
+      if (!isoDateWithinLimits(c.toISO(y, m, day))) throw new RangeErr("The date is out of range");
+      code = parseMonthCode(c.monthCode(y, m));
+    } else {
+      code = parseMonthCode(fields.monthCode);
+      var most = c.maxDaysInMonth(code[0], code[1]);
+      if (day > most) {
+        if (overflow === "reject") throw new RangeErr("No day " + day + " in " + fields.monthCode);
+        day = most;
+      }
+    }
+    var r = findReference(c, code[0], code[1], day);
+    if (r !== undefined) return r;
+    if (overflow === "reject") throw new RangeErr("No such month and day in the calendar");
+    var leap = code[1];
+    if (leap) {
+      // a leap month day that doesn't come: that day of the month without the leap
+      leap = false;
+      day = min(day, c.maxDaysInMonth(code[0], false));
+      r = findReference(c, code[0], false, day);
+      if (r !== undefined) return r;
+    }
+    for (var d = day - 1; d >= 1; d--) {
+      r = findReference(c, code[0], leap, d);
+      if (r !== undefined) return r;
+    }
+    throw new RangeErr("No such month and day in the calendar");
   }
 
   // the month after adding months to (year, ordinal month): [year, month]
@@ -2369,78 +2403,77 @@
     return addDaysToISODate(start, dur.days + 7 * dur.weeks);
   }
 
-  // whether (y, m, d) in the calendar is past `two` (also in it) in the direction of sign
-  function nonISOSurpasses(sign, y, m, d, two) {
-    var cmp;
-    if (y !== two.year) cmp = y > two.year ? 1 : -1;
-    else if (m !== two.month) cmp = m > two.month ? 1 : -1;
-    else if (d !== two.day) cmp = d > two.day ? 1 : -1;
-    else return false;
-    return sign * cmp > 0;
+  // CompareMonthCodes: by number, and a leap month after the month it follows
+  function compareMonthCodes(a, b) {
+    if (a === b) return 0;
+    var pa = parseMonthCode(a), pb = parseMonthCode(b);
+    if (pa[0] !== pb[0]) return pa[0] < pb[0] ? -1 : 1;
+    return pa[1] ? 1 : -1;
+  }
+
+  // CompareSurpasses: whether year, month code, day is past the date `b` (a calendar record) by sign
+  function compareSurpasses(sign, y, code, d, b) {
+    if (y !== b.year) return sign * (y - b.year) > 0;
+    if (code !== b.monthCode) return sign * compareMonthCodes(code, b.monthCode) > 0;
+    if (d !== b.day) return sign * (d - b.day) > 0;
+    return false;
+  }
+
+  function calendarRecord(c, iso) {
+    var r = c.fromISO(iso);
+    return { year: r.year, month: r.month, monthCode: c.monthCode(r.year, r.month), day: r.day };
+  }
+
+  // the ordinal month a month code is in a year, constrained to one there is
+  function constrainedMonth(c, y, code) {
+    var mc = parseMonthCode(code);
+    var m = c.monthFromCode(y, mc[0], mc[1]);
+    return m === 0 ? c.constrainCode(y, mc[0], mc[1]) : m;
+  }
+
+  // NonISODateSurpasses, for years and months
+  function nonISOSurpasses(c, sign, a, b, years, months) {
+    var y0 = a.year + years;
+    if (compareSurpasses(sign, y0, a.monthCode, a.day, b)) return true;
+    var ym = nonISOAddMonths(c, y0, constrainedMonth(c, y0, a.monthCode), months);
+    return compareSurpasses(sign, ym[0], c.monthCode(ym[0], ym[1]), a.day, b);
+  }
+
+  // the months from (y1, m1) to (y2, m2), counting the months of the years between
+  function monthsBetween(c, y1, m1, y2, m2) {
+    if (y1 === y2) return m2 - m1;
+    if (y1 > y2) return -monthsBetween(c, y2, m2, y1, m1);
+    var n = c.monthsInYear(y1) - m1;
+    for (var y = y1 + 1; y < y2; y++) n += c.monthsInYear(y);
+    return n + m2;
   }
 
   // NonISODateUntil
   function nonISODateUntil(c, one, two, largestUnit) {
     var sign = -compareISODate(one, two);
     if (sign === 0) return dateDuration(0, 0, 0, 0);
-    var a = c.fromISO(one), b = c.fromISO(two);
+    var a = calendarRecord(c, one), b = calendarRecord(c, two);
     var years = 0, months = 0;
-    var code = parseMonthCode(c.monthCode(a.year, a.month));
-    // the month (ordinal) a's month code is in year y, as adding years finds it
-    function monthIn(y) {
-      var m = c.monthFromCode(y, code[0], code[1]);
-      return m === 0 ? c.constrainCode(y, code[0], code[1]) : m;
-    }
-    // whether a's date moved by years and months passes b, as nonISODateAdd would constrain it
-    function passes(ys, ms) {
-      var y = a.year + ys;
-      var ym = nonISOAddMonths(c, y, monthIn(y), ms);
-      var m0 = c.monthFromCode(y, code[0], code[1]);
-      // a leap month that isn't there in the year counts as past its month's place (ECMA-402)
-      if (m0 === 0 && ms === 0) {
-        var target = ym[1];
-        if (nonISOSurpasses(sign, ym[0], target, a.day, b)) return true;
-        if (ym[0] === b.year && target === b.month && sign > 0 && a.day <= b.day) return false;
-        return false;
-      }
-      return nonISOSurpasses(sign, ym[0], ym[1], a.day, b);
-    }
     if (largestUnit === "year") {
       years = b.year - a.year;
-      if (years !== 0 && passes(years, 0)) years -= sign;
-      while (years !== 0 && passes(years, 0)) years -= sign;
+      if (sign * years < 0) years = 0;
+      while (years !== 0 && nonISOSurpasses(c, sign, a, b, years, 0)) years -= sign;
+      while (!nonISOSurpasses(c, sign, a, b, years + sign, 0)) years += sign;
     }
     if (largestUnit === "year" || largestUnit === "month") {
       var y0 = a.year + years;
-      var start = nonISOAddMonths(c, y0, monthIn(y0), 0);
-      // a first guess at the months, then step to the right one
-      var guess = 0;
-      var yy = start[0], mm = start[1];
-      while (yy < b.year) {
-        guess += c.monthsInYear(yy) - mm + 1;
-        yy++;
-        mm = 1;
-      }
-      while (yy > b.year) {
-        yy--;
-        guess -= mm - 1 + 1;
-        mm = c.monthsInYear(yy);
-        guess -= 0;
-      }
-      guess += b.month - mm;
-      months = guess;
+      months = monthsBetween(c, y0, constrainedMonth(c, y0, a.monthCode), b.year, b.month);
       if (sign * months < 0) months = 0;
-      while (months !== 0 && passes(years, months)) months -= sign;
-      while (!passes(years, months + sign)) months += sign;
+      while (months !== 0 && nonISOSurpasses(c, sign, a, b, years, months)) months -= sign;
+      while (!nonISOSurpasses(c, sign, a, b, years, months + sign)) months += sign;
     }
-    var yb = a.year + years;
-    var ymFinal = nonISOAddMonths(c, yb, monthIn(yb), months);
+    var y1 = a.year + years;
+    var ym = nonISOAddMonths(c, y1, constrainedMonth(c, y1, a.monthCode), months);
     var day = a.day;
-    var dim = c.daysInMonth(ymFinal[0], ymFinal[1]);
+    var dim = c.daysInMonth(ym[0], ym[1]);
     if (day > dim) day = dim;
-    var constrained = c.toISO(ymFinal[0], ymFinal[1], day);
-    var days = isoDateToEpochDays(two.year, two.month, two.day) -
-      isoDateToEpochDays(constrained.year, constrained.month, constrained.day);
+    var constrained = c.toISO(ym[0], ym[1], day);
+    var days = epochDaysOf(two) - epochDaysOf(constrained);
     var weeks = 0;
     if (largestUnit === "week") {
       weeks = trunc(days / 7);
@@ -2448,6 +2481,476 @@
     }
     return dateDuration(years, months, weeks === 0 ? 0 : weeks, days === 0 ? 0 : days);
   }
+
+  // ---- the calendars other than ISO 8601 ----
+
+  function epochDaysOf(d) {
+    return isoDateToEpochDays(d.year, d.month, d.day);
+  }
+
+  // a calendar whose months are the Gregorian ones: only the years and eras differ
+  function gregorianLike(id, offset, eras, eraAlias, eraOf, yearOf) {
+    var c = {
+      id: id, eras: eras, eraAlias: eraAlias,
+      fromISO: function (d) { return { year: d.year + offset, month: d.month, day: d.day }; },
+      toISO: function (y, m, d) { return isoDate(y - offset, m, d); },
+      monthsInYear: function () { return 12; },
+      daysInMonth: function (y, m) { return isoDaysInMonth(y - offset, m); },
+      daysInYear: function (y) { return isLeap(y - offset) ? 366 : 365; },
+      inLeapYear: function (y) { return isLeap(y - offset); },
+      monthCode: function (y, m) { return monthCodeFor(m, false); },
+      monthFromCode: function (y, n, leap) { return leap ? 0 : n; },
+      constrainCode: function (y, n) { return n; },
+      validCode: function (n, leap) { return !leap && n >= 1 && n <= 12; },
+      maxDaysInMonth: function (n) { return n === 2 ? 29 : isoDaysInMonth(1972, n); },
+      eraOf: eraOf, yearOf: yearOf
+    };
+    return c;
+  }
+
+  CALENDARS.gregory = gregorianLike("gregory", 0, ["ce", "bce"], { ad: "ce", bc: "bce" },
+    function (y) { return y > 0 ? ["ce", y] : ["bce", 1 - y]; },
+    function (era, ey) { return era === "ce" ? ey : 1 - ey; });
+
+  CALENDARS.buddhist = gregorianLike("buddhist", 543, ["be"], undefined,
+    function (y) { return ["be", y]; },
+    function (era, ey) { return ey; });
+
+  CALENDARS.roc = gregorianLike("roc", -1911, ["roc", "broc"], { minguo: "roc", "before-roc": "broc", minguoqian: "broc" },
+    function (y) { return y > 0 ? ["roc", y] : ["broc", 1 - y]; },
+    function (era, ey) { return era === "roc" ? ey : 1 - ey; });
+
+  // the Japanese eras since the calendar became the Gregorian one (Meiji 6): [era, first day, year it began]
+  var JAPANESE_ERAS = [["reiwa", 2019, 5, 1], ["heisei", 1989, 1, 8], ["showa", 1926, 12, 25], ["taisho", 1912, 7, 30],
+    ["meiji", 1873, 1, 1]];
+  var JAPANESE_ERA_YEARS = { reiwa: 2019, heisei: 1989, showa: 1926, taisho: 1912, meiji: 1868 };
+
+  CALENDARS.japanese = gregorianLike("japanese", 0, ["reiwa", "heisei", "showa", "taisho", "meiji", "ce", "bce"],
+    { ad: "ce", bc: "bce" },
+    function (y, m, d) {
+      for (var i = 0; i < JAPANESE_ERAS.length; i++) {
+        var e = JAPANESE_ERAS[i];
+        if (compareISODate(isoDate(y, m, d), isoDate(e[1], e[2], e[3])) >= 0) return [e[0], y - JAPANESE_ERA_YEARS[e[0]] + 1];
+      }
+      return y > 0 ? ["ce", y] : ["bce", 1 - y];
+    },
+    function (era, ey) {
+      if (era === "ce") return ey;
+      if (era === "bce") return 1 - ey;
+      return JAPANESE_ERA_YEARS[era] + ey - 1;
+    });
+
+  // ---- 13 months: twelve of 30 days and one of 5 or 6 (Coptic, Ethiopic) ----
+
+  function thirteenMonths(id, epoch, eras, eraOf, yearOf) {
+    // epoch: the epoch day of 1-1-1
+    var leapOf = function (y) { return mod(y, 4) === 3; };
+    var start = function (y) { return epoch + 365 * (y - 1) + floor(y / 4); };
+    var c = {
+      id: id, eras: eras, eraAlias: undefined,
+      fromISO: function (d) {
+        var e = epochDaysOf(d);
+        var y = floor((4 * (e - epoch) + 1463) / 1461);
+        var doy = e - start(y);
+        return { year: y, month: floor(doy / 30) + 1, day: mod(doy, 30) + 1 };
+      },
+      toISO: function (y, m, d) { return epochDaysToISODate(start(y) + 30 * (m - 1) + d - 1); },
+      monthsInYear: function () { return 13; },
+      daysInMonth: function (y, m) { return m < 13 ? 30 : leapOf(y) ? 6 : 5; },
+      daysInYear: function (y) { return leapOf(y) ? 366 : 365; },
+      inLeapYear: leapOf,
+      monthCode: function (y, m) { return monthCodeFor(m, false); },
+      monthFromCode: function (y, n, leap) { return leap ? 0 : n; },
+      constrainCode: function (y, n) { return n; },
+      validCode: function (n, leap) { return !leap && n >= 1 && n <= 13; },
+      maxDaysInMonth: function (n) { return n < 13 ? 30 : 6; },
+      eraOf: eraOf, yearOf: yearOf
+    };
+    return c;
+  }
+
+  // (1-1-1 Coptic is 284-08-29 Julian, 284-08-29 + 1 Gregorian; Ethiopic 8-08-29 Julian)
+  var COPTIC_EPOCH = isoDateToEpochDays(284, 8, 29);
+  var ETHIOPIC_EPOCH = isoDateToEpochDays(8, 8, 27);
+
+  CALENDARS.coptic = thirteenMonths("coptic", COPTIC_EPOCH, ["am"],
+    function (y) { return ["am", y]; },
+    function (era, ey) { return ey; });
+
+  CALENDARS.ethiopic = thirteenMonths("ethiopic", ETHIOPIC_EPOCH, ["am", "aa"],
+    function (y) { return y > 0 ? ["am", y] : ["aa", y + 5500]; },
+    function (era, ey) { return era === "am" ? ey : ey - 5500; });
+
+  CALENDARS.ethioaa = thirteenMonths("ethioaa", ETHIOPIC_EPOCH - 5500 * 365 - 1375, ["aa"],
+    function (y) { return ["aa", y]; },
+    function (era, ey) { return ey; });
+
+  // ---- Indian national (Saka) ----
+
+  (function () {
+    var start = function (y) {
+      // 1 Chaitra: 22 March of Gregorian year y + 78, 21 March in a leap year
+      var g = y + 78;
+      return isoDateToEpochDays(g, 3, isLeap(g) ? 21 : 22);
+    };
+    var dim = function (y, m) {
+      if (m === 1) return isLeap(y + 78) ? 31 : 30;
+      return m <= 6 ? 31 : 30;
+    };
+    var c = {
+      id: "indian", eras: ["shaka"], eraAlias: undefined,
+      fromISO: function (d) {
+        var e = epochDaysOf(d);
+        var y = d.year - 78;
+        if (e < start(y)) y--;
+        var doy = e - start(y);
+        var m = 1;
+        while (doy >= dim(y, m)) {
+          doy -= dim(y, m);
+          m++;
+        }
+        return { year: y, month: m, day: doy + 1 };
+      },
+      toISO: function (y, m, d) {
+        var e = start(y);
+        for (var k = 1; k < m; k++) e += dim(y, k);
+        return epochDaysToISODate(e + d - 1);
+      },
+      monthsInYear: function () { return 12; },
+      daysInMonth: dim,
+      daysInYear: function (y) { return isLeap(y + 78) ? 366 : 365; },
+      inLeapYear: function (y) { return isLeap(y + 78); },
+      monthCode: function (y, m) { return monthCodeFor(m, false); },
+      monthFromCode: function (y, n, leap) { return leap ? 0 : n; },
+      constrainCode: function (y, n) { return n; },
+      validCode: function (n, leap) { return !leap && n >= 1 && n <= 12; },
+      maxDaysInMonth: function (n) { return n <= 6 ? 31 : 30; },
+      eraOf: function (y) { return ["shaka", y]; },
+      yearOf: function (era, ey) { return ey; }
+    };
+    CALENDARS.indian = c;
+  })();
+
+  // ---- Persian (solar Hijri), by ICU's 33-year arithmetic ----
+
+  (function () {
+    var EPOCH = isoDateToEpochDays(622, 3, 22);
+    var CUMULATIVE = [0, 31, 62, 93, 124, 155, 186, 216, 246, 276, 306, 336];
+    var notLeap = create(null);
+    for (var i = 0; i < PERSIAN_NOT_LEAP.length; i++) notLeap[PERSIAN_NOT_LEAP[i]] = true;
+    var leapOf = function (y) {
+      if (notLeap[y] === true) return false;
+      if (notLeap[y - 1] === true) return true;
+      return mod(25 * y + 11, 33) < 8;
+    };
+    var start = function (y) { return EPOCH - 1 + 365 * (y - 1) + floor((8 * y + 21) / 33) - (notLeap[y - 1] === true ? 1 : 0); };
+    var c = {
+      id: "persian", eras: ["ap"], eraAlias: undefined,
+      fromISO: function (d) {
+        var e = epochDaysOf(d);
+        var since = e - EPOCH + 1;
+        var y = 1 + floor((33 * since + 3) / 12053);
+        var doy = e - start(y);
+        if (doy < 0) {
+          y--;
+          doy = e - start(y);
+        } else if (doy >= (leapOf(y) ? 366 : 365)) {
+          doy -= leapOf(y) ? 366 : 365;
+          y++;
+        }
+        var m = doy < 216 ? floor(doy / 31) : floor((doy - 6) / 30);
+        return { year: y, month: m + 1, day: doy - CUMULATIVE[m] + 1 };
+      },
+      toISO: function (y, m, d) { return epochDaysToISODate(start(y) + CUMULATIVE[m - 1] + d - 1); },
+      monthsInYear: function () { return 12; },
+      daysInMonth: function (y, m) { return m <= 6 ? 31 : m <= 11 ? 30 : leapOf(y) ? 30 : 29; },
+      daysInYear: function (y) { return leapOf(y) ? 366 : 365; },
+      inLeapYear: leapOf,
+      monthCode: function (y, m) { return monthCodeFor(m, false); },
+      monthFromCode: function (y, n, leap) { return leap ? 0 : n; },
+      constrainCode: function (y, n) { return n; },
+      validCode: function (n, leap) { return !leap && n >= 1 && n <= 12; },
+      maxDaysInMonth: function (n) { return n <= 6 ? 31 : 30; },
+      eraOf: function (y) { return ["ap", y]; },
+      yearOf: function (era, ey) { return ey; }
+    };
+    CALENDARS.persian = c;
+  })();
+
+  // ---- Islamic: arithmetic (civil, tbla), and Umm al-Qura from its table ----
+
+  function islamicEraOf(y) {
+    return y > 0 ? ["ah", y] : ["bh", 1 - y];
+  }
+
+  function islamicYearOf(era, ey) {
+    return era === "ah" ? ey : 1 - ey;
+  }
+
+  function islamicArithmetic(id, epoch) {
+    var leapOf = function (y) { return mod(14 + 11 * y, 30) < 11; };
+    var start = function (y) { return epoch + 354 * (y - 1) + floor((3 + 11 * y) / 30); };
+    var monthStart = function (y, m) { return start(y) + 29 * (m - 1) + floor(m / 2); };
+    var c = {
+      id: id, eras: ["ah", "bh"], eraAlias: undefined,
+      fromISO: function (d) {
+        var e = epochDaysOf(d);
+        var y = floor((30 * (e - epoch) + 10646) / 10631);
+        if (e < start(y)) y--;
+        else if (e >= start(y + 1)) y++;
+        var m = 1;
+        while (m < 12 && e >= monthStart(y, m + 1)) m++;
+        return { year: y, month: m, day: e - monthStart(y, m) + 1 };
+      },
+      toISO: function (y, m, d) { return epochDaysToISODate(monthStart(y, m) + d - 1); },
+      monthsInYear: function () { return 12; },
+      daysInMonth: function (y, m) { return m === 12 ? (leapOf(y) ? 30 : 29) : m % 2 === 1 ? 30 : 29; },
+      daysInYear: function (y) { return leapOf(y) ? 355 : 354; },
+      inLeapYear: leapOf,
+      monthCode: function (y, m) { return monthCodeFor(m, false); },
+      monthFromCode: function (y, n, leap) { return leap ? 0 : n; },
+      constrainCode: function (y, n) { return n; },
+      validCode: function (n, leap) { return !leap && n >= 1 && n <= 12; },
+      maxDaysInMonth: function (n) { return n % 2 === 1 || n === 12 ? 30 : 29; },
+      eraOf: islamicEraOf, yearOf: islamicYearOf
+    };
+    return c;
+  }
+
+  // (1 Muharram 1 AH: 16 July 622 Julian, which is 19 July Gregorian; tbla's is a day earlier)
+  CALENDARS["islamic-civil"] = islamicArithmetic("islamic-civil", isoDateToEpochDays(622, 7, 19));
+  CALENDARS["islamic-tbla"] = islamicArithmetic("islamic-tbla", isoDateToEpochDays(622, 7, 18));
+
+  // a calendar of years made of months from a table (Umm al-Qura, Chinese, Korean): each year has a first
+  // day and its months' lengths, and perhaps a leap month; outside the table, fallback is asked
+  function tableCalendar(c, table, fallback) {
+    // table: {first: the first year, starts: each year's first epoch day, lengths: [[29 or 30, ...]], leaps: ordinal of the leap month or 0}
+    var inTable = function (y) { return y >= table.first && y < table.first + table.starts.length; };
+    c.fromISO = function (d) {
+      var e = epochDaysOf(d);
+      var n = table.starts.length;
+      if (e < table.starts[0] || e >= table.end) return fallback.fromISO(d);
+      var lo = 0, hi = n - 1;
+      while (lo < hi) {
+        var mid = (lo + hi + 1) >> 1;
+        if (table.starts[mid] <= e) lo = mid;
+        else hi = mid - 1;
+      }
+      var doy = e - table.starts[lo];
+      var lengths = table.lengths[lo];
+      var m = 0;
+      while (doy >= lengths[m]) {
+        doy -= lengths[m];
+        m++;
+      }
+      return { year: table.first + lo, month: m + 1, day: doy + 1 };
+    };
+    c.toISO = function (y, m, d) {
+      if (!inTable(y)) return fallback.toISO(y, m, d);
+      var i = y - table.first;
+      var e = table.starts[i];
+      for (var k = 0; k < m - 1; k++) e += table.lengths[i][k];
+      return epochDaysToISODate(e + d - 1);
+    };
+    c.monthsInYear = function (y) { return inTable(y) ? table.lengths[y - table.first].length : fallback.monthsInYear(y); };
+    c.daysInMonth = function (y, m) { return inTable(y) ? table.lengths[y - table.first][m - 1] : fallback.daysInMonth(y, m); };
+    c.daysInYear = function (y) {
+      if (!inTable(y)) return fallback.daysInYear(y);
+      var l = table.lengths[y - table.first], t = 0;
+      for (var k = 0; k < l.length; k++) t += l[k];
+      return t;
+    };
+    c.leapMonth = function (y) { return inTable(y) ? table.leaps[y - table.first] : fallback.leapMonth(y); };
+    return c;
+  }
+
+  // the table data: each year's first day (days after the year before's first), then its months' lengths
+  // as bits (1: 30 days), then the leap month (a letter: A none, B the 1st...)
+  function readTable(text, first, firstStart) {
+    var t = { first: first, starts: newList(), lengths: newList(), leaps: newList(), end: 0 };
+    var items = strSplit(text, " ");
+    var e = firstStart;
+    for (var i = 0; i < items.length; i++) {
+      var it = items[i];
+      if (it === "") continue;
+      var leap = charCodeAt(it, it.length - 1) - 65;
+      var count = leap > 0 ? 13 : 12;
+      var bits = parseBase(strSlice(it, 0, it.length - 1), 32);
+      var lengths = newList();
+      var total = 0;
+      for (var k = 0; k < count; k++) {
+        var len = (bits >> (count - 1 - k)) & 1 ? 30 : 29;
+        add(lengths, len);
+        total += len;
+      }
+      add(t.starts, e);
+      add(t.lengths, lengths);
+      add(t.leaps, leap);
+      e += total;
+    }
+    t.end = e;
+    return t;
+  }
+
+  (function () {
+    var civil = CALENDARS["islamic-civil"];
+    var c = {
+      id: "islamic-umalqura", eras: ["ah", "bh"], eraAlias: undefined,
+      inLeapYear: function (y) { return c.daysInYear(y) > 354; },
+      monthCode: function (y, m) { return monthCodeFor(m, false); },
+      monthFromCode: function (y, n, leap) { return leap ? 0 : n; },
+      constrainCode: function (y, n) { return n; },
+      validCode: function (n, leap) { return !leap && n >= 1 && n <= 12; },
+      maxDaysInMonth: function () { return 30; },
+      eraOf: islamicEraOf, yearOf: islamicYearOf
+    };
+    var table = null;
+    var lazyTable = function () {
+      if (table === null) table = readTable(UMALQURA_DATA, UMALQURA_FIRST, isoDateToEpochDays(UMALQURA_START[0], UMALQURA_START[1], UMALQURA_START[2]));
+      return table;
+    };
+    // (the table is read the first time it's needed)
+    var made = null;
+    var get = function () {
+      if (made === null) made = tableCalendar({}, lazyTable(), civil);
+      return made;
+    };
+    c.fromISO = function (d) { return get().fromISO(d); };
+    c.toISO = function (y, m, d) { return get().toISO(y, m, d); };
+    c.monthsInYear = function () { return 12; };
+    c.daysInMonth = function (y, m) { return get().daysInMonth(y, m); };
+    c.daysInYear = function (y) { return get().daysInYear(y); };
+    CALENDARS["islamic-umalqura"] = c;
+  })();
+
+  // ---- Hebrew ----
+
+  (function () {
+    // (Dershowitz and Reingold's arithmetic; the epoch is 1 Tishri AM 1, as days since 1970)
+    var EPOCH = -1373427 - 719163;
+    var leapOf = function (y) { return mod(7 * y + 1, 19) < 7; };
+    var elapsed = function (y) {
+      var months = floor((235 * y - 234) / 19);
+      var parts = 12084 + 13753 * months;
+      var day = 29 * months + floor(parts / 25920);
+      return mod(3 * (day + 1), 7) < 3 ? day + 1 : day;
+    };
+    var newYear = function (y) {
+      var ny0 = elapsed(y - 1), ny1 = elapsed(y), ny2 = elapsed(y + 1);
+      var correction = ny2 - ny1 === 356 ? 2 : ny1 - ny0 === 382 ? 1 : 0;
+      return EPOCH + ny1 + correction;
+    };
+    var yearLength = function (y) { return newYear(y + 1) - newYear(y); };
+    var dim = function (y, m) {
+      var leap = leapOf(y);
+      if (m === 2) return yearLength(y) % 10 === 5 ? 30 : 29;
+      if (m === 3) return yearLength(y) % 10 === 3 ? 29 : 30;
+      if (leap) return [30, 0, 0, 29, 30, 30, 29, 30, 29, 30, 29, 30, 29][m - 1];
+      return [30, 0, 0, 29, 30, 29, 30, 29, 30, 29, 30, 29][m - 1];
+    };
+    var c = {
+      id: "hebrew", eras: ["am"], eraAlias: undefined,
+      fromISO: function (d) {
+        var e = epochDaysOf(d);
+        var y = floor((e - EPOCH) / 365.2468) + 1;
+        while (newYear(y + 1) <= e) y++;
+        while (newYear(y) > e) y--;
+        var doy = e - newYear(y);
+        var m = 1;
+        while (doy >= dim(y, m)) {
+          doy -= dim(y, m);
+          m++;
+        }
+        return { year: y, month: m, day: doy + 1 };
+      },
+      toISO: function (y, m, d) {
+        var e = newYear(y);
+        for (var k = 1; k < m; k++) e += dim(y, k);
+        return epochDaysToISODate(e + d - 1);
+      },
+      monthsInYear: function (y) { return leapOf(y) ? 13 : 12; },
+      daysInMonth: dim,
+      daysInYear: yearLength,
+      inLeapYear: leapOf,
+      monthCode: function (y, m) {
+        if (!leapOf(y) || m < 6) return monthCodeFor(m, false);
+        if (m === 6) return "M05L";
+        return monthCodeFor(m - 1, false);
+      },
+      monthFromCode: function (y, n, leap) {
+        if (leap) return n === 5 && leapOf(y) ? 6 : 0;
+        return leapOf(y) && n >= 6 ? n + 1 : n;
+      },
+      // (Adar I, in a year with one Adar, is that Adar)
+      constrainCode: function (y, n) { return leapOf(y) && n >= 6 ? n + 1 : n === 5 ? 6 : n; },
+      validCode: function (n, leap) { return leap ? n === 5 : n >= 1 && n <= 12; },
+      maxDaysInMonth: function (n, leap) { return leap ? 30 : [30, 30, 30, 29, 30, 29, 30, 29, 30, 29, 30, 29][n - 1]; },
+      eraOf: function (y) { return ["am", y]; },
+      yearOf: function (era, ey) { return ey; }
+    };
+    CALENDARS.hebrew = c;
+  })();
+
+  // ---- Chinese and Korean (Dangi): lunisolar, from tables of their years ----
+
+  function lunisolar(id, data, first, start) {
+    var table = null;
+    var get = function () {
+      if (table === null) table = readTable(data, first, isoDateToEpochDays(start[0], start[1], start[2]));
+      return table;
+    };
+    // outside the table: the nearest year in it with the same leap month or none, shifted (not exact)
+    var calc = null;
+    var t = function () {
+      if (calc === null) calc = tableCalendar({}, get(), null);
+      return calc;
+    };
+    var inRange = function (y) { var tb = get(); return y >= tb.first && y < tb.first + tb.starts.length; };
+    var clampYear = function (y) { var tb = get(); return y < tb.first ? tb.first : tb.first + tb.starts.length - 1; };
+    var c = {
+      id: id, eras: undefined, eraAlias: undefined,
+      fromISO: function (d) {
+        var e = epochDaysOf(d), tb = get();
+        if (e >= tb.starts[0] && e < tb.end) return t().fromISO(d);
+        // (approximate: as the table's year at the same place in the 19-year cycle)
+        var shiftYears = d.year < tb.first + 10 ? (tb.first + 38 - d.year) : (tb.first + tb.starts.length - 38 - d.year);
+        shiftYears = shiftYears - mod(shiftYears, 19);
+        var days = isoDateToEpochDays(d.year + shiftYears, d.month, d.day) - e;
+        var r = t().fromISO(epochDaysToISODate(e + days));
+        return { year: r.year - shiftYears, month: r.month, day: r.day };
+      },
+      toISO: function (y, m, d) {
+        if (inRange(y)) return t().toISO(y, m, d);
+        var shiftYears = y < get().first ? get().first + 38 - y : get().first + get().starts.length - 38 - y;
+        shiftYears = shiftYears - mod(shiftYears, 19);
+        var r = t().toISO(y + shiftYears, min(m, t().monthsInYear(y + shiftYears)), d);
+        return addDaysToISODate(r, isoDateToEpochDays(r.year - shiftYears, r.month, r.day) - isoDateToEpochDays(r.year, r.month, r.day));
+      },
+      monthsInYear: function (y) { return t().monthsInYear(inRange(y) ? y : clampYear(y)); },
+      daysInMonth: function (y, m) { return t().daysInMonth(inRange(y) ? y : clampYear(y), m); },
+      daysInYear: function (y) { return t().daysInYear(inRange(y) ? y : clampYear(y)); },
+      inLeapYear: function (y) { return c.monthsInYear(y) === 13; },
+      monthCode: function (y, m) {
+        var leap = t().leapMonth(inRange(y) ? y : clampYear(y));
+        if (leap === 0 || m < leap) return monthCodeFor(m, false);
+        if (m === leap) return monthCodeFor(m - 1, true);
+        return monthCodeFor(m - 1, false);
+      },
+      monthFromCode: function (y, n, isLeapMonth) {
+        var leap = t().leapMonth(inRange(y) ? y : clampYear(y));
+        if (isLeapMonth) return leap !== 0 && leap === n + 1 ? leap : 0;
+        return leap !== 0 && n >= leap ? n + 1 : n;
+      },
+      constrainCode: function (y, n) { return c.monthFromCode(y, n, false); },
+      validCode: function (n) { return n >= 1 && n <= 12; },
+      maxDaysInMonth: function () { return 30; },
+      eraOf: undefined, yearOf: undefined
+    };
+    return c;
+  }
+
+  CALENDARS.chinese = lunisolar("chinese", CHINESE_DATA, CHINESE_FIRST, CHINESE_START);
+  CALENDARS.dangi = lunisolar("dangi", DANGI_DATA, DANGI_FIRST, DANGI_START);
 
   // ======== durations ========
 
@@ -2639,7 +3142,7 @@
   }
 
   // NudgeToCalendarUnit: {duration, nudgedEpochNs, didExpandCalendarUnit, total}
-  function nudgeToCalendarUnit(sign, duration, destEpochNs, dt, tz, cal, increment, unit, mode) {
+  function nudgeToCalendarUnit(sign, duration, originEpochNs, destEpochNs, dt, tz, cal, increment, unit, mode) {
     var r1, r2;
     var dd = duration.date;
     var weeksExtra = 0;
@@ -2669,7 +3172,8 @@
     }
     r2 = r1 + increment * sign;
     var startDuration = durationWith(r1), endDuration = durationWith(r2);
-    var startEpochNs = reach(startDuration);
+    // (where the duration starts is where it started: the date-time again could be the other of two)
+    var startEpochNs = dateDurationSign(startDuration) === 0 ? originEpochNs : reach(startDuration);
     var endEpochNs = reach(endDuration);
     // (a day that had to be constrained can leave the destination past the end: the window moves on)
     while (sign === 1 ? destEpochNs > endEpochNs : destEpochNs < endEpochNs) {
@@ -2705,12 +3209,12 @@
   }
 
   // NudgeToZonedTime
-  function nudgeToZonedTime(sign, duration, dt, tz, cal, increment, unit, mode) {
+  function nudgeToZonedTime(sign, duration, originEpochNs, dt, tz, cal, increment, unit, mode) {
     var start = calendarDateAdd(cal, dt.isoDate, duration.date, "constrain");
     var startDateTime = isoDateTime(start, dt.time);
     var endDate = addDaysToISODate(start, sign);
     var endDateTime = isoDateTime(endDate, dt.time);
-    var startEpochNs = epochNsFor(tz, startDateTime, "compatible");
+    var startEpochNs = dateDurationSign(duration.date) === 0 ? originEpochNs : epochNsFor(tz, startDateTime, "compatible");
     var endEpochNs = epochNsFor(tz, endDateTime, "compatible");
     var daySpan = endEpochNs - startEpochNs;
     if (bigSign(daySpan) !== sign) throw new RangeErr("The duration can't be rounded");
@@ -2778,12 +3282,12 @@
   }
 
   // RoundRelativeDuration
-  function roundRelativeDuration(duration, destEpochNs, dt, tz, cal, largestUnit, increment, smallestUnit, mode) {
+  function roundRelativeDuration(duration, originEpochNs, destEpochNs, dt, tz, cal, largestUnit, increment, smallestUnit, mode) {
     var irregular = isCalendarUnit(smallestUnit) || (tz !== undefined && smallestUnit === "day");
     var sign = internalSign(duration) < 0 ? -1 : 1;
     var nudge;
-    if (irregular) nudge = nudgeToCalendarUnit(sign, duration, destEpochNs, dt, tz, cal, increment, smallestUnit, mode);
-    else if (tz !== undefined) nudge = nudgeToZonedTime(sign, duration, dt, tz, cal, increment, smallestUnit, mode);
+    if (irregular) nudge = nudgeToCalendarUnit(sign, duration, originEpochNs, destEpochNs, dt, tz, cal, increment, smallestUnit, mode);
+    else if (tz !== undefined) nudge = nudgeToZonedTime(sign, duration, originEpochNs, dt, tz, cal, increment, smallestUnit, mode);
     else nudge = nudgeToDayOrTime(duration, destEpochNs, largestUnit, increment, smallestUnit, mode);
     duration = nudge.duration;
     if (nudge.didExpandCalendarUnit && smallestUnit !== "week") {
@@ -2794,10 +3298,10 @@
   }
 
   // TotalRelativeDuration
-  function totalRelativeDuration(duration, destEpochNs, dt, tz, cal, unit) {
+  function totalRelativeDuration(duration, originEpochNs, destEpochNs, dt, tz, cal, unit) {
     if (isCalendarUnit(unit) || (tz !== undefined && unit === "day")) {
       var sign = internalSign(duration) < 0 ? -1 : 1;
-      return nudgeToCalendarUnit(sign, duration, destEpochNs, dt, tz, cal, 1, unit, "trunc").total;
+      return nudgeToCalendarUnit(sign, duration, originEpochNs, destEpochNs, dt, tz, cal, 1, unit, "trunc").total;
     }
     var td = add24HourDays(duration.time, duration.date.days);
     return totalTimeDuration(td, unit);
@@ -2828,7 +3332,7 @@
     if (!isoDateTimeWithinLimits(dt1) || !isoDateTimeWithinLimits(dt2)) throw new RangeErr("The date-time is out of range");
     var diff = differenceISODateTime(dt1, dt2, cal, largestUnit);
     if (smallestUnit === "nanosecond" && increment === 1) return diff;
-    return roundRelativeDuration(diff, utcEpochNs(dt2), dt1, undefined, cal, largestUnit, increment, smallestUnit, mode);
+    return roundRelativeDuration(diff, utcEpochNs(dt1), utcEpochNs(dt2), dt1, undefined, cal, largestUnit, increment, smallestUnit, mode);
   }
 
   // DifferencePlainDateTimeWithTotal
@@ -2837,7 +3341,7 @@
     if (!isoDateTimeWithinLimits(dt1) || !isoDateTimeWithinLimits(dt2)) throw new RangeErr("The date-time is out of range");
     var diff = differenceISODateTime(dt1, dt2, cal, unit);
     if (unit === "nanosecond") return ratioToNumber(diff.time, 1n);
-    return totalRelativeDuration(diff, utcEpochNs(dt2), dt1, undefined, cal, unit);
+    return totalRelativeDuration(diff, utcEpochNs(dt1), utcEpochNs(dt2), dt1, undefined, cal, unit);
   }
 
   // DifferenceZonedDateTime
@@ -2882,7 +3386,7 @@
     var difference = differenceZonedDateTime(ns1, ns2, tz, cal, largestUnit);
     if (smallestUnit === "nanosecond" && increment === 1) return difference;
     var dt = dateTimeFor(tz, ns1);
-    return roundRelativeDuration(difference, ns2, dt, tz, cal, largestUnit, increment, smallestUnit, mode);
+    return roundRelativeDuration(difference, ns1, ns2, dt, tz, cal, largestUnit, increment, smallestUnit, mode);
   }
 
   // DifferenceZonedDateTimeWithTotal
@@ -2890,7 +3394,7 @@
     if (unitCategory(unit) === "time") return totalTimeDuration(ns2 - ns1, unit);
     var difference = differenceZonedDateTime(ns1, ns2, tz, cal, unit);
     var dt = dateTimeFor(tz, ns1);
-    return totalRelativeDuration(difference, ns2, dt, tz, cal, unit);
+    return totalRelativeDuration(difference, ns1, ns2, dt, tz, cal, unit);
   }
 
   // AddInstant
@@ -3176,12 +3680,6 @@
     return createDuration(v, new.target);
   }
 
-  function durationGetter(i) {
-    return function () {
-      return slotsOf(this, "Duration", "get " + DURATION_FIELDS[i])[DURATION_FIELDS[i]];
-    };
-  }
-
   DurationProto = defineClass(Duration, "Duration", {
     get years() { return slotsOf(this, "Duration", "get years").years; },
     get months() { return slotsOf(this, "Duration", "get months").months; },
@@ -3334,8 +3832,8 @@
       return durationToString(durationValues(slotsOf(this, "Duration", "toJSON")), "auto");
     },
     toLocaleString(locales = undefined, options = undefined) {
-      var s = slotsOf(this, "Duration", "toLocaleString");
-      return formatDuration(s, locales, options);
+      slotsOf(this, "Duration", "toLocaleString");
+      return formatDuration(this, locales, options);
     },
     valueOf() {
       notValueOf("Duration");
@@ -3650,7 +4148,7 @@
     if (settings.smallestUnit !== "day" || settings.roundingIncrement !== 1) {
       var dt = isoDateTime(s.date, midnight());
       var dest = utcEpochNs(isoDateTime(o.date, midnight()));
-      duration = roundRelativeDuration(duration, dest, dt, undefined, s.cal, settings.largestUnit, settings.roundingIncrement,
+      duration = roundRelativeDuration(duration, utcEpochNs(dt), dest, dt, undefined, s.cal, settings.largestUnit, settings.roundingIncrement,
         settings.smallestUnit, settings.roundingMode);
     }
     var v = durationFromInternal(duration, "day");
@@ -4218,7 +4716,7 @@
     if (settings.smallestUnit !== "month" || settings.roundingIncrement !== 1) {
       var dt = isoDateTime(thisDate, midnight());
       var dest = utcEpochNs(isoDateTime(otherDate, midnight()));
-      duration = roundRelativeDuration(duration, dest, dt, undefined, s.cal, settings.largestUnit, settings.roundingIncrement,
+      duration = roundRelativeDuration(duration, utcEpochNs(dt), dest, dt, undefined, s.cal, settings.largestUnit, settings.roundingIncrement,
         settings.smallestUnit, settings.roundingMode);
     }
     var v = durationFromInternal(duration, "day");
@@ -4737,14 +5235,90 @@
   });
 
   // ======== formatting for a locale ========
+  //
+  // through intl.js: it and this share JsLazy's exports, where this puts "%temporalValue" (what a value is,
+  // for Intl.DateTimeFormat's format and the like) and intl.js puts "%formatTemporal" and "%DurationFormat".
+  // Intl loads the first time it's needed: a look at the lazy Intl (global "%intlStub") does it.
 
+  function wallMs(d, t) {
+    return isoDateToEpochDays(d.year, d.month, d.day) * 86400000 + ((t.hour * 60 + t.minute) * 60 + t.second) * 1000 + t.millisecond;
+  }
+
+  // what intl.js formats: the kind, the calendar, the date and time as ms as if in UTC, the epoch ms, the zone
+  function valueForIntl(s) {
+    var v = { kind: s.kind, cal: s.cal, wall: undefined, epochMs: undefined, tz: undefined };
+    switch (s.kind) {
+      case "PlainDate": case "PlainYearMonth": case "PlainMonthDay":
+        v.wall = wallMs(s.date, midnight());
+        break;
+      case "PlainTime":
+        v.wall = wallMs(isoDate(1970, 1, 1), s.time);
+        break;
+      case "PlainDateTime":
+        v.wall = wallMs(s.dt.isoDate, s.dt.time);
+        break;
+      case "Instant":
+        v.epochMs = NumberCtor(bigFloorDiv(s.ns, 1000000n));
+        break;
+      case "ZonedDateTime": {
+        var dt = dateTimeFor(s.tz, s.ns);
+        v.wall = wallMs(dt.isoDate, dt.time);
+        v.epochMs = NumberCtor(bigFloorDiv(s.ns, 1000000n));
+        v.tz = s.tz;
+        break;
+      }
+    }
+    return v;
+  }
+
+  exports["%temporalValue"] = function (x) {
+    var s = isObject(x) ? wmGet(SLOTS, x) : undefined;
+    if (s === undefined || s.kind === "Duration") return undefined;
+    return valueForIntl(s);
+  };
+
+  // a Temporal.Duration's fields, or a duration string's, for Intl.DurationFormat; undefined if it's neither
+  exports["%temporalDuration"] = function (x) {
+    var v;
+    var s = slotsIf(x, "Duration");
+    if (s !== undefined) v = durationValues(s);
+    else if (typeof x === "string") v = toDurationValues(x);
+    else return undefined;
+    var r = create(null);
+    for (var i = 0; i < 10; i++) r[DURATION_FIELDS[i]] = v[i];
+    return r;
+  };
+
+  // what intl.js has put in exports under a name, loading it if it hasn't loaded
+  function fromIntl(name) {
+    var f = exports[name];
+    if (f === undefined) {
+      var stub = global["%intlStub"];
+      if (isObject(stub)) f = stub.DateTimeFormat;
+      f = exports[name];
+    }
+    return f;
+  }
+
+  // (with no Intl to format with, as when this runs without intl.js, a value is what toJSON says)
   function formatLocale(s, locales, options) {
-    return "";
+    var f = fromIntl("%formatTemporal");
+    if (typeof f === "function") return f(valueForIntl(s), locales, options);
+    switch (s.kind) {
+      case "Instant": return instantToString(s.ns, undefined, "auto");
+      case "ZonedDateTime": return zonedToString(s, "auto", "auto", "auto", "auto", 1, "nanosecond", "trunc");
+      case "PlainDate": return dateToString(s.date) + calendarAnnotation(s.cal, "auto");
+      case "PlainTime": return timeToString(s.time, "auto");
+      case "PlainDateTime": return dateTimeToString(s.dt, s.cal, "auto", "auto");
+      case "PlainYearMonth": return yearMonthToString(s, "auto");
+    }
+    return monthDayToString(s, "auto");
   }
 
-  function formatDuration(s, locales, options) {
-    return "";
+  function formatDuration(o, locales, options) {
+    var DF = fromIntl("%DurationFormat");
+    if (typeof DF === "function") return new DF(locales, options).format(o);
+    return durationToString(durationValues(wmGet(SLOTS, o)), "auto");
   }
 
-  // @@CONTINUE
 })

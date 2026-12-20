@@ -376,7 +376,7 @@ var ZONE_DATA = (
   "Brazil/East=America/Sao_Paulo\n" +
   "Brazil/West=America/Manaus\n" +
   "CET=Europe/Brussels\n" +
-  "CST6CDT|-go0,-dw0|B-1gljks0Ah9j7gBcm58gAh9j7gBkus8ogA3dg2rgBk9en8gAevongBevvogAevongBevvogAevongBevvogAevongBevvogAfi7bgBevvogAevongBevvogAevongB5ologAo72ngB9ps4gAk5sbgBevvogAfi7bgBedh4gAfi7bgBevvogAevongBevvogAevongBevvogAevongBevvogAevongBevvogAfi7bgBedh4gAfi7bgBevvogAevongBevvogAevongBevvogAevongBd8jsgAgn4jgBd8jsgAh9j7gBcm58gAh9j7gBcm58gAh9j7gBd8jsgAgn4jgBd8jsgAgn4jgBd8jsgAh9j7gBcm58gAh9j7gBcm58gAh9j7gBd8jsgAgn4jgBd8jsgAgn4jgBd8jsgAgn4jgBd8jsgAh9j7gBcm58gAh9j7gBcm58gAh9j7gBd8jsgAgn4jgBd8jsgAgn4jgBd8jsgAh9j7gBcm58gAh9j7gBcm58gAh9j7g|CST6CDT,M3.2.0,M11.1.0\n" +
+  "CST6CDT=America/Chicago\n" +
   "Canada/Atlantic=America/Halifax\n" +
   "Canada/Central=America/Winnipeg\n" +
   "Canada/Eastern=America/Toronto\n" +
@@ -390,7 +390,7 @@ var ZONE_DATA = (
   "Cuba=America/Havana\n" +
   "EET=Europe/Athens\n" +
   "EST=America/Panama\n" +
-  "EST5EDT|-dw0,-b40|B-1gljocgAh9j7gBcm58gAh9j7gBkus8ogA3dg2rgBk9en8gAevongBevvogAevongBevvogAevongBevvogAevongBevvogAfi7bgBevvogAevongBevvogAevongB5ologAo72ngB9ps4gAk5sbgBevvogAfi7bgBedh4gAfi7bgBevvogAevongBevvogAevongBevvogAevongBevvogAevongBevvogAfi7bgBedh4gAfi7bgBevvogAevongBevvogAevongBevvogAevongBd8jsgAgn4jgBd8jsgAh9j7gBcm58gAh9j7gBcm58gAh9j7gBd8jsgAgn4jgBd8jsgAgn4jgBd8jsgAh9j7gBcm58gAh9j7gBcm58gAh9j7gBd8jsgAgn4jgBd8jsgAgn4jgBd8jsgAgn4jgBd8jsgAh9j7gBcm58gAh9j7gBcm58gAh9j7gBd8jsgAgn4jgBd8jsgAgn4jgBd8jsgAh9j7gBcm58gAh9j7gBcm58gAh9j7g|EST5EDT,M3.2.0,M11.1.0\n" +
+  "EST5EDT=America/New_York\n" +
   "Egypt=Africa/Cairo\n" +
   "Eire=Europe/Dublin\n" +
   "Etc/GMT|0||GMT0\n" +
@@ -521,7 +521,7 @@ var ZONE_DATA = (
   "Libya=Africa/Tripoli\n" +
   "MET=Europe/Brussels\n" +
   "MST=America/Phoenix\n" +
-  "MST7MDT|-jg0,-go0|B-1gljhbgAh9j7gBcm58gAh9j7gBkus8ogA3dg2rgBk9en8gAevongBevvogAevongBevvogAevongBevvogAevongBevvogAfi7bgBevvogAevongBevvogAevongB5ologAo72ngB9ps4gAk5sbgBevvogAfi7bgBedh4gAfi7bgBevvogAevongBevvogAevongBevvogAevongBevvogAevongBevvogAfi7bgBedh4gAfi7bgBevvogAevongBevvogAevongBevvogAevongBd8jsgAgn4jgBd8jsgAh9j7gBcm58gAh9j7gBcm58gAh9j7gBd8jsgAgn4jgBd8jsgAgn4jgBd8jsgAh9j7gBcm58gAh9j7gBcm58gAh9j7gBd8jsgAgn4jgBd8jsgAgn4jgBd8jsgAgn4jgBd8jsgAh9j7gBcm58gAh9j7gBcm58gAh9j7gBd8jsgAgn4jgBd8jsgAgn4jgBd8jsgAh9j7gBcm58gAh9j7gBcm58gAh9j7g|MST7MDT,M3.2.0,M11.1.0\n" +
+  "MST7MDT=America/Denver\n" +
   "Mexico/BajaNorte=America/Tijuana\n" +
   "Mexico/BajaSur=America/Mazatlan\n" +
   "Mexico/General=America/Mexico_City\n" +
@@ -529,7 +529,7 @@ var ZONE_DATA = (
   "NZ-CHAT=Pacific/Chatham\n" +
   "Navajo=America/Denver\n" +
   "PRC=Asia/Shanghai\n" +
-  "PST8PDT|-m80,-jg0|B-1gljdr0Ah9j7gBcm58gAh9j7gBkus8ogA3dg2rgBk9en8gAevongBevvogAevongBevvogAevongBevvogAevongBevvogAfi7bgBevvogAevongBevvogAevongB5ologAo72ngB9ps4gAk5sbgBevvogAfi7bgBedh4gAfi7bgBevvogAevongBevvogAevongBevvogAevongBevvogAevongBevvogAfi7bgBedh4gAfi7bgBevvogAevongBevvogAevongBevvogAevongBd8jsgAgn4jgBd8jsgAh9j7gBcm58gAh9j7gBcm58gAh9j7gBd8jsgAgn4jgBd8jsgAgn4jgBd8jsgAh9j7gBcm58gAh9j7gBcm58gAh9j7gBd8jsgAgn4jgBd8jsgAgn4jgBd8jsgAgn4jgBd8jsgAh9j7gBcm58gAh9j7gBcm58gAh9j7gBd8jsgAgn4jgBd8jsgAgn4jgBd8jsgAh9j7gBcm58gAh9j7gBcm58gAh9j7g|PST8PDT,M3.2.0,M11.1.0\n" +
+  "PST8PDT=America/Los_Angeles\n" +
   "Pacific/Apia|yv4,-vsw,-vy0,-uk0,-rs0,12w0,1040|B-28s4do0Chcgco0D14lo21oE1p3q8roDfg11gEeddk0F7vaa0G7j0i0Fevs80Gfias0Feddk0Gfias0Feddk0Gfias0Feddk0Gfias0Feddk0Gfias0Feddk0Gfias0Fevs80Gfias0Feddk0Gfias0Feddk0Gfias0|<+13>-13\n" +
   "Pacific/Auckland|wd4,vy0,yq0,xc0,1040|B-2v4hcqoC1nfqpi0B9pl3gDienggBclvvoDh9og8BclvvoDh9og8BclvvoDh9og8Bd8ejoDgn9s8Bd8ejoDgn9s8Bgn6boDcm3g8Bh9kvoDcm3g8Bh9kvoDcm3g8Bh9kvoDcm3g8Bh9kvoDcm3g8Bhs3joDc3ks8Bhs3joDcm3g8E102303oD97a00Ek5vs0Dauls0Ejjh80Dac780Ejjh80Dac780Ejjh80Dac780Ejjh80Dac780Ejjh80Dac780Ejjh80Dauls0Ejjh80Dac780Ejjh80Dac780Ejjh80Dac780Ejjh80Dac780Ejjh80Dac780Ejjh80Dauls0Ejjh80Dac780Ehs5c0Dd8gc0Egn840Dd8gc0Egn840Dd8gc0Egn840Ddqv00Eg4pg0Ddqv00Eg4pg0Ddqv00Eg4pg0Ddqv00Egn840Dd8gc0Egn840Dd8gc0Egn840Ddqv00Eg4pg0Ddqv00Eg4pg0Ddqv00Egn840Dd8gc0Egn840Dd8gc0Egn840Ddqv00Eg4pg0Ddqv00Eg4pg0Ddqv00Eg4pg0Ddqv00|NZST-12NZDT,M9.5.0,M4.1.0/3\n" +
   "Pacific/Bougainville|st4,r8w,rs0,p00,uk0|B-2kkjbeoCe3ekj8D1clb4egC2ugdkgE2176qkg|<+11>-11\n" +

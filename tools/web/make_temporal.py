@@ -4,12 +4,21 @@ script as PHI text, which JsTemporal runs the first time a script looks at Tempo
 
     python3 tools/web/make_temporal.py           makes temporaljs.phi
     python3 tools/web/make_temporal.py --data    first makes temporal_data.js again, then temporaljs.phi
+    python3 tools/web/make_temporal.py --calendars   first makes temporal_calendars.js again (needs node)
 
 temporal_data.js holds the time zones of the IANA database, as the compiled zone files in
 /usr/share/zoneinfo have them (macOS and Linux both do): for each zone, each change of its offset from
 UTC (its history, from its local mean time on), and the POSIX TZ rule that ends the file, which gives the
 changes after the last one written. The changes the rule makes anyway are left out. A name that is only
 a link to another zone (tzdata.zi's "L" lines) is written as NAME=TARGET.
+
+With --calendars it also writes temporal_calendars.js again: the calendars that are tables, not
+arithmetic, as ICU has them, read through Node's Temporal (node 23 or later, on the PATH): the Chinese and
+Korean (Dangi) years from 1600 to 2400, the Umm al-Qura years 1300 to 1600 AH (ICU's table; outside
+it, ICU and this use the civil calendar's arithmetic), and the Persian years ICU takes out of the 33-year
+rule's leap years. Each year is its months' lengths as bits (1 for
+30 days, the first month highest) in base 32, then a letter: A for no leap month, B if the first month
+is the leap one, C the second...
 
 A zone is one line, NAME|OFFSETS|CHANGES|RULE:
   OFFSETS  the offsets it has had, in seconds east of UTC, in base 36, separated by ","; the first is
@@ -208,12 +217,20 @@ def trim(changes, footer):
     return changes[:n]
 
 
+# zones the "rearguard" form of the database (which macOS has) keeps as zones of their own, and its main
+# form has made links since 2024b, as ICU (and so other browsers) has them
+REARGUARD_LINKS = {
+    'CST6CDT': 'America/Chicago', 'EST5EDT': 'America/New_York', 'MST7MDT': 'America/Denver',
+    'PST8PDT': 'America/Los_Angeles', 'EST': 'America/Panama', 'MST': 'America/Phoenix', 'HST': 'Pacific/Honolulu',
+}
+
+
 def links():
-    found = {}
+    found = dict(REARGUARD_LINKS)
     for line in open(os.path.join(ZONEINFO, 'tzdata.zi')):
         if line.startswith('L '):
             _, target, name = line.split()
-            found[name] = target
+            found[name] = REARGUARD_LINKS.get(target, target)
     return found
 
 
@@ -266,9 +283,65 @@ def make_data():
     print('temporal_data.js: %d names, %d changes, %d bytes' % (len(lines), total, sum(len(x) for x in lines)))
 
 
+NODE_TABLES = r"""
+function years(cal, first, last) {
+  const out = [];
+  const start = Temporal.PlainDate.from({ calendar: cal, year: first, month: 1, day: 1 }).withCalendar("iso8601");
+  for (let y = first; y <= last; y++) {
+    const d = Temporal.PlainDate.from({ calendar: cal, year: y, month: 1, day: 1 });
+    let bits = 0, leap = 0;
+    for (let m = 1; m <= d.monthsInYear; m++) {
+      const md = Temporal.PlainDate.from({ calendar: cal, year: y, month: m, day: 1 });
+      bits = bits * 2 + (md.daysInMonth === 30 ? 1 : 0);
+      if (md.monthCode.endsWith("L")) leap = m;
+    }
+    out.push(bits.toString(32) + String.fromCharCode(65 + leap));
+  }
+  return [start.year, start.month, start.day, out];
+}
+const r = {};
+r.CHINESE = years("chinese", 1600, 2400);
+r.DANGI = years("dangi", 1600, 2400);
+r.UMALQURA = years("islamic-umalqura", 1300, 1600);
+const nonLeap = [];
+for (let y = -1000; y <= 20000; y++) {
+  const icu = Temporal.PlainDate.from({ calendar: "persian", year: y, month: 1, day: 1 }).inLeapYear;
+  if (!icu && ((25 * y + 11) % 33 + 33) % 33 < 8) nonLeap.push(y);
+}
+r.PERSIAN = nonLeap;
+console.log(JSON.stringify(r));
+"""
+
+
+def make_calendar_data():
+    import json
+    import subprocess
+    out = subprocess.run(['node', '-e', NODE_TABLES], capture_output=True, text=True, check=True).stdout
+    r = json.loads(out)
+    firsts = {'CHINESE': 1600, 'DANGI': 1600, 'UMALQURA': 1300}
+    lines = ['// Made by tools/web/make_temporal.py --calendars: the calendars that are tables, as ICU has',
+             '// them (read through Node). Run that to remake it; it says what the lines are.']
+    for name in ('CHINESE', 'DANGI', 'UMALQURA'):
+        y, m, d, years = r[name]
+        lines.append('var %s_FIRST = %d;' % (name, firsts[name]))
+        lines.append('var %s_START = [%d, %d, %d];' % (name, y, m, d))
+        lines.append('var %s_DATA = (' % name)
+        for i in range(0, len(years), 16):
+            lines.append('  "%s " +' % ' '.join(years[i:i + 16]))
+        lines.append('  "");')
+    lines.append('// the Persian years the 33-year rule makes leap years and ICU doesn\'t (the next year is one instead)')
+    lines.append('var PERSIAN_NOT_LEAP = [')
+    for i in range(0, len(r['PERSIAN']), 16):
+        lines.append('  %s,' % ', '.join(str(y) for y in r['PERSIAN'][i:i + 16]))
+    lines.append('];')
+    open(os.path.join(HERE, 'temporal_calendars.js'), 'w', encoding='utf-8').write('\n'.join(lines) + '\n')
+    print('temporal_calendars.js: %d bytes' % sum(len(x) + 1 for x in lines))
+
+
 def make_phi():
     script = open(os.path.join(HERE, 'temporal.js'), encoding='utf-8').read().split('\n')
     data = open(os.path.join(HERE, 'temporal_data.js'), encoding='utf-8').read().split('\n')
+    data += open(os.path.join(HERE, 'temporal_calendars.js'), encoding='utf-8').read().split('\n')
     lines = []
     for line in script:
         if line.strip() == '// @data':
@@ -280,4 +353,6 @@ def make_phi():
 
 if '--data' in sys.argv:
     make_data()
+if '--calendars' in sys.argv:
+    make_calendar_data()
 make_phi()
