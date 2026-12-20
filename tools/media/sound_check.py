@@ -107,7 +107,7 @@ def reference(path, args=()):
     letters = LETTERS.get(probe(path, 'channel_layout')) or LETTERS[FF_LAYOUT[channels]]
     out = os.path.join(tmp, 'ref.raw')
     w = shares(letters)
-    if probe(path, 'codec_name') == 'aac' and channels > 2:
+    if probe(path, 'codec_name') in ('aac', 'dts') and channels > 2:
         # (its channels can go past full scale, and only the mix is cut to it: so ffmpeg's uncut ones)
         ff(*args, '-i', path, '-map', '0:a:0', '-f', 'f32le', out)
         x = np.fromfile(out, '<f4').reshape(-1, channels).astype(np.float64) * 32768
@@ -291,7 +291,21 @@ def vorbis():
     return 60.0, cases
 
 
-FORMATS = {'flac': flac, 'alac': alac, 'pcm': pcm, 'mp2': mp2, 'mp1': mp1, 'ac3': ac3, 'aac': aac, 'heaac': heaac, 'vorbis': vorbis}
+def dts():
+    """against ffmpeg's decoder (its subband samples are the reference decoder's 24 bits, as medialib's are): within 1.
+    ADPCM prediction (-dca_adpcm 1) isn't here: its codebook isn't in the standard, and medialib plays it without"""
+    a = ['-c:a', 'dca', '-strict', '-2']
+    cases = []
+    for rate, ch, kbps in ((48000, 2, 768), (48000, 2, 1509), (48000, 1, 384), (48000, 6, 1509), (48000, 5, 1152), (48000, 4, 1152),
+                           (44100, 2, 1411), (32000, 2, 512), (44100, 6, 1411)):
+        cases.append(('%d.%d.%d.dts' % (rate, ch, kbps), rate, ch, a + ['-b:a', '%dk' % kbps]))
+    for ext in ('mkv', 'mp4', 'ts', 'avi', 'wav'):
+        cases.append(('dts.' + ext, 48000, 2, a + ['-b:a', '768k']))
+    return 80.0, cases
+
+
+FORMATS = {'flac': flac, 'alac': alac, 'pcm': pcm, 'mp2': mp2, 'mp1': mp1, 'ac3': ac3, 'aac': aac, 'heaac': heaac, 'vorbis': vorbis,
+           'dts': dts}
 
 
 def files(prog, paths):

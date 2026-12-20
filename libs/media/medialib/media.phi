@@ -77,6 +77,7 @@ struct.MdMedia
 	ptr<MdFlac> flac;
 	ptr<MdAlac> alac;
 	ptr<MdAc3> ac3;
+	ptr<MdDts> dts;
 	# a packet of more samples than ReadAudio gives at once (FLAC's, to 65535): what its decoder
 	# made, in the decoder's own room, and how much of it has been given
 	ptr<i16> held;
@@ -168,6 +169,9 @@ struct.MdMedia
 			;;
 			elif codec is MdMedia.CODEC_AC3 or codec is MdMedia.CODEC_EAC3
 				call n is DecodeAc3: p;
+			;;
+			elif codec is MdMedia.CODEC_DTS
+				call n is DecodeDts: p;
 			;;
 			# what's dropped at the start, and past the end
 			int drop: 0;
@@ -307,6 +311,16 @@ struct.MdMedia
 		call Mem.Copy: addr pcm as ptr<u8> (addr ac3.pcm) as ptr<u8> (n * 4) as u32;
 	[end: n]
 
+	[DecodeDts: ptr<MdPacket> p: 0;]
+		if dts is 0
+			dts is (MdDts.New);
+			if dts is 0 return 0;
+		;;
+		int n: (dts.Decode: (Bytes: p) p.size as int);
+		if n <= 0 return 0;
+		call Mem.Copy: addr pcm as ptr<u8> (addr dts.pcm) as ptr<u8> (n * 4) as u32;
+	[end: n]
+
 	[DecodePcm: ptr<MdPacket> p: 0;]
 		int n: (p.size / wav_block as u32) as int;
 		if n > 2304
@@ -425,7 +439,10 @@ struct.MdMedia
 				;;
 			;;
 		;;
-		if (codec is MdMedia.CODEC_AAC or codec is MdMedia.CODEC_AC3 or codec is MdMedia.CODEC_EAC3) and from > 0
+		if codec is MdMedia.CODEC_DTS and dts is not 0
+			call dts.Reset;
+		;;
+		if (codec is MdMedia.CODEC_AAC or codec is MdMedia.CODEC_AC3 or codec is MdMedia.CODEC_EAC3 or codec is MdMedia.CODEC_DTS) and from > 0
 			# (each packet's start is mixed with the end of the one before)
 			from--;
 		;;
@@ -534,6 +551,7 @@ phi.MdMedia:Library
 	const int CODEC_H264: 23;
 	const int CODEC_HEVC: 25;
 	const int CODEC_MPEG4: 26;  # (MPEG-4 Part 2: DivX, Xvid)
+	const int CODEC_DTS: 27;    # (DTS Coherent Acoustics, its core)
 
 	const u32 KEY: 1;
 	const int SETUP_SHIFT: 8;   # a video packet's setup, from this bit of its flags up (SetupOf)
@@ -546,7 +564,7 @@ phi.MdMedia:Library
 	# whether medialib decodes a codec (a container's track of one it doesn't is passed over)
 	[Decodes: int codec: 0;]
 		if any_codec return codec is not CODEC_NONE;
-	[end: codec is CODEC_MP3 or codec is CODEC_PCM or codec is CODEC_VP8 or codec is CODEC_VORBIS or codec is CODEC_AAC or codec is CODEC_H264 or codec is CODEC_HEVC or codec is CODEC_OPUS or codec is CODEC_AV1 or codec is CODEC_FLAC or codec is CODEC_ALAC or codec is CODEC_MP2 or codec is CODEC_AC3 or codec is CODEC_EAC3 or codec is CODEC_LATM or codec is CODEC_MPEG2 or codec is CODEC_MPEG4]
+	[end: codec is CODEC_MP3 or codec is CODEC_PCM or codec is CODEC_VP8 or codec is CODEC_VORBIS or codec is CODEC_AAC or codec is CODEC_H264 or codec is CODEC_HEVC or codec is CODEC_OPUS or codec is CODEC_AV1 or codec is CODEC_FLAC or codec is CODEC_ALAC or codec is CODEC_MP2 or codec is CODEC_AC3 or codec is CODEC_EAC3 or codec is CODEC_LATM or codec is CODEC_MPEG2 or codec is CODEC_MPEG4 or codec is CODEC_DTS]
 
 	# Vorbis's three headers, Xiph-laced as Matroska and MP4 keep them (a count less one, then all
 	# but the last's sizes as runs of 255 and the rest): a decoder set up from them, or 0
@@ -782,6 +800,9 @@ phi.MdMedia:Library
 		elif (MdEs.OpenSound: m CODEC_AC3 0)
 			ok is true;
 		;;
+		elif (MdEs.OpenSound: m CODEC_DTS 0)
+			ok is true;
+		;;
 		elif (MdEs.VideoStart: data length) is not CODEC_NONE
 			call ok is MdEs.OpenVideo: m (MdEs.VideoStart: data length);
 		;;
@@ -837,6 +858,9 @@ phi.MdMedia:Library
 		;;
 		if m.ac3 is not 0
 			call MdAc3.Free: m.ac3;
+		;;
+		if m.dts is not 0
+			call MdDts.Free: m.dts;
 		;;
 		if m.own is not 0
 			free m.own;
@@ -942,6 +966,7 @@ phi.MdMedia:Library
 		u32 data_at: 0;
 		u32 data_len: 0;
 		bln fmt: false;
+		bln dts: false;
 		int guard: 0;
 		while pos + 8 <= m.length and guard < 1000
 			guard++;
@@ -968,7 +993,8 @@ phi.MdMedia:Library
 					error is 'a WAV file of no sample rate';
 					return false;
 				;;
-				if tag is not 1 and tag is not 3
+				dts is (tag is 0x2001);
+				if tag is not 1 and tag is not 3 and not dts
 					error is 'a WAV file whose samples aren\'t PCM';
 					return false;
 				;;
@@ -979,6 +1005,12 @@ phi.MdMedia:Library
 				data_len is size;
 			;;
 			pos is body + size + (size & 1);
+		;;
+		# DTS in a WAV: said so, or as a CD carried it (its frames as 16-bit stereo PCM)
+		if data_at > 0 and (dts or (m.wav_bits is 16 and m.channels is 2 and not m.wav_float and (MdDts.Header: m.data + data_at m.length - data_at)))
+			if (MdEs.OpenSound: m CODEC_DTS data_at)
+				return true;
+			;;
 		;;
 		if not fmt or data_at is 0 or m.channels < 1 or m.rate < 1000 or m.rate > 384000 or m.wav_block < 1
 			error is 'a WAV file without what it needs';
