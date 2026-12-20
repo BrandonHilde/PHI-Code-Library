@@ -32,3 +32,6 @@ console.log(z.toLocaleString("en-US"), new Intl.DateTimeFormat("en-US", { dateSt
 console.log(new Intl.DateTimeFormat("en-US").formatRange(d, d.add({ days: 3 })), Temporal.Duration.from({ hours: 1, minutes: 30 }).toLocaleString("en-US"));
 try { new Intl.DateTimeFormat("en-US").format(z); } catch (e) { console.log(e.constructor.name); }
 try { d.toLocaleString("en-US", { hour: "numeric" }); } catch (e) { console.log(e.constructor.name); }
+// builtins written in JavaScript are built-in functions: their text is the standard's NativeFunction
+console.log(String(Temporal.PlainDate.prototype.add), String(Object.getOwnPropertyDescriptor(Temporal.PlainDate.prototype, "year").get));
+console.log(String(Intl.DateTimeFormat), String(Object.getOwnPropertyDescriptor(Intl.DateTimeFormat.prototype, "format").get), String(function f(a) { return a; }));
