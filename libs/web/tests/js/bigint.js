@@ -26,3 +26,4 @@ view.setBigUint64(0, 0x0102030405060708n);
 console.log(view.getUint8(0), view.getBigInt64(0, true));
 try { a[0] = 1; } catch (e) { console.log(e.constructor.name); }
 console.log(`${10n ** 20n}`, Object.prototype.toString.call(1n), (123n).toLocaleString());
+console.log(BigInt(2 ** 63 + 2048), BigInt(1.5 * 2 ** 63), BigInt(-(2 ** 63 + 4096)), BigInt(2 ** 64 - 2048));
