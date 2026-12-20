@@ -17,13 +17,16 @@ the program, so there's nothing extra to ship.
 | `encodinglib` | Text in the web's encodings made UTF-8, and an HTML page's encoding found as browsers find it | Built and tested, in [libs/encoding](libs/encoding): UTF-8, UTF-16 and the 28 single-byte encodings |
 | `netlib` | HTTP/1.1 messages for a client (requests, answers, gzip, deflate and Brotli bodies), cookies as browsers keep them, and TLS 1.2 for servers without 1.3 | Built and tested, in [libs/net](libs/net): checked against OpenSSL's server, and in PHI OS's browser |
 | `editlib` | Text being edited: the caret, selecting, moving by words and lines, undo and redo, finding | Built and tested, in [libs/edit](libs/edit); PHI OS's text fields and Notes use it |
+| `medialib` | Sound and video files in, samples and pictures out | MP3, AAC (with HE-AAC), Vorbis, Opus, FLAC, ALAC, AC-3 and more; H.264, HEVC, AV1, VP8, MPEG-1 and -2 video; MP4, WebM, Ogg, AVI and MPEG streams, in [libs/media](libs/media); PHI OS's browser plays video with it |
 
 [plan.md](plan.md) has the roadmap. None has had its first release yet.
 
 ## Building
 
-You need PHI's compiler, built with `dotnet build PHI.sln` (the .NET 10 SDK), and NASM. `build.ps1` looks
-for the compiler in a `PHI` folder next to this one, or at the path in the `PHI_EXE` environment variable.
+You need PHI's compiler and NASM: the `phi` from a [release](https://github.com/BrandonHilde/PHI/releases)'s
+zip, or one built from PHI's source with `dotnet build PHI.sln` (the .NET 10 SDK). `build.ps1` uses the
+compiler at the path in the `PHI_EXE` environment variable, or else the one built in a `PHI` folder next
+to this one. The `main` branch goes with PHI's latest release.
 
 ```
 .\build.ps1                every library, into dist/
@@ -31,7 +34,8 @@ for the compiler in a `PHI` folder next to this one, or at the path in the `PHI_
 .\build.ps1 -Test          and run the tests
 ```
 
-On Linux, the same script runs in PowerShell 7 (`dotnet tool install --global PowerShell` installs it
+On Windows, where scripts don't run until allowed: `powershell -ExecutionPolicy Bypass -File .\build.ps1`.
+On Linux and macOS, the same script runs in PowerShell 7 (`dotnet tool install --global PowerShell` installs it
 without root): `pwsh ./build.ps1 -Test`.
 
 This repo only makes `.philib` files. Which systems they hold is up to PHI's compiler, and which systems a
