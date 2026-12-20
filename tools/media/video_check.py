@@ -203,12 +203,14 @@ def mpeg4():
             ('xvid.avi', xvid + ['-bf', '2', '-vtag', 'XVID']), ('xvidmq.avi', xvid + ['-bf', '1', '-mpeg_quant', '1', '-vtag', 'XVID']),
             ('xvidqpel.avi', xvid + ['-bf', '2', '-flags', '+qpel', '-vtag', 'XVID']), ('xvidgmc.avi', xvid + ['-bf', '2', '-gmc', '1', '-vtag', 'XVID']),
             ('xvidall.mkv', xvid + ['-bf', '2', '-gmc', '1', '-flags', '+qpel+mv4', '-mpeg_quant', '1', '-me_quality', '6']),
-            ('xvid0.mp4', xvid + ['-bf', '0'])]
+            ('xvid0.mp4', xvid + ['-bf', '0']), ('ilace.mkv', lavc + ['-bf', '2', '-flags', '+ildct+ilme', '-top', '1']),
+            ('ilaceq.mkv', lavc + ['-bf', '2', '-flags', '+ildct+ilme+qpel+mv4', '-top', '0']), ('ilacexvid.avi', xvid + ['-bf', '1', '-flags', '+ildct+ilme'])]
 
 
 SETS = {'containers': containers, 'mpeg2': mpeg2, 'hevc': hevc, 'mpeg4': mpeg4}
-# (the inverse DCT ffmpeg's to use: MPEG-4 Part 2's is medialib's, ffmpeg's "simple" one)
-REFS = {'mpeg4': ['-idct', 'simple', '-flags:v', '+bitexact']}
+# (the inverse DCT ffmpeg's to use: MPEG-4 Part 2's is medialib's, ffmpeg's "simple" one; on one thread, since its
+# frame threads decode interlaced B-VOPs' direct prediction from fields without the field vectors it takes)
+REFS = {'mpeg4': ['-threads', '1', '-idct', 'simple', '-flags:v', '+bitexact']}
 
 
 def main():

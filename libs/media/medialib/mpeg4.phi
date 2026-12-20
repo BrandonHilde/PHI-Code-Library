@@ -16,8 +16,9 @@
 # Its inverse DCT is ffmpeg's "simple" one, which the standard allows (it asks only for IEEE 1180's
 # accuracy): written here from its published constants, so the pictures are ffmpeg's to the bit
 # when ffmpeg is asked for it (-idct simple), and drift from other decoders' by a step here and there
-# until the next I-VOP. Not here: interlaced video (refused by name), sprites other than GMC by one
-# point, data partitioning, reversible codes, NEWPRED, reduced resolution, scalability, shapes.
+# until the next I-VOP. Interlaced video: field DCT, field prediction in P- and B-VOPs, and direct
+# prediction from a field-predicted macroblock. Not here: static sprites, global motion by 4 points,
+# data partitioning, reversible codes, NEWPRED, reduced resolution, scalability, shapes.
 # A damaged packet shows the picture before's where it was.
 
 use memory.mem;
@@ -138,7 +139,7 @@ struct.MdMpeg4
 	int mb_alloc;
 	ptr<i16> mv_cur;            # its four vectors, across and down (the picture being decoded)
 	ptr<i16> mv_next;           # the same, of the last I or P decoded (B's direct prediction)
-	ptr<u8> kind_cur;           # 0 one vector, 1 four, 2 intra, 3 skipped, 4 global motion
+	ptr<u8> kind_cur;           # 0 one vector, 1 four, 2 intra, 3 skipped, 4 global motion, 5 two fields'
 	ptr<u8> kind_next;
 	ptr<i16> slice_of;          # which video packet of the VOP it's in (-1 none yet)
 	ptr<u8> q_of;               # its quantiser, if it's intra
@@ -158,7 +159,14 @@ struct.MdMpeg4
 	int mb_i;
 	bln ac_pred;
 	bln dc_vlc;
-	int last_mv[4];             # B's predictors: forward across, down, backward across, down
+	int last_mv[8];             # B's predictors: [forward, backward][top field (or the frame), bottom][across, down]
+	bln top_first;              # (interlaced) the top field is the first shown
+	bln dct_field;              # the macroblock's blocks are each a field's rows
+	ptr<i16> il_cur;            # (interlaced) each macroblock's field vectors and which field each is from:
+	ptr<i16> il_next;           # top across, down, bottom across, down, top's field, bottom's
+	i64 t_frame;                # B-VOPs' fields' times: the first's distance, and the two now (ffmpeg's)
+	int pp_field;
+	int pb_field;
 	int mv[16];                 # [forward, backward][block][across, down]
 	int block[64];
 	ptr<u8> dst_y;
@@ -228,6 +236,14 @@ struct.MdMpeg4
 		if pred is not 0
 			free pred;
 		;;
+		if il_cur is not 0
+			free il_cur;
+		;;
+		if il_next is not 0
+			free il_next;
+		;;
+		il_cur is 0;
+		il_next is 0;
 		mv_cur is 0;
 		mv_next is 0;
 		kind_cur is 0;
@@ -638,9 +654,6 @@ struct.MdMpeg4
 		if over
 			throw 'a damaged MPEG-4 video object layer';
 		;;
-		if interlaced
-			throw 'interlaced MPEG-4 Part 2 isn\'t played yet';
-		;;
 		if nw < 1 or nh < 1
 			throw 'a damaged MPEG-4 video object layer (its size)';
 		;;
@@ -712,7 +725,10 @@ struct.MdMpeg4
 		q_of is new u8[mb_n];
 		intra_of is new u8[mb_n];
 		pred is new i16[mb_n * 96];
-		if mv_cur is 0 or mv_next is 0 or kind_cur is 0 or kind_next is 0 or slice_of is 0 or q_of is 0 or intra_of is 0 or pred is 0
+		il_cur is new i16[mb_n * 6];
+		il_next is new i16[mb_n * 6];
+		if mv_cur is 0 or mv_next is 0 or kind_cur is 0 or kind_next is 0 or slice_of is 0 or q_of is 0 or intra_of is 0 or pred is 0 or
+			il_cur is 0 or il_next is 0
 			call FreeMbs;
 			have_vol is false;
 			width is 0;
@@ -771,6 +787,23 @@ struct.MdMpeg4
 			if pp_time <= pb_time or pp_time <= pp_time - pb_time or pp_time <= 0
 				throw 'an MPEG-4 B-VOP out of order';
 			;;
+			# (direct prediction from fields: their times in the first B-VOP's distances, as ffmpeg has them)
+			if t_frame is 0
+				t_frame is pb_time;
+			;;
+			if t_frame is 0
+				t_frame is 1;
+			;;
+			i64 base: (RoundDiv: last_non_b - pp_time t_frame);
+			pp_field is (((RoundDiv: last_non_b t_frame) - base) * 2) as int;
+			pb_field is (((RoundDiv: time_ t_frame) - base) * 2) as int;
+			if pp_field <= pb_field or pb_field <= 1
+				pb_field is 2;
+				pp_field is 4;
+				if interlaced
+					throw 'an MPEG-4 B-VOP out of order';
+				;;
+			;;
 		;;
 		no_rnd is false;
 		if type is 2 or (type is 4 and sprite is 2)
@@ -779,6 +812,10 @@ struct.MdMpeg4
 		int thr: 99 13 15 17 19 21 23 0;
 		dc_thr is thr:(Get: 3);
 		alternate is false;
+		if interlaced
+			top_first is ((Get: 1) is 1);
+			alternate is ((Get: 1) is 1);
+		;;
 		if type is 4
 			if sprite is not 2
 				throw 'an MPEG-4 S-VOP without global motion';
@@ -882,6 +919,9 @@ struct.MdMpeg4
 			ptr<u8> k: kind_next;
 			kind_next is kind_cur;
 			kind_cur is k;
+			ptr<i16> f: il_next;
+			il_next is il_cur;
+			il_cur is f;
 			if low_delay and not saw_b
 				call Queue: cur;
 			;;
@@ -1555,13 +1595,24 @@ struct.MdMpeg4
 		if dquant
 			call Dquant;
 		;;
+		dct_field is false;
+		if interlaced
+			dct_field is ((Get: 1) is 1);
+		;;
 		intra_of:mb_i is 1;
 		q_of:mb_i is qscale as u8;
 		int ys_: mb_w * 16;
-		call IntraBlock: 0 ((cbp & 32) is not 0) dst_y ys_;
-		call IntraBlock: 1 ((cbp & 16) is not 0) dst_y + 8 ys_;
-		call IntraBlock: 2 ((cbp & 8) is not 0) dst_y + ys_ * 8 ys_;
-		call IntraBlock: 3 ((cbp & 4) is not 0) dst_y + ys_ * 8 + 8 ys_;
+		# (a field DCT's blocks: the top field's rows in 0 and 1, the bottom's in 2 and 3)
+		int step: ys_;
+		int below_: ys_ * 8;
+		if dct_field
+			step is ys_ * 2;
+			below_ is ys_;
+		;;
+		call IntraBlock: 0 ((cbp & 32) is not 0) dst_y step;
+		call IntraBlock: 1 ((cbp & 16) is not 0) dst_y + 8 step;
+		call IntraBlock: 2 ((cbp & 8) is not 0) dst_y + below_ step;
+		call IntraBlock: 3 ((cbp & 4) is not 0) dst_y + below_ + 8 step;
 		call IntraBlock: 4 ((cbp & 2) is not 0) dst_u ys_ / 2;
 		call IntraBlock: 5 ((cbp & 1) is not 0) dst_v ys_ / 2;
 	[end]
@@ -1936,7 +1987,40 @@ struct.MdMpeg4
 		if kind is 1
 			call Dquant;
 		;;
+		dct_field is false;
+		if interlaced and cbp is not 0
+			dct_field is ((Get: 1) is 1);
+		;;
 		ptr<i16> mvs: mv_cur + mb_i * 16;
+		if not gmc and kind is not 2 and interlaced
+			if (Get: 1) is 1
+				# (two fields', each from the reference's field it says, its vector's down half its field's)
+				ptr<i16> il: il_cur + mb_i * 12;
+				il:4 is (Get: 1) as i16;
+				il:5 is (Get: 1) as i16;
+				call Predict: 0;
+				int px: mv:0;
+				int py: mv:1;
+				while int k: 0; k < 2; k++;
+					il:(k * 2) is (Vector: px f_code) as i16;
+					il:(k * 2 + 1) is (Vector: py / 2 f_code) as i16;
+				;;
+				# (the vector the neighbours' predictions take: the two's mean, across rounded as H.263 does)
+				int sx: il:0 + il:2;
+				int sy: il:1 + il:3;
+				sx is (sx >> 1) | (sx & 1);
+				while int k: 0; k < 4; k++;
+					mvs:(k * 2) is sx as i16;
+					mvs:(k * 2 + 1) is sy as i16;
+				;;
+				kind_cur:mb_i is 5;
+				ptr<MdMpeg4Pic> f: (Pic: new_);
+				call Field: f 0 il:4 il:0 il:1 false;
+				call Field: f 1 il:5 il:2 il:3 false;
+				call Residue: cbp;
+				return;
+			;;
+		;;
 		if gmc
 			int ax: (Amv: 0);
 			int ay: (Amv: 1);
@@ -2081,17 +2165,23 @@ struct.MdMpeg4
 	[Residue: int cbp: 0;]
 		if cbp is 0 return;
 		int ys_: mb_w * 16;
+		int step: ys_;
+		int below_: ys_ * 8;
+		if dct_field
+			step is ys_ * 2;
+			below_ is ys_;
+		;;
 		if (cbp & 32) is not 0
-			call InterBlock: dst_y ys_;
+			call InterBlock: dst_y step;
 		;;
 		if (cbp & 16) is not 0
-			call InterBlock: dst_y + 8 ys_;
+			call InterBlock: dst_y + 8 step;
 		;;
 		if (cbp & 8) is not 0
-			call InterBlock: dst_y + ys_ * 8 ys_;
+			call InterBlock: dst_y + below_ step;
 		;;
 		if (cbp & 4) is not 0
-			call InterBlock: dst_y + ys_ * 8 + 8 ys_;
+			call InterBlock: dst_y + below_ + 8 step;
 		;;
 		if (cbp & 2) is not 0
 			call InterBlock: dst_u ys_ / 2;
@@ -2136,12 +2226,13 @@ struct.MdMpeg4
 
 	[MbB]
 		if mb_x is 0
-			while int k: 0; k < 4; k++;
+			while int k: 0; k < 8; k++;
 				last_mv:k is 0;
 			;;
 		;;
 		ptr<MdMpeg4Pic> past: (Pic: old);
 		ptr<MdMpeg4Pic> next_: (Pic: new_);
+		dct_field is false;
 		if kind_next:mb_i is 3
 			# (skipped in the picture after, so here: from the one before, as it is)
 			call One: 0 0 past false;
@@ -2178,6 +2269,24 @@ struct.MdMpeg4
 				call SetQ: qscale + (Get: 1) * 4 - 2;
 			;;
 		;;
+		bln fields: false;
+		int sel[4];                 # [forward, backward][top, bottom]: which field each is from
+		if interlaced
+			if cbp is not 0
+				dct_field is ((Get: 1) is 1);
+			;;
+			if ways is not 4 and (Get: 1) is 1
+				fields is true;
+				if (ways & 1) is not 0
+					sel:0 is (Get: 1);
+					sel:1 is (Get: 1);
+				;;
+				if (ways & 2) is not 0
+					sel:2 is (Get: 1);
+					sel:3 is (Get: 1);
+				;;
+			;;
+		;;
 		if ways is 4
 			int dx: (Vector: 0 1);
 			int dy: (Vector: 0 1);
@@ -2185,23 +2294,53 @@ struct.MdMpeg4
 			call Residue: cbp;
 			return;
 		;;
-		if (ways & 1) is not 0
-			int x: (Vector: last_mv:0 f_code);
-			int y: (Vector: last_mv:1 f_code);
-			last_mv:0 is x;
-			last_mv:1 is y;
+		int vf[8];                  # [forward, backward][top, bottom][across, down]
+		while int d: 0; d < 2; d++;
+			if (ways & (1 << d)) is not 0
+				int code: f_code;
+				if d is 1
+					code is b_code;
+				;;
+				if fields
+					while int k: 0; k < 2; k++;
+						int at_: d * 4 + k * 2;
+						int x: (Vector: last_mv:at_ code);
+						int y: (Vector: last_mv:(at_ + 1) / 2 code);
+						vf:at_ is x;
+						vf:(at_ + 1) is y;
+						last_mv:at_ is x;
+						last_mv:(at_ + 1) is y * 2;
+					;;
+				;;
+				else
+					int x: (Vector: last_mv:(d * 4) code);
+					int y: (Vector: last_mv:(d * 4 + 1) code);
+					vf:(d * 4) is x;
+					vf:(d * 4 + 1) is y;
+					last_mv:(d * 4) is x;
+					last_mv:(d * 4 + 1) is y;
+					last_mv:(d * 4 + 2) is x;
+					last_mv:(d * 4 + 3) is y;
+				;;
+			;;
 		;;
-		if (ways & 2) is not 0
-			int x: (Vector: last_mv:2 b_code);
-			int y: (Vector: last_mv:3 b_code);
-			last_mv:2 is x;
-			last_mv:3 is y;
+		if fields
+			if (ways & 1) is not 0
+				call Field: past 0 sel:0 vf:0 vf:1 false;
+				call Field: past 1 sel:1 vf:2 vf:3 false;
+			;;
+			if (ways & 2) is not 0
+				call Field: next_ 0 sel:2 vf:4 vf:5 (ways is 3);
+				call Field: next_ 1 sel:3 vf:6 vf:7 (ways is 3);
+			;;
 		;;
-		if (ways & 1) is not 0
-			call One: last_mv:0 last_mv:1 past false;
-		;;
-		if (ways & 2) is not 0
-			call One: last_mv:2 last_mv:3 next_ (ways is 3);
+		else
+			if (ways & 1) is not 0
+				call One: vf:0 vf:1 past false;
+			;;
+			if (ways & 2) is not 0
+				call One: vf:4 vf:5 next_ (ways is 3);
+			;;
 		;;
 		call Residue: cbp;
 	[end]
@@ -2209,6 +2348,49 @@ struct.MdMpeg4
 	# direct prediction: each block's vectors the next picture's at its place, scaled by the times
 	# between, and the difference (dx, dy) added
 	[Direct: int dx: 0; int dy: 0;]
+		if kind_next:mb_i is 5
+			# (the next picture's macroblock is two fields': each field's vector scaled by the fields' times,
+			# from the field it was predicted from, and backward from the same field)
+			ptr<i16> il: il_next + mb_i * 12;
+			int fv[8];
+			while int i: 0; i < 2; i++;
+				int fs: il:(4 + i);
+				int tpp: 0;
+				int tpb: 0;
+				if top_first
+					tpp is pp_field - fs + i;
+					tpb is pb_field - fs + i;
+				;;
+				else
+					tpp is pp_field + fs - i;
+					tpb is pb_field + fs - i;
+				;;
+				if tpp is 0
+					throw 'damaged MPEG-4 data (direct prediction from fields)';
+				;;
+				int px: il:(i * 2);
+				int py: il:(i * 2 + 1);
+				int fx: px * tpb / tpp + dx;
+				int fy: py * tpb / tpp + dy;
+				int bx: fx - px;
+				int by: fy - py;
+				if dx is 0
+					bx is px * (tpb - tpp) / tpp;
+				;;
+				if dy is 0
+					by is py * (tpb - tpp) / tpp;
+				;;
+				fv:(i * 2) is fx;
+				fv:(i * 2 + 1) is fy;
+				fv:(4 + i * 2) is bx;
+				fv:(4 + i * 2 + 1) is by;
+			;;
+			call Field: (Pic: old) 0 il:4 fv:0 fv:1 false;
+			call Field: (Pic: old) 1 il:5 fv:2 fv:3 false;
+			call Field: (Pic: new_) 0 0 fv:4 fv:5 true;
+			call Field: (Pic: new_) 1 1 fv:6 fv:7 true;
+			return;
+		;;
 		ptr<i16> col: mv_next + mb_i * 16;
 		bln four: (kind_next:mb_i is 1);
 		int pp: pp_time as int;
@@ -2366,6 +2548,84 @@ struct.MdMpeg4
 	[RoundChroma: int v: 0; : int]
 		int t: 0 0 0 1 1 1 1 1 1 1 1 1 1 1 2 2;
 	[end: t:(v & 15) + ((v >> 3) & ~1)]
+
+	# field `to` of the macroblock (its rows 0, 2, ... or 1, 3, ...) from field `from` of f, by a vector in
+	# that field's samples (halves or quarters), as ffmpeg's mpeg_motion_field and qpel_motion do it
+	[Field: ptr<MdMpeg4Pic> f: 0; int to_: 0; int from: 0; int vx: 0; int vy: 0; bln mix_: false;]
+		int ys_: f.ys;
+		int s2: ys_ * 2;
+		int rnd: 0;
+		if no_rnd
+			rnd is 1;
+		;;
+		ptr<u8> oy: dst_y + to_ * ys_;
+		int cx: 0;
+		int cy: 0;
+		int x: 0;
+		int y: 0;
+		if qpel
+			x is mb_x * 16 + (vx >> 2);
+			y is mb_y * 8 + (vy >> 2);
+			ptr<u8> s: (FieldArea: f.y ys_ edge_w edge_h x y from 17 9);
+			call Qpel: oy s2 s area_s 1000000 1000000 0 0 vx & 3 vy & 3 8 rnd mix_;
+			ptr<u8> s8: (FieldArea: f.y ys_ edge_w edge_h x + 8 y from 17 9);
+			call Qpel: oy + 8 s2 s8 area_s 1000000 1000000 0 0 vx & 3 vy & 3 8 rnd mix_;
+			cx is vx / 2;
+			cy is vy >> 1;
+		;;
+		else
+			x is mb_x * 16 + (vx >> 1);
+			y is mb_y * 8 + (vy >> 1);
+			ptr<u8> s: (FieldArea: f.y ys_ edge_w edge_h x y from 17 9);
+			call Hpel: oy s2 s area_s 1000000 1000000 0 0 vx & 1 vy & 1 16 8 rnd mix_;
+			cx is vx;
+			cy is vy;
+		;;
+		cx is (cx >> 1) | (cx & 1);
+		cy is (cy >> 1) | (cy & 1);
+		int us: f.uvs;
+		int ux: mb_x * 8 + (cx >> 1);
+		int uy: mb_y * 4 + (cy >> 1);
+		ptr<u8> su: (FieldArea: f.u us edge_w >> 1 edge_h >> 1 ux uy from 9 5);
+		call Hpel: dst_u + to_ * us us * 2 su area_s 1000000 1000000 0 0 cx & 1 cy & 1 8 4 rnd mix_;
+		ptr<u8> sv: (FieldArea: f.v us edge_w >> 1 edge_h >> 1 ux uy from 9 5);
+		call Hpel: dst_v + to_ * us us * 2 sv area_s 1000000 1000000 0 0 cx & 1 cy & 1 8 4 rnd mix_;
+	[end]
+
+	# aw by ah samples of field `from` of a plane (its rows from + 2 y, ...), from (x, y) in field rows,
+	# into edge: each sample's place kept to the frame's (as ffmpeg keeps a field's in its frame's edges)
+	[FieldArea: ptr<u8> p: 0; int ps: 0; int pw: 0; int ph: 0; int x: 0; int y: 0; int from: 0; int aw: 0; int ah: 0; : ptr<u8>]
+		ptr<u8> e: addr edge;
+		unsafe
+			while int r: 0; r < ah; r++;
+				int yy: y * 2 + from + r * 2;
+				if yy < 0
+					yy is 0;
+				;;
+				if yy >= ph
+					yy is ph - 1;
+				;;
+				ptr<u8> row: p + yy * ps;
+				ptr<u8> t: e + r * 32;
+				if x >= 0 and x + aw <= pw
+					call Mem.Copy: t row + x aw as u32;
+				;;
+				else
+					while int c: 0; c < aw; c++;
+						int xx: x + c;
+						if xx < 0
+							xx is 0;
+						;;
+						if xx >= pw
+							xx is pw - 1;
+						;;
+						t:c is row:xx;
+					;;
+				;;
+			;;
+		;;
+		area_s is 32;
+	[end: e]
 
 	# both colours' 8 by 8 from f by a vector in halves of a colour sample
 	[Chroma: ptr<MdMpeg4Pic> f: 0; int cx: 0; int cy: 0; int rnd: 0; bln mix_: false;]

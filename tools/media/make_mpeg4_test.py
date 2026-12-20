@@ -8,7 +8,7 @@ A second of flower.mp4, made small, by ffmpeg's own MPEG-4 encoder and by libxvi
 MPEG-4 Part 2 a DivX or Xvid file has: I-, P- and B-VOPs, four vectors, quarter samples, MPEG's
 quantiser with its own matrices, global motion, resync markers, a size that isn't whole macroblocks,
 DivX's "packed" B-VOPs (two VOPs in an AVI chunk, then a place holder: made here from an unpacked
-stream, as DivX 5 wrote them), and a stream by itself. NAME.crcs is ffmpeg's decoding of each
+stream, as DivX 5 wrote them), interlacing, and a stream by itself. NAME.crcs is ffmpeg's decoding of each
 (outside evidence, never medialib's own answer), a line a picture: when it's shown (milliseconds,
 from the first), its size, and the CRC-32 of its Y, and of its U then V. ffmpeg is asked for its
 "simple" inverse DCT (-idct simple), the one medialib's is: the standard leaves decoders their own
@@ -19,7 +19,9 @@ import video_check as vc
 
 here = os.path.join(vc.repo, 'libs', 'media', 'tests', 'media', 'video')
 os.makedirs(here, exist_ok=True)
-REF = ['-idct', 'simple', '-flags:v', '+bitexact']
+# (and on one thread: ffmpeg's frame threads don't hand each other the field vectors an interlaced B-VOP's
+# direct prediction takes, so it decodes those differently on more than one, 2026-12-19, ffmpeg 8.1)
+REF = ['-threads', '1', '-idct', 'simple', '-flags:v', '+bitexact']
 
 
 def flower(seconds, size, *args):
@@ -44,8 +46,9 @@ FILES = [
     # Xvid's quarter samples and global motion
     ('xvid.gmc.avi', flower('1', '176:144', '-c:v', 'libxvid', '-q:v', '5', '-bf', '1', '-g', '12', '-gmc', '1',
                             '-flags', '+qpel', '-vtag', 'XVID')),
-    # kinds it refuses (their reasons are what's checked): interlaced, data partitioning
-    ('mpeg4.ilace.mkv', flower('0.2', '176:144', *LAVC, '-q:v', '5', '-flags', '+ildct+ilme', '-top', '1')),
+    # interlaced: field DCT, field prediction, B-VOPs' direct prediction from fields, quarter samples
+    ('mpeg4.ilace.mkv', flower('0.5', '176:144', *LAVC, '-q:v', '5', '-bf', '2', '-flags', '+ildct+ilme+qpel', '-top', '1')),
+    # a kind it refuses (its reason is what's checked): data partitioning
     ('mpeg4.dp.avi', flower('0.2', '176:144', *LAVC, '-q:v', '5', '-ps', '250', '-data_partitioning', '1')),
 ]
 # DivX's packed B-VOPs: made from this, by pack()
