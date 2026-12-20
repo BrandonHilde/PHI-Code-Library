@@ -41,8 +41,9 @@ def build():
     return os.path.join(d, 'out', 'mdvideo')
 
 
-def reference(path, args=()):
-    """ffmpeg's pictures: (microseconds from the first shown of the file's streams, w, h, crc Y, crc UV)"""
+def reference(path, args=(), stream='0:v:0'):
+    """ffmpeg's pictures: (microseconds from the first shown of the file's streams, w, h, crc Y, crc UV), of the
+    video stream named (a moving AVIF's sequence is 0:v:1: ffmpeg reads its still picture as the first)"""
     pix = subprocess.run(['ffprobe', '-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=pix_fmt', '-of',
                           'csv=p=0', path], capture_output=True, text=True).stdout.split('\n')[0].strip(',')
     deep = re.search(r'(9|10|12|14|16)(le|be)$', pix)
@@ -50,7 +51,7 @@ def reference(path, args=()):
     if pix.startswith('gray'):
         fmt = 'gray10le' if deep else 'gray'
     raw = os.path.join(tmp, 'ref.yuv')
-    r = subprocess.run(['ffmpeg', '-v', 'info', '-nostdin', '-y', *args, '-i', path, '-map', '0:v:0', '-noautoscale', '-fps_mode',
+    r = subprocess.run(['ffmpeg', '-v', 'info', '-nostdin', '-y', *args, '-i', path, '-map', stream, '-noautoscale', '-fps_mode',
                         'passthrough', '-vf', 'showinfo', '-pix_fmt', fmt, '-f', 'rawvideo', raw], capture_output=True, text=True)
     if r.returncode:
         return None
@@ -82,7 +83,7 @@ def closeness(prog, path, n):
     import numpy as np
     ours_, ref = os.path.join(tmp, 'our.yuv'), os.path.join(tmp, 'near.yuv')
     subprocess.run([prog, path, '0', 'all', ours_], capture_output=True)
-    subprocess.run(['ffmpeg', '-v', 'error', '-nostdin', '-y', '-idct', 'faani', '-i', path, '-map', '0:v:0', '-noautoscale', '-fps_mode',
+    subprocess.run(['ffmpeg', '-v', 'error', '-nostdin', '-y', '-idct', 'faani', '-i', path, '-map', stream, '-noautoscale', '-fps_mode',
                     'passthrough', '-vf', 'extractplanes=y', '-pix_fmt', 'gray', '-f', 'rawvideo', ref], capture_output=True)
     a, b = np.fromfile(ours_, np.uint8), np.fromfile(ref, np.uint8)
     size = len(b) // n

@@ -43,7 +43,8 @@ struct.ImgAnimation
 	u32 delay;              # how long the file says to show it, in milliseconds (browsers show 10 or less as 100)
 	u32 index;              # which frame it is, from 0
 	ptr<ImgGif> gif;        # what's reading it: a GIF's, or
-	ptr<ImgFrames> frames;  # an animated PNG's or WebP's; both 0 for a still image
+	ptr<ImgFrames> frames;  # an animated PNG's or WebP's, or
+	ptr<u8> outside;        # a moving AVIF's or HEIC's (the program's reader: Img.avif_open); all 0 for a still image
 }
 
 # Reading pictures on more than one thread: each thread has an ImgReader of its own, whose
@@ -136,6 +137,15 @@ phi.Img:Library
 	# and wants them says so, with Img.avif is addr MdAvif.ForImg. It's given the bytes, their length, the most pixels
 	# a picture may have, and where its width and height go; it gives the pixels, on the heap, or 0.
 	method<ptr<u8> u32 u32 ptr<int>: ptr<u32>> avif: 0;
+	# A moving AVIF or HEIC (an image sequence) moves, as an animation, if the program gives these
+	# too: Img.avif_open is addr MdAvif.ImgOpen, avif_next is addr MdAvif.ImgNext, avif_close is
+	# addr MdAvif.ImgClose. avif_open is given the bytes, their length, the most pixels and where
+	# the width and height go, and gives its reader (0: it doesn't move, or can't be read: the still
+	# picture is shown); avif_next draws the next picture into the pixels given and says how long
+	# it's shown, 1 if there was one, 0 at the end, -1 if it broke; avif_close lets it go.
+	method<ptr<u8> u32 u32 ptr<int>: ptr<u8>> avif_open: 0;
+	method<ptr<u8> ptr<u32> ptr<int>: int> avif_next: 0;
+	method<ptr<u8>> avif_close: 0;
 	# SVG's are drawn by svglib, in the same way: Img.svg is addr Svg.ForImg.
 	method<ptr<u8> u32 u32 ptr<int>: ptr<u32>> svg: 0;
 
@@ -688,11 +698,18 @@ phi.Img:Library
 	[end: got]
 
 	[OpenAnimationFor: ptr<u8> data: 0; u32 length: 0; ptr<ImgReader> r: 0; : ptr<ImgAnimation>]
-		if (Format: data length) is GIF
+		int format: (Format: data length);
+		if format is GIF
 			return (OpenGifAnimationFor: data length r);
 		;;
+		if (format is AVIF or format is HEIC) and avif_open is not 0 and avif_next is not 0 and avif_close is not 0
+			ptr<ImgAnimation> seq: (OpenOutsideFor: data length r);
+			if seq is not 0
+				return seq;
+			;;
+		;;
 		int kind: (Animated: data length);
-		if kind is not UNKNOWN
+		if kind is PNG or kind is WEBP
 			ptr<ImgAnimation> moving: (OpenFramesFor: data length (kind is WEBP) r);
 			if moving is not 0
 				return moving;
@@ -714,13 +731,56 @@ phi.Img:Library
 		a.h is a.frame.h;
 	[end: a]
 
+	# a moving AVIF or HEIC, by the program's reader (avif_open): 0 if it doesn't move or can't be
+	# read, for its still picture to be shown
+	[OpenOutsideFor: ptr<u8> data: 0; u32 length: 0; ptr<ImgReader> r: 0; : ptr<ImgAnimation>]
+		int info[2];
+		u32 most: max_pixels;
+		if most is 0
+			most is DEFAULT_MAX_PIXELS;
+		;;
+		ptr<u8> reader: (avif_open: data length most addr info);
+		if reader is 0 return 0;
+		ptr<ImgAnimation> a: new ImgAnimation;
+		if a is 0
+			call avif_close: reader;
+			return 0;
+		;;
+		a.frame is 0;
+		if call a.frame is New: info:0 as u32 info:1 as u32 throws err
+			a.frame is 0;
+		;;
+		int delay: 0;
+		if a.frame is 0 or (avif_next: reader a.frame.pixels addr delay) <= 0
+			if a.frame is not 0
+				call Free: a.frame;
+			;;
+			call avif_close: reader;
+			free a;
+			return 0;
+		;;
+		a.outside is reader;
+		a.w is info:0;
+		a.h is info:1;
+		a.delay is delay as u32;
+		a.index is 0;
+		# (a sequence loops, as browsers show one)
+		a.loops is 0;
+		r.orientation is 1;
+	[end: a]
+
 	# Whether a file moves, from its bytes, without decoding it: GIF, PNG or WEBP for one with more
-	# than one frame (a GIF with a second image, a PNG with an acTL, a WebP whose VP8X says so),
-	# UNKNOWN for a still picture (or one too damaged to say).
+	# than one frame (a GIF with a second image, a PNG with an acTL, a WebP whose VP8X says so), AVIF
+	# or HEIC for an image sequence (its brand, and a moov box: what moves is read by the program's
+	# reader, avif_open, if it gives one), UNKNOWN for a still picture (or one too damaged to say).
 	[Animated: ptr<u8> data: 0; u32 length: 0; : int]
 		int kind: (Format: data length);
 		if kind is GIF
 			if (GifImages: data length) > 1 return GIF;
+			return UNKNOWN;
+		;;
+		if kind is AVIF or kind is HEIC
+			if (Sequence: data length) return kind;
 			return UNKNOWN;
 		;;
 		if kind is WEBP and length >= 30 and data:12 is 'V' and data:13 is 'P' and data:14 is '8' and data:15 is 'X' and (data:20 & 2) is not 0
@@ -739,6 +799,36 @@ phi.Img:Library
 			p++ 12 + size;
 		;;
 	[end: UNKNOWN]
+
+	# whether an ISO file (an AVIF's or a HEIC's) is an image sequence: a brand avis, msf1 or hevs,
+	# and a moov box among its top-level boxes
+	[Sequence: ptr<u8> data: 0; u32 length: 0; : bln]
+		if length < 16 return false;
+		u32 size: ((data:0 as u32) << 24) | ((data:1 as u32) << 16) | ((data:2 as u32) << 8) | data:3;
+		if size < 16 or size > length return false;
+		bln brand: false;
+		while u32 p: 8; p + 4 <= size; p++ 4;
+			if data:p is 'a' and data:(p + 1) is 'v' and data:(p + 2) is 'i' and data:(p + 3) is 's'
+				brand is true;
+			;;
+			if data:p is 'm' and data:(p + 1) is 's' and data:(p + 2) is 'f' and data:(p + 3) is '1'
+				brand is true;
+			;;
+			if data:p is 'h' and data:(p + 1) is 'e' and data:(p + 2) is 'v' and data:(p + 3) is 's'
+				brand is true;
+			;;
+		;;
+		if not brand return false;
+		u32 at_: size;
+		int boxes: 0;
+		while length - at_ >= 8 and boxes < 64
+			if data:(at_ + 4) is 'm' and data:(at_ + 5) is 'o' and data:(at_ + 6) is 'o' and data:(at_ + 7) is 'v' return true;
+			u32 b: ((data:at_ as u32) << 24) | ((data:(at_ + 1) as u32) << 16) | ((data:(at_ + 2) as u32) << 8) | data:(at_ + 3);
+			if b < 8 or b > length - at_ return false;
+			at_++ b;
+			boxes++;
+		;;
+	[end: false]
 
 	# how many images a GIF has, up to two: its blocks walked (descriptors, colour tables and
 	# sub-blocks passed over), not decoded
@@ -874,6 +964,17 @@ phi.Img:Library
 
 	[NextFrameFor: ptr<ImgAnimation> a: 0; ptr<ImgReader> r: 0; : bln]
 		r.error is '';
+		if a is not 0 and a.outside is not 0
+			int delay: 0;
+			int got: (avif_next: a.outside a.frame.pixels addr delay);
+			if got < 0
+				r.error is 'a moving picture that can't be read on';
+			;;
+			if got <= 0 return false;
+			a.delay is delay as u32;
+			a.index++;
+			return true;
+		;;
 		if a is not 0 and a.frames is not 0
 			ptr<ImgFrames> f: a.frames;
 			if call f.Next throws err
@@ -917,6 +1018,9 @@ phi.Img:Library
 			call DoneFrames: a.frames;
 		;;
 		else
+			if a.outside is not 0 and avif_close is not 0
+				call avif_close: a.outside;
+			;;
 			call Free: a.frame;
 		;;
 		free a;

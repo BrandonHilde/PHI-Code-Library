@@ -26,6 +26,9 @@ FILES = [
     ('h264.avi', flower('0.5', '128:72', *X264, '-c:a', 'libmp3lame', '-b:a', '64k')),
     ('h264.mov', flower('0.5', '128:72', *X264, '-c:a', 'pcm_alaw', '-ar', '16000', '-ac', '1')),
     ('h264.mkv', flower('0.5', '128:72', *X264, '-c:a', 'aac', '-b:a', '64k')),
+    # a moving AVIF (an image sequence: ftyp avis, its pictures a track whose handler is pict)
+    ('moving.avif', ['-f', 'lavfi', '-i', 'testsrc2=size=96x64:rate=5:duration=1.2', '-c:v', 'libaom-av1', '-cpu-used', '8',
+                     '-pix_fmt', 'yuv420p', '-f', 'avif']),
 ]
 # (compared with ffmpeg's pictures themselves, NAME.yuv: see video_check.py's closeness)
 M2 = ['-c:v', 'mpeg2video', '-q:v', '5', '-g', '6', '-bf', '2']
@@ -75,7 +78,7 @@ def main():
             continue
         path = os.path.join(here, name)
         vc.ff(*args, *EXACT, path)
-        ref = vc.reference(path)
+        ref = vc.reference(path, stream='0:v:1' if name.endswith('.avif') else '0:v:0')
         if (name, args) in NEAR:
             vc.ff('-idct', 'faani', '-i', path, '-map', '0:v:0', '-fps_mode', 'passthrough', '-pix_fmt', 'yuv420p', '-f', 'rawvideo', path + '.yuv')
         with open(path + '.crcs', 'w', newline='\n') as f:

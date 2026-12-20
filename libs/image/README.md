@@ -41,7 +41,7 @@ structs `ImgSimple` and `ImgFrames`) is how it works, and may change.
 | `ImgAnimation` | A struct: `w`, `h` (`int`, the frames' size), `loops` (`int`: how many more times to show it after the first; 0 forever; -1 when the file doesn't say, so once), `frame` (a `ptr<ImgImage>`, the frame now, which the animation owns and draws each frame over), `delay` (`u32`, how long the file says to show the frame, in ms) and `index` (`u32`, which frame it is, from 0) |
 | `Img.OpenAnimation: data length` → | A `ptr<ImgAnimation>` with its first frame drawn, or 0 with the reason in `Img.error`. Any format opens: a still image is an animation of one frame. `data` must stay as it is until `CloseAnimation` |
 | `Img.OpenGifAnimation: data length` → | The same, as a GIF whatever its first bytes say |
-| `Img.Animated: data length` → | Whether a file moves, from its bytes, without decoding it: `Img.GIF` for a GIF with more than one image, `Img.PNG` for an animated PNG (an `acTL`), `Img.WEBP` for an animated WebP; `Img.UNKNOWN` for a still picture. A program that shows still pictures with `Img.Decode` can keep `OpenAnimation`'s frames (and the file's bytes, which it reads from) for the ones that move |
+| `Img.Animated: data length` → | Whether a file moves, from its bytes, without decoding it: `Img.GIF` for a GIF with more than one image, `Img.PNG` for an animated PNG (an `acTL`), `Img.WEBP` for an animated WebP, `Img.AVIF` or `Img.HEIC` for an image sequence (see AVIF and HEIC); `Img.UNKNOWN` for a still picture. A program that shows still pictures with `Img.Decode` can keep `OpenAnimation`'s frames (and the file's bytes, which it reads from) for the ones that move |
 | `Img.NextFrame: animation` → | Draws the next frame into `animation.frame`: true, or false when there are no more (`Img.error` says why if damage ends it, and is `''` at its end) |
 | `Img.CloseAnimation: animation` | Gives back an animation's memory, its frame too (0 does nothing) |
 | `Img.Format: data length` → | Which format the bytes are in, from their first few: `Img.BMP`, `Img.PNG`, `Img.JPEG`, `Img.GIF`, `Img.WEBP`, `Img.PNM`, `Img.QOI`, `Img.TGA`, `Img.ICO`, `Img.TIFF`, `Img.AVIF`, `Img.HEIC`, `Img.SVG` (these if the program gives what reads them: `Img.avif`, `Img.svg`), or `Img.UNKNOWN` |
@@ -280,7 +280,18 @@ imagelib. So imagelib knows one when it sees it (`Img.AVIF`, `Img.HEIC`), and re
 use imagelib;
 use medialib;
 Img.avif is addr MdAvif.ForImg;
+# and AVIFs and HEICs that move (image sequences), a picture at a time, as Img.OpenAnimation's
+Img.avif_open is addr MdAvif.ImgOpen;
+Img.avif_next is addr MdAvif.ImgNext;
+Img.avif_close is addr MdAvif.ImgClose;
 ```
+
+An image sequence (a brand `avis`, `msf1` or `hevs`, and a `moov` box: its pictures are a track,
+as a video's) moves through `Img.OpenAnimation` and `NextFrame` when the program gives the three
+hooks: `Img.Animated` says `Img.AVIF` or `Img.HEIC` for one, each picture is shown until the next
+one's time, and it loops, as browsers show them. A sequence's alpha (a track of its own) isn't
+read: it moves without it. Without the hooks, or if its track can't be read, its still picture
+shows.
 
 ## TIFF
 

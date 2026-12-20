@@ -8,13 +8,31 @@
 #
 # The file's a list of items: the primary one is the picture, or a grid of tiles (as an iPhone's photographs are); another may be its
 # alpha; and properties say its size, what its colours mean, and how it's turned. A moving AVIF
-# or HEIC shows its still picture. Any bit depth and chroma the decoders have; pictures of more than 8 bits are rounded to it.
+# or HEIC (an image sequence: a track of pictures in a moov, as a video's) is read a picture at a
+# time by OpenMoving and NextMoving (imagelib's animations, with Img.avif_open, avif_next and
+# avif_close); Decode gives its still picture. Any bit depth and chroma the decoders have; pictures of more than 8 bits are rounded to it.
 # Colours are as the file's numbers (nclx, or the stream's) have them; an ICC profile isn't applied, and
 # HDR's (PQ, HLG) is shown as it is.
 
 use memory.mem;
 use medialib.av1;
 use medialib.hevc;
+use medialib.media;
+use medialib.video;
+
+# A moving AVIF or HEIC being read (MdAvif.OpenMoving): its track of pictures, as a video's
+struct.MdAvifMoving
+{
+	ptr<MdMedia> m;
+	ptr<MdVideo> v;
+	u32 next;                   # the next packet to decode
+	int w;
+	int h;
+	u32 delay;                  # how long the picture last given is shown, in milliseconds
+	u32 shown;                  # how many have been given
+	bln flushed;
+	str error: [120];
+}
 
 # an item, as the file describes it
 struct.MdAvifItem
@@ -1364,5 +1382,143 @@ phi.MdAvif:Library
 				px:(y * w + w - 1 - x) is t;
 			;;
 		;;
+	[end]
+
+	# ---------------------------------------------------------------- moving pictures
+
+	# Whether the bytes are a moving AVIF or HEIC: an image sequence's brand (avis, msf1, hevs) and
+	# a moov box among its top-level boxes.
+	[Moves: ptr<u8> data: 0; u32 length: 0; : bln]
+		if length < 16 or not (Tag: data + 4 'ftyp') return false;
+		u32 size: ((data:0 as u32) << 24) | ((data:1 as u32) << 16) | ((data:2 as u32) << 8) | data:3;
+		if size < 16 or size > length return false;
+		bln sequence: false;
+		while u32 p: 8; p + 4 <= size; p++ 4;
+			if (Tag: data + p 'avis') or (Tag: data + p 'msf1') or (Tag: data + p 'hevs')
+				sequence is true;
+			;;
+		;;
+		if not sequence return false;
+		u32 at_: size;
+		int boxes: 0;
+		while at_ + 8 <= length and boxes < 64
+			if (Tag: data + at_ + 4 'moov') return true;
+			u32 b: ((data:at_ as u32) << 24) | ((data:(at_ + 1) as u32) << 16) | ((data:(at_ + 2) as u32) << 8) | data:(at_ + 3);
+			if b < 8 or b > length - at_ return false;
+			at_++ b;
+			boxes++;
+		;;
+	[end: false]
+
+	# A moving AVIF or HEIC opened: its first picture comes from NextMoving. 0 if it isn't one, or
+	# its track can't be read (the still picture may be: Decode). Its pictures are w by h, at most
+	# most pixels. The bytes must stay until CloseMoving.
+	[OpenMoving: ptr<u8> data: 0; u32 length: 0; u32 most: 0x4000000; : ptr<MdAvifMoving>]
+		if not (Moves: data length) return 0;
+		ptr<MdMedia> m: 0;
+		locked decoding
+			m is (MdMedia.Open: data length);
+		;;
+		if m is 0 or not m.has_video or m.vcount is 0
+			if m is not 0
+				call MdMedia.Close: m;
+			;;
+			return 0;
+		;;
+		if m.width < 1 or m.height < 1 or (m.width as u64) * (m.height as u64) > most as u64
+			call MdMedia.Close: m;
+			return 0;
+		;;
+		ptr<MdVideo> v: (MdVideo.Open: m);
+		if v is 0
+			call MdMedia.Close: m;
+			return 0;
+		;;
+		ptr<MdAvifMoving> mv: new MdAvifMoving;
+		if mv is 0
+			call MdVideo.Free: v;
+			call MdMedia.Close: m;
+			return 0;
+		;;
+		call Mem.Fill: mv as ptr<u8> 0 sizeof MdAvifMoving;
+		mv.m is m;
+		mv.v is v;
+		mv.w is m.width;
+		mv.h is m.height;
+		mv.error is '';
+	[end: mv]
+
+	# The next picture into px (mv.w by mv.h, 0xAARRGGBB, opaque), and how long it's shown in
+	# mv.delay: 1 if there was one, 0 at the end, -1 if it couldn't be read (mv.error says why). A
+	# picture of another size than the first ends it.
+	[NextMoving: ptr<MdAvifMoving> mv: 0; ptr<u32> px: 0; : int]
+		if mv is 0 return -1;
+		ptr<MdMedia> m: mv.m;
+		ptr<MdVideo> v: mv.v;
+		while not (v.Peek)
+			if mv.next >= m.vcount
+				if mv.flushed return 0;
+				call v.Flush;
+				mv.flushed is true;
+				continue;
+			;;
+			ptr<MdPacket> p: m.vpackets + mv.next * sizeof MdPacket;
+			mv.next++;
+			if (v.Decode: p) < 0
+				mv.error is v.error;
+				return -1;
+			;;
+		;;
+		call v.Take;
+		if v.w is not mv.w or v.h is not mv.h
+			mv.error is 'a picture of another size than the first';
+			return -1;
+		;;
+		call v.ToArgb: px;
+		# (shown until the next one's time: from the packets' times, as no picture is put off; the
+		# last as long as the one before it, or until the track's end)
+		u32 k: mv.shown;
+		i64 now: v.us;
+		i64 then: -1;
+		if k + 1 < m.vcount
+			ptr<MdPacket> after: m.vpackets + (k + 1) * sizeof MdPacket;
+			then is after.us;
+		;;
+		elif m.duration_us > now
+			then is m.duration_us;
+		;;
+		if then > now
+			mv.delay is ((then - now + 500) / 1000) as u32;
+		;;
+		if mv.delay is 0
+			mv.delay is 100;
+		;;
+		mv.shown++;
+	[end: 1]
+
+	[CloseMoving: ptr<MdAvifMoving> mv: 0;]
+		if mv is 0 return;
+		call MdVideo.Free: mv.v;
+		call MdMedia.Close: mv.m;
+		free mv;
+	[end]
+
+	# for imagelib's Img.avif_open, avif_next and avif_close: the same, with what imagelib asks
+	# (info: the width, the height, then the first picture's delay, which avif_next gives)
+	[ImgOpen: ptr<u8> data: 0; u32 length: 0; u32 most: 0; ptr<int> info: 0; : ptr<u8>]
+		ptr<MdAvifMoving> mv: (OpenMoving: data length most);
+		if mv is 0 return 0;
+		info:0 is mv.w;
+		info:1 is mv.h;
+	[end: mv as ptr<u8>]
+
+	[ImgNext: ptr<u8> reader: 0; ptr<u32> px: 0; ptr<int> delay: 0; : int]
+		ptr<MdAvifMoving> mv: reader as ptr<MdAvifMoving>;
+		int got: (NextMoving: mv px);
+		delay:0 is mv.delay as int;
+	[end: got]
+
+	[ImgClose: ptr<u8> reader: 0;]
+		call CloseMoving: reader as ptr<MdAvifMoving>;
 	[end]
 }
