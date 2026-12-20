@@ -1,0 +1,80 @@
+# Temporal: temporal.js (temporaljs.phi holds it, with the time zones' data, made by
+# tools/web/make_temporal.py). It is JavaScript for the reason Intl is: it is mostly the standard's
+# algorithms on records, and what it needs of the engine is in the language (BigInt for its exact
+# nanoseconds).
+#
+# It is big, so a runtime starts without it, as with Intl: the global Temporal is an empty object marked
+# lazy, and the first look at any of its properties (JsObjs.Materialize) runs the script, which fills
+# that same object in. Date.prototype.toTemporalInstant starts as a native that loads the script, which
+# puts its own in its place, and then calls that.
+
+use js.builtins.temporaljs;
+
+phi.JsTemporal:Library
+{
+	bln loading: false;
+
+	[Init]
+		ptr<JsObj> g: JsRt.r.global;
+		ptr<JsObj> stub: (JsObjs.NewObject);
+		stub.flags is (stub.flags | JsObjs.F_LAZY | JsObjs.F_SPECIAL) as u16;
+		call JsObjs.DefineZ: g 'Temporal' (JsV.Obj: stub) JsObjs.WC;
+		call JsObjs.DefineZ: g '%temporalStub' (JsV.Obj: stub) JsObjs.WC;
+		ptr<JsNativeFn> f: (Js.DefineNative: JsRt.P.date 'toTemporalInstant' addr Forward 0);
+		f.data2 is (JsV.Obj: JsRt.P.date);
+	[end]
+
+	# whether o is this runtime's lazy Temporal (JsIntl.Materialized asks, for the lazy objects it isn't)
+	[IsStub: ptr<JsObj> o: 0;]
+		ptr<JsProp> p: (JsObjs.Find: JsRt.r.global (JsStrs.InternZ: '%temporalStub') as ptr<u8>);
+	[end: p is not 0 and (JsV.AsObj: p.value) is o]
+
+	# Date.prototype.toTemporalInstant before the script has run
+	[Forward: ptr<u64> args: 0; int argc: 0;]
+		ptr<JsNativeFn> self: (Js.CalleeOf: args);
+		call Load;
+		u64 fn: (JsObjs.GetV: self.data2 (JsObjs.KeyZ: self.name));
+		if not (JsV.IsObj: fn) or (JsV.AsObj: fn) is self as ptr<JsObj>
+			call JsErr.Type: 'Temporal could not be loaded';
+		;;
+		u64 this_val: args:(-1);
+		while int i: 0; i < argc; i++;
+			call Js.Push: args:i;
+		;;
+	[end: (Js.CallThrowing: fn this_val argc)]
+
+	# compiles and runs temporal.js, once per runtime: '%temporalStub' (the lazy Temporal) is there until it has
+	[Load]
+		if loading return;
+		ptr<JsObj> g: JsRt.r.global;
+		ptr<JsProp> p: (JsObjs.Find: g (JsStrs.InternZ: '%temporalStub') as ptr<u8>);
+		if p is 0 return;
+		ptr<JsObj> stub: (JsV.AsObj: p.value);
+		# (Object.freeze(Temporal) before anything was looked at: it's filled in, then frozen as asked)
+		u32 sealed: (stub.flags as u32) & JsObjs.F_NOEXT;
+		stub.flags is ((stub.flags as u32) & (0xFFFF - JsObjs.F_LAZY - JsObjs.F_SPECIAL - JsObjs.F_NOEXT)) as u16;
+		loading is true;
+		# this can happen in the middle of anything (a property lookup), so nothing collects meanwhile
+		JsGc.no_gc++;
+		bln failed_before: Js.failed;
+		u64 exception_before: Js.exception;
+		str js: (JsTemporalJs.Source);
+		JsCompile.internal is true;
+		u64 f: (Js.Eval: addr js:0 js.len as u32 'temporal');
+		JsCompile.internal is false;
+		if not Js.failed and (JsOps.IsCallable: f)
+			call Js.Push: (JsV.Obj: g);
+			call Js.Push: (JsV.Obj: JsRt.P.lazy_exports);
+			call Js.Call: f JsV.UNDEF 2;
+		;;
+		Js.failed is failed_before;
+		Js.exception is exception_before;
+		JsGc.no_gc--;
+		loading is false;
+		stub.flags is ((stub.flags as u32) | sealed) as u16;
+		p is (JsObjs.Find: g (JsStrs.InternZ: '%temporalStub') as ptr<u8>);
+		if p is not 0
+			call JsObjs.RemoveProp: g p;
+		;;
+	[end]
+}
