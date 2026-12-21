@@ -15,7 +15,7 @@ use memory.mem;
 phi.MdMp4:Library
 {
 	ptr<MdMedia> m: 0;
-	ptr<u8> d: 0;
+	ptr<u8> d: 0;               # the movie (moov) box being read, and its length: the places below are in it
 	u32 n: 0;
 	bln failed: false;
 
@@ -65,20 +65,37 @@ phi.MdMp4:Library
 
 	[Open: ptr<MdMedia> media: 0;]
 		m is media;
-		d is m.data;
-		n is m.length;
 		failed is false;
-		u32 pos: 0;
+		# the file's boxes, each where a 64-bit number says (its mdat can take gigabytes); the movie's read
+		# from its own bytes, its samples' places being the file's
+		usz pos: 0;
+		usz all: m.size;
 		bln moov: false;
-		while (Box: pos n)
-			u32 b: body_at;
-			u32 e: box_end;
-			if (Is: pos + 4 'moov')
-				moov is true;
-				call Movie: b e;
-				call Gapless: b e;
+		while pos + 8 <= all
+			ptr<u8> p: (MdMedia.Past: m.data pos);
+			u64 size: (MdMedia.U32BE: p) as u64;
+			u64 head: 8;
+			if size is 1
+				if pos + 16 > all
+					break;
+				;;
+				size is ((MdMedia.U32BE: p + 8) as u64 << 32) | (MdMedia.U32BE: p + 12) as u64;
+				head is 16;
 			;;
-			pos is e;
+			elif size is 0
+				size is (all - pos) as u64;
+			;;
+			if size < head or size > (all - pos) as u64
+				break;
+			;;
+			if (MdMedia.Is: p + 4 'moov') and size < 0xFFFFFFFF
+				moov is true;
+				d is p;
+				n is size as u32;
+				call Movie: head as u32 n;
+				call Gapless: head as u32 n;
+			;;
+			pos++ size as usz;
 		;;
 		if not moov
 			MdMedia.error is 'an MP4 file with no movie (moov) box';
@@ -701,11 +718,11 @@ phi.MdMp4:Library
 			else
 				off is (U32: stco_at + 8 + (chunk - 1) * 4) as u64;
 			;;
-			if off < n as u64
-				if size > n as u64 - off
-					size is n as u64 - off;
+			if off < m.size as u64
+				if size > m.size as u64 - off
+					size is m.size as u64 - off;
 				;;
-				call m.AddPcm: off as u32 size as u32;
+				call m.AddPcm: off as usz size;
 			;;
 			chunk++;
 		;;
@@ -802,12 +819,12 @@ phi.MdMp4:Library
 					# sound packets' times are; rounded up, so the time back in samples is the same)
 					us is ((pts + edit_start) * 1000000 + timescale as i64 - 1) / timescale as i64;
 				;;
-				if off + size as u64 <= n as u64
+				if off + size as u64 <= m.size as u64
 					if audio
-						call m.AddPacket: off as u32 size us flags;
+						call m.AddPacket: off as usz size us flags;
 					;;
 					else
-						call m.AddVideoPacket: off as u32 size us flags;
+						call m.AddVideoPacket: off as usz size us flags;
 					;;
 				;;
 				off++ size as u64;

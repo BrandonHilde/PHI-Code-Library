@@ -1,0 +1,82 @@
+# Opens a media file whole (MdMedia.Open), and in steps (OpenStart as far as 64 MB, then More: 37 MB a
+# step, and then an element a step), and says whether the three come to the same packets and lengths. For
+# working on a reader that's read in steps (Matroska's): build it beside a copy of medialib's source
+# (medialib.phi and medialib/), as a 64-bit Linux program, and run it on a file bigger than 64 MB:
+#   NASMENV=-O1 phi build steps_check.phi --target linux64 -o out
+#   out/steps_check FILE
+# The file's mapped, as a player would (mmap), so it can be of any size.
+use 'libc.so.6' as C;
+use medialib;
+use memory.mem;
+
+C.open: ptr<u8> path int flags: int;
+C.mmap: ptr<u8> place u64 size int protection int flags int fd i64 offset: ptr<u8>;
+C.close: int fd: int;
+
+phi.StepsCheck:Program
+{
+	ptr<u8> path: (OS.Arguments);
+	i64 size: (OS.FileSize: path);
+	int fd: (C.open: path 0);
+	ptr<u8> bytes: (C.mmap: 0 size as u64 3 0x4002 fd 0);
+	int closed: (C.close: fd);
+	ptr<MdMedia> a: (MdMedia.Open: bytes size as usz);
+	if a is 0
+		log 'whole: ' MdMedia.error '\n';
+		exit 1;
+	;;
+	int bad: 0;
+	int pass: 0;
+	while pass < 2
+		u64 step: 37 << 20;
+		if pass is 1
+			step is 1;
+		;;
+		ptr<MdMedia> b: (MdMedia.OpenStart: bytes size as usz (64 << 20) as usz);
+		if b is 0
+			log 'steps: ' MdMedia.error '\n';
+			exit 1;
+		;;
+		int steps: 0;
+		while (MdMedia.More: b (b.read_to as u64 + step) as usz)
+			steps++;
+		;;
+		log 'pass ' pass ': ' steps ' steps; video ' a.vcount ' / ' b.vcount ', sound ' a.packet_count ' / ' b.packet_count '\n';
+		if a.vcount is not b.vcount or a.packet_count is not b.packet_count
+			bad++;
+		;;
+		while u32 k: 0; k < a.vcount and k < b.vcount; k++;
+			ptr<MdPacket> p: a.vpackets + k * sizeof MdPacket;
+			ptr<MdPacket> q: b.vpackets + k * sizeof MdPacket;
+			if p.pos is not q.pos or p.size is not q.size or p.us is not q.us or p.flags is not q.flags
+				if bad < 10
+					log 'video ' k ' differs: ' p.us ' ' q.us '\n';
+				;;
+				bad++;
+			;;
+		;;
+		while u32 k: 0; k < a.packet_count and k < b.packet_count; k++;
+			ptr<MdPacket> p: a.packets + k * sizeof MdPacket;
+			ptr<MdPacket> q: b.packets + k * sizeof MdPacket;
+			if p.pos is not q.pos or p.size is not q.size or p.us is not q.us or p.flags is not q.flags
+				if bad < 10
+					log 'sound ' k ' differs: ' p.us ' ' q.us ' ' p.size ' ' q.size '\n';
+				;;
+				bad++;
+			;;
+		;;
+		if a.duration_us is not b.duration_us or a.total is not b.total or a.skip is not b.skip or a.lead is not b.lead or a.rate is not b.rate or a.channels is not b.channels or a.a_start_us is not b.a_start_us or a.a_trim_ns is not b.a_trim_ns or a.quiet is not b.quiet
+			log 'fields differ: duration ' a.duration_us ' ' b.duration_us ' total ' a.total ' ' b.total ' skip ' a.skip ' ' b.skip ' rate ' a.rate ' ' b.rate '\n';
+			bad++;
+		;;
+		call MdMedia.Close: b;
+		pass++;
+	;;
+	log 'codec ' a.codec ' duration ' a.duration_us ' total ' a.total '\n';
+	if bad is 0
+		log 'same\n';
+	;;
+	else
+		log bad ' differences\n';
+	;;
+}

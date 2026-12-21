@@ -9,6 +9,16 @@
 
 use memory.mem;
 
+# where a Matroska file opened in steps goes on from, and what its tracks said (MdMedia.reader's)
+struct.MdWebmMore
+{
+	u64 audio_track;
+	u64 video_track;
+	u64 scale;
+	usz seg_end;
+	int guard;
+}
+
 phi.MdWebm:Library
 {
 	const u32 ID_EBML: 0x1A45DFA3;
@@ -54,6 +64,8 @@ phi.MdWebm:Library
 	u64 scale: 1000000;         # nanoseconds a timecode unit
 	u64 last_track: 0;          # the last block's
 	ptr<MdMedia> m: 0;
+	usz base: 0;                # where in the file the element whose blocks are read starts: their places
+	                            # are from it (a cluster's own are 32 bits, the file's can be more)
 
 	# An EBML number at pos: its value (an ID keeps its length marker; a size doesn't), its length in
 	# n_len. 0 with failed if it isn't one.
@@ -152,36 +164,13 @@ phi.MdWebm:Library
 			MdMedia.error is 'a WebM file with no segment';
 			return false;
 		;;
-		u32 seg_end: n;
-		if size is not UNKNOWN and body as u64 + size < n as u64
-			seg_end is body + size as u32;
+		usz all: m.size;
+		usz seg_end: all;
+		if size is not UNKNOWN and body as u64 + size < all as u64
+			seg_end is body + size as usz;
 		;;
-		pos is body;
-		int guard: 0;
-		while pos < seg_end and guard < 1000000
-			guard++;
-			if not (Head: d seg_end pos)
-				break;
-			;;
-			u32 b: body;
-			u32 e: seg_end;
-			if size is not UNKNOWN and b as u64 + size <= seg_end as u64
-				e is b + size as u32;
-			;;
-			if id is ID_INFO
-				call Info: d b e addr duration;
-			;;
-			elif id is ID_TRACKS
-				if not (Tracks: d b e)
-					return false;
-				;;
-			;;
-			elif id is ID_CLUSTER
-				# (one of unknown size goes to the next top-level element)
-				bln open_ended: (size is UNKNOWN);
-				call e is Cluster: d b e open_ended;
-			;;
-			pos is e;
+		if not (Segment: body seg_end 0 m.read_to addr duration)
+			return false;
 		;;
 		if audio_track is 0 and video_track is 0
 			MdMedia.error is 'a WebM file with no sound or video I can play';
@@ -192,6 +181,83 @@ phi.MdWebm:Library
 			m.duration_us is (duration * (scale as f64) / 1000.0) as i64;
 		;;
 	[end: true]
+
+	# The segment's elements from at_, each where a 64-bit number says (a film's clusters can take
+	# gigabytes) and each read from its own bytes. A file opened in steps (MdMedia.OpenStart) is read as
+	# far as stop_at: no element that ends past it is read (once the tracks are known, and one has been,
+	# so each step goes on), and where it stopped (m.read_to) is kept, with what the tracks said, for More.
+	# False if the tracks can't be read.
+	[Segment: usz at_: 0; usz seg_end: 0; int guard: 0; usz stop_at: 0; ptr<f64> duration: 0; : bln]
+		bln one: false;
+		while at_ < seg_end and guard < 1000000
+			ptr<u8> p: (MdMedia.Past: m.data at_);
+			# (what's left of the segment, as much as 32 bits count: no element read is more)
+			u32 left: 0xFFFFFFFF;
+			if seg_end - at_ < 0xFFFFFFFF
+				left is (seg_end - at_) as u32;
+			;;
+			if not (Head: p left 0)
+				break;
+			;;
+			u32 b: body;
+			u32 e: left;
+			if size is not UNKNOWN and b as u64 + size <= left as u64
+				e is b + size as u32;
+			;;
+			if stop_at < m.size and one and (audio_track is not 0 or video_track is not 0) and at_ + e as usz > stop_at
+				# (the rest is More's)
+				ptr<MdWebmMore> keep: m.reader as ptr<MdWebmMore>;
+				if keep is 0
+					keep is new MdWebmMore;
+					if keep is 0
+						throw 'out of memory';
+					;;
+					m.reader is keep as ptr<u8>;
+				;;
+				keep.audio_track is audio_track;
+				keep.video_track is video_track;
+				keep.scale is scale;
+				keep.seg_end is seg_end;
+				keep.guard is guard;
+				m.read_to is at_;
+				return true;
+			;;
+			guard++;
+			one is true;
+			base is at_;
+			if id is ID_INFO
+				call Info: p b e duration;
+			;;
+			elif id is ID_TRACKS
+				if not (Tracks: p b e)
+					return false;
+				;;
+			;;
+			elif id is ID_CLUSTER
+				# (one of unknown size goes to the next top-level element)
+				bln open_ended: (size is UNKNOWN);
+				call e is Cluster: p b e open_ended;
+			;;
+			at_++ e;
+		;;
+		m.read_to is m.size;
+	[end: true]
+
+	# More of a file OpenStart left part of, as far as upto (MdMedia.More)
+	[More: ptr<MdMedia> media: 0; usz upto: 0;]
+		m is media;
+		failed is false;
+		ptr<MdWebmMore> keep: m.reader as ptr<MdWebmMore>;
+		if keep is 0
+			m.read_to is m.size;
+			return;
+		;;
+		audio_track is keep.audio_track;
+		video_track is keep.video_track;
+		scale is keep.scale;
+		f64 none: -1.0;
+		bln ok: (Segment: m.read_to keep.seg_end keep.guard upto addr none);
+	[end]
 
 	[Info: ptr<u8> d: 0; u32 pos: 0; u32 stop: 0; ptr<f64> duration: 0;]
 		u64 dur_len: 0;
@@ -539,13 +605,13 @@ phi.MdWebm:Library
 				m.a_start_us is us;
 			;;
 			if m.codec is MdMedia.CODEC_PCM
-				call m.AddPcm: pos len;
+				call m.AddPcm: base + pos len;
 				return;
 			;;
-			call m.AddPacket: pos len us - m.a_start_us flags;
+			call m.AddPacket: base + pos len us - m.a_start_us flags;
 		;;
 		else
-			call m.AddVideoPacket: pos len us flags;
+			call m.AddVideoPacket: base + pos len us flags;
 		;;
 	[end]
 }

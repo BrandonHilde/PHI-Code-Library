@@ -22,7 +22,7 @@ while (m.ReadAudio) > 0                            # m.frames of left and right 
 ptr<MdVp8> d: (MdVp8.New);
 while u32 k: 0; k < m.vcount; k++;
 	ptr<MdPacket> p: m.vpackets + k * sizeof MdPacket;
-	if (d.Decode: m.data + p.pos p.size) is 1      # 1: a picture to show, at p.us
+	if (d.Decode: (m.VideoBytes: p) p.size) is 1   # 1: a picture to show, at p.us
 		call d.ToArgb: pixels;                     # d.w by d.h of 0xAARRGGBB
 	;;
 ;;
@@ -194,7 +194,9 @@ file opens with `MdSource.OpenFile`.
 | Name | What it is |
 |---|---|
 | `MediaLib.Start` | Call once, before anything else. `MediaLib.VERSION` is 1 |
-| `MdMedia.Open: data length` → | A `ptr<MdMedia>` for the file, or 0 with the reason in `MdMedia.error`. The bytes must stay as they are until `Close` |
+| `MdMedia.Open: data length` → | A `ptr<MdMedia>` for the file, or 0 with the reason in `MdMedia.error`. The bytes must stay as they are until `Close`. `length` is a `usz`: a file mapped (`mmap`, `MapViewOfFile`) rather than read in can be of any size, and in a 64-bit program MP4, Matroska, AVI and MPEG's readers read past 4 GB (the others read as far as 4 GB; `m.size` is the whole, `m.length` what a 32-bit count holds) |
+| `MdMedia.OpenStart: data length first` → / `MdMedia.More: m upto` → | A file opened in steps: as `Open`, but Matroska is read only as far as `first` bytes in (and its tracks), so a film of gigabytes plays at once; `More` reads on as far as `upto` (no cluster that ends past it, but always one), adding to the lists, and gives false once it's all been read. `m.read_to` says how far it's been. Nothing may read `m`'s lists while `More` runs: they grow and move |
+| `m.VideoBytes: p` → / `m.Bytes: p` → / `MdMedia.Past: data n` → | Where a video or sound packet's bytes are (`p.pos` is a `usz`: past 4 GB, it's added as 64 bits), and `data` and `n` bytes past it |
 | `MdMedia.Close: m` | Lets it go |
 | `MdMedia` | `format` (`MdMedia.MP3`, `WAV`, `WEBM`, `OGG`, `MP4`), `duration_us` (-1 if it can't tell); sound: `has_audio`, `codec`, `rate`, `channels`; video: `has_video`, `vcodec` (`MdMedia.CODEC_VP8`, `CODEC_VP9` ...), `width`, `height`, and its packets `vpackets` (`vcount` of `MdPacket`: `pos`, `size`, `us`, `flags` with `MdMedia.KEY` for a key frame) |
 | `m.ReadAudio` → | Decodes the next sound: frames (0 at the end) into `m.pcm`, 16-bit left and right, `m.frames` of them, from `m.audio_us` |

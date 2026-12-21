@@ -18,10 +18,11 @@
 use memory.mem;
 use medialib.mp3;
 
-# a packet: where it is in the file, its bytes, and when it plays (microseconds)
+# a packet: where it is in the file, its bytes, and when it plays (microseconds). Its place is as wide
+# as an address, so a 64-bit program's files can be past 4 GB (mapped, as MdMedia.Open says).
 struct.MdPacket
 {
-	u32 pos;
+	usz pos;
 	u32 size;
 	i64 us;
 	u32 flags;              # MdMedia.KEY: a video frame that needs none before it
@@ -31,7 +32,9 @@ struct.MdMedia
 {
 	int format;             # MdMedia.MP3 ...
 	ptr<u8> data;
-	u32 length;
+	u32 length;             # how much of it there is, as the readers that count in 32 bits see it: all
+	                        # of it, or 4 GB less a byte of a bigger one
+	usz size;               # how much there is: MP4's, Matroska's, AVI's and MPEG's readers read it all
 	# sound
 	bln has_audio;
 	int codec;              # MdMedia.CODEC_*
@@ -97,6 +100,12 @@ struct.MdMedia
 	bln wav_signed;         # 8 bits that are signed
 	int wav_block;          # bytes a frame
 	i64 pcm_frames;         # (AddPcm) how many are listed
+	# A file opened in steps (OpenStart, More)
+	usz read_to;            # how far it's been read: its size, once it's all been
+	ptr<u8> reader;         # what its reader goes on with (Matroska's MdWebmMore), or 0
+	u32 timed;              # how many sound packets have their times worked out from what's in them
+	i64 t_count;            # (Vorbis's, Opus's, FLAC's, ALAC's): what those come to, in samples,
+	int t_before;           # and Vorbis's block before (FLAC's fixed block size)
 	# Media Source (MdSource): own is the store its sources' bytes are kept in, which grows (and
 	# moves: packets are places in it, never pointers); the codecs' setups are kept apart from it
 	bln growing;
@@ -205,8 +214,12 @@ struct.MdMedia
 
 	# where a sound packet's bytes are
 	[Bytes: ptr<MdPacket> p: 0; : ptr<u8>]
-		if a_own is not 0 return a_own + p.pos;
-	[end: data + p.pos]
+		if a_own is not 0 return (MdMedia.Past: a_own p.pos);
+	[end: (MdMedia.Past: data p.pos)]
+
+	# where a video packet's bytes are
+	[VideoBytes: ptr<MdPacket> p: 0; : ptr<u8>]
+	[end: (MdMedia.Past: data p.pos)]
 
 	# the next of what a decoder made, as much as pcm holds
 	[Held]
@@ -372,13 +385,13 @@ struct.MdMedia
 	[end: true]
 
 	# PCM that's size bytes from pos: packets of it, as long as ReadAudio gives at once
-	[AddPcm: u32 pos: 0; u32 size: 0;]
+	[AddPcm: usz pos: 0; u64 size: 0;]
 		if wav_block < 1 or rate < 1 return;
 		u32 per: 2048 * wav_block as u32;
-		while size >= wav_block as u32
+		while size >= wav_block as u64
 			u32 n: per;
-			if n > size
-				n is size;
+			if n as u64 > size
+				n is size as u32;
 			;;
 			call AddPacket: pos n (MdFlac.Us: pcm_frames rate) 0;
 			pcm_frames++ (n / wav_block as u32) as i64;
@@ -467,7 +480,7 @@ struct.MdMedia
 		;;
 	[end]
 
-	[AddVideoPacket: u32 pos: 0; u32 size: 0; i64 us: 0; u32 flags: 0;]
+	[AddVideoPacket: usz pos: 0; u32 size: 0; i64 us: 0; u32 flags: 0;]
 		if vcount >= vcap
 			u32 room: vcap * 2;
 			if room < 256
@@ -492,7 +505,7 @@ struct.MdMedia
 		vcount++;
 	[end]
 
-	[AddPacket: u32 pos: 0; u32 size: 0; i64 us: 0; u32 flags: 0;]
+	[AddPacket: usz pos: 0; u32 size: 0; i64 us: 0; u32 flags: 0;]
 		if packet_count >= packet_cap
 			u32 room: packet_cap * 2;
 			if room < 256
@@ -602,10 +615,23 @@ phi.MdMedia:Library
 		;;
 	[end: d]
 
-	# What's in the bytes: a ptr<MdMedia>, or 0 with the reason in error.
-	[Open: ptr<u8> data: 0; u32 length: 0;]
+	# What's in the bytes: a ptr<MdMedia>, or 0 with the reason in error. A file of gigabytes needn't be
+	# read in first: mapped (mmap, MapViewOfFile), only what's looked at comes off the disk. In a 64-bit
+	# program MP4, Matroska, AVI and MPEG files can be past 4 GB; the others are read as far as 4 GB.
+	[Open: ptr<u8> data: 0; usz length: 0;]
+	[end: (OpenStart: data length length)]
+
+	# As Open, but a Matroska file is read only as far as `first` bytes in (and as far as its tracks, if
+	# that's further): More reads the rest, a step at a time. A film of gigabytes plays at once, and its
+	# clusters are listed as it plays. m.read_to says how far it's been read (others: all of it).
+	#
+	#   ptr<MdMedia> m: (MdMedia.OpenStart: bytes size 128 << 20);
+	#   while (MdMedia.More: m m.read_to + (64 << 20))      # (with nothing reading m's lists meanwhile)
+	#       ...
+	#   ;;
+	[OpenStart: ptr<u8> data: 0; usz length: 0; usz first: 0;]
 		ptr<MdMedia> m: 0;
-		if call m is OpenInner: data length throws err
+		if call m is OpenInner: data length first throws err
 			error is err.text;
 			return 0 as ptr<MdMedia>;
 		;;
@@ -631,9 +657,6 @@ phi.MdMedia:Library
 				m.channels is m.vorbis.channels;
 			;;
 		;;
-		if m.has_audio and m.vorbis is not 0
-			call MdVorbis.Times: m;
-		;;
 		if m.has_audio and m.codec is CODEC_FLAC and m.format is not FLAC
 			if not (MdFlac.OpenPackets: m)
 				error is MdFlac.error;
@@ -654,10 +677,79 @@ phi.MdMedia:Library
 				m.opus is 0;
 			;;
 		;;
+		call TimeSound: m;
+		if m.read_to >= m.size
+			call Finish: m;
+		;;
 		if m.has_audio and m.a_start_us > 0 and m.rate > 0
 			m.quiet is m.a_start_us * m.rate as i64 / 1000000;
 		;;
 	[end: m]
+
+	# More of a file OpenStart left part of: as far as upto bytes in (nothing that ends past it is read,
+	# so a caller that knows that much is in memory isn't kept waiting for the disk). False once it's all
+	# been read. Its lists grow, and move: nothing may read them meanwhile.
+	[More: ptr<MdMedia> m: 0; usz upto: 0; : bln]
+		if m is 0 or m.read_to >= m.size return false;
+		if upto > m.size
+			upto is m.size;
+		;;
+		if m.format is WEBM
+			if call MdWebm.More: m upto throws err
+				# (what's further can't be read: what's been read plays)
+				error is err.text;
+				m.read_to is m.size;
+			;;
+		;;
+		else
+			m.read_to is m.size;
+		;;
+		call TimeSound: m;
+		if m.read_to >= m.size
+			call Finish: m;
+			return false;
+		;;
+	[end: true]
+
+	# the sound packets' times from m.timed on, where its codec works them out from what's in them
+	[TimeSound: ptr<MdMedia> m: 0;]
+		if not m.has_audio return;
+		if m.vorbis is not 0
+			call MdVorbis.Times: m;
+		;;
+		elif m.codec is CODEC_FLAC and m.format is not FLAC and m.flac is not 0
+			call MdFlac.TimesFrom: m;
+		;;
+		elif m.codec is CODEC_ALAC and m.alac is not 0
+			call MdAlac.TimesFrom: m;
+		;;
+		elif m.codec is CODEC_OPUS and m.opus is not 0
+			# (rounded up, so the time back in samples is the same number)
+			while u32 k: m.timed; k < m.packet_count; k++;
+				ptr<MdPacket> p: m.packets + k * sizeof MdPacket;
+				p.us is (m.t_count * 1000000 + 47999) / 48000;
+				m.t_count++ (MdOpus.Samples: (m.Bytes: p) p.size) as i64;
+			;;
+		;;
+		m.timed is m.packet_count;
+	[end]
+
+	# once it's all been read: how long those times come to
+	[Finish: ptr<MdMedia> m: 0;]
+		if not m.has_audio return;
+		if m.codec is CODEC_OPUS and m.opus is not 0
+			if m.total < 0
+				m.total is m.t_count - m.skip - m.a_trim_ns * 48 / 1000000;
+				if m.total < 0
+					m.total is 0;
+				;;
+			;;
+			m.duration_us is m.total * 1000000 / 48000;
+		;;
+		elif m.codec is CODEC_FLAC and m.format is not FLAC and m.flac is not 0
+			call MdFlac.Lengths: m m.t_count;
+		;;
+	[end]
 
 	# AAC's rate and channels, which only its first blocks may say (MdAac.Sniff), and what the container
 	# counts in samples made the same rate's: HE-AAC's comes out at twice the rate its core has, and an
@@ -706,13 +798,7 @@ phi.MdMedia:Library
 		;;
 		m.rate is 48000;
 		m.channels is m.opus.channels;
-		i64 raw: 0;
-		while u32 k: 0; k < m.packet_count; k++;
-			ptr<MdPacket> p: m.packets + k * sizeof MdPacket;
-			# (rounded up, so the time back in samples is the same number)
-			p.us is (raw * 1000000 + 47999) / 48000;
-			raw++ (MdOpus.Samples: m.data + p.pos p.size) as i64;
-		;;
+		# (the packets' times are TimeSound's, how long they come to Finish's)
 		if m.skip <= 0
 			m.skip is m.opus.pre_skip as i64;
 			if m.a_delay_us > 0
@@ -720,13 +806,6 @@ phi.MdMedia:Library
 			;;
 			m.lead is m.skip;
 		;;
-		if m.total < 0
-			m.total is raw - m.skip - m.a_trim_ns * 48 / 1000000;
-			if m.total < 0
-				m.total is 0;
-			;;
-		;;
-		m.duration_us is m.total * 1000000 / 48000;
 	[end: true]
 
 	# a logarithmic sample as 16 bits (ITU-T G.711)
@@ -746,14 +825,22 @@ phi.MdMedia:Library
 		if (v & 0x80) is not 0 return 0 - x;
 	[end: x]
 
-	[OpenInner: ptr<u8> data: 0; u32 length: 0;]
+	[OpenInner: ptr<u8> data: 0; usz length: 0; usz first: 0;]
 		call MdMp3Math.Start;
 		ptr<MdMedia> m: new MdMedia;
 		if m is 0
 			throw 'out of memory';
 		;;
 		m.data is data;
-		m.length is length;
+		m.size is length;
+		m.length is 0xFFFFFFFF;
+		if length < 0xFFFFFFFF
+			m.length is length as u32;
+		;;
+		m.read_to is length;
+		if first < length
+			m.read_to is first;
+		;;
 		m.duration_us is -1;
 		m.total is -1;
 		bln ok: false;
@@ -766,6 +853,9 @@ phi.MdMedia:Library
 		if not ok
 			call Close: m;
 			throw error;
+		;;
+		if m.format is not WEBM
+			m.read_to is m.size;
 		;;
 	[end: m]
 
@@ -878,11 +968,19 @@ phi.MdMedia:Library
 		if m.v_priv_own is not 0
 			free m.v_priv_own;
 		;;
+		if m.reader is not 0
+			free m.reader;
+		;;
 		while int i: 0; i < m.v_setup_n; i++;
 			free m.v_setups:i;
 		;;
 		free m;
 	[end]
+
+	# so many bytes past p: past 4 GB too, in a 64-bit program (where adding a u64 to a pointer isn't
+	# written yet)
+	[Past: ptr<u8> p: 0; usz n: 0; : ptr<u8>]
+	[end: ((p as u64) + n as u64) as ptr<u8>]
 
 	# which of its media's setups a video packet with these flags is of: 1 for v_setups:0, and 0 for
 	# the only one a whole file has

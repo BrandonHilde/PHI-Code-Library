@@ -25,6 +25,8 @@ phi.MdAvi:Library
 	MdEs es;
 	u8 kind[4];                 # the stream header's type
 	int lists: 0;
+	usz base: 0;                # where in the file the RIFF being read starts (each is less than 4 GB,
+	                            # but OpenDML's files go on in more of them): its chunks' places are from it
 
 	[Open: ptr<MdMedia> m: 0; : bln]
 		streams is 0;
@@ -35,20 +37,24 @@ phi.MdAvi:Library
 		lists is 0;
 		sound_start is 0;
 		call es.Start: 0;
-		ptr<u8> d: m.data;
-		u32 pos: 0;
+		usz pos: 0;
 		bln ok: true;
 		# a RIFF AVI, then as many RIFF AVIX as it takes
-		while pos + 12 <= m.length and (MdMedia.Is: d + pos 'RIFF')
-			u32 size: (MdMedia.U32LE: d + pos + 4);
-			if size > m.length - pos - 8
-				size is m.length - pos - 8;
-			;;
-			if size < 4
+		while pos + 12 <= m.size
+			ptr<u8> d: (MdMedia.Past: m.data pos);
+			if not (MdMedia.Is: d 'RIFF')
 				break;
 			;;
-			call List: m pos + 12 pos + 8 + size;
-			pos++ 8 + size + (size & 1);
+			u32 size: (MdMedia.U32LE: d + 4);
+			if size as usz > m.size - pos - 8
+				size is (m.size - pos - 8) as u32;
+			;;
+			if size < 4 or size > 0xFFFFFFF0
+				break;
+			;;
+			base is pos;
+			call List: m d 12 8 + size;
+			pos++ 8 + size as usz + (size & 1) as usz;
 		;;
 		m.format is MdMedia.AVI;
 		if m.vcount > 0
@@ -83,8 +89,7 @@ phi.MdAvi:Library
 	[end: true]
 
 	# the chunks in a list, and the lists in it
-	[List: ptr<MdMedia> m: 0; u32 pos: 0; u32 stop: 0;]
-		ptr<u8> d: m.data;
+	[List: ptr<MdMedia> m: 0; ptr<u8> d: 0; u32 pos: 0; u32 stop: 0;]
 		if lists > 32 return;
 		lists++;
 		while pos + 8 <= stop
@@ -100,11 +105,11 @@ phi.MdAvi:Library
 					lists is was - 1;
 					if (MdMedia.Is: d + body 'rec ')
 						# (a file can have thousands, side by side)
-						call List: m body + 4 body + size;
+						call List: m d body + 4 body + size;
 					;;
 					elif (MdMedia.Is: d + body 'hdrl') or (MdMedia.Is: d + body 'strl') or (MdMedia.Is: d + body 'movi')
 						lists is was;
-						call List: m body + 4 body + size;
+						call List: m d body + 4 body + size;
 					;;
 					lists is was;
 				;;
@@ -143,12 +148,12 @@ phi.MdAvi:Library
 					if (MdEs.Key: m.vcodec d + body size)
 						flags is MdMedia.KEY;
 					;;
-					call m.AddVideoPacket: body size shown * 1000000 * scale / rate flags;
+					call m.AddVideoPacket: base + body size shown * 1000000 * scale / rate flags;
 					shown++;
 				;;
 				elif which is sound and id:2 is 'w' and id:3 is 'b'
 					if pcm
-						call m.AddPcm: body size;
+						call m.AddPcm: base + body size;
 					;;
 					else
 						call es.Add: d + body size (-1);
