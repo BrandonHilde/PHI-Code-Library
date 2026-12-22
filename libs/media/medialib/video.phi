@@ -12,6 +12,7 @@
 #   ;;
 #   call v.Flush;                             # after the last packet: what's waiting is ready
 #   call v.Reset;                             # before a seek (decoding goes on from a key frame)
+#   if (v.Spare: packet) ...                  # nothing later needs its picture: it can be left out, if there's no time
 #   call MdVideo.Free: v;
 #
 # The picture taken: planes out_y, out_u and out_v (4:2:0: U and V are (w + 1) / 2 by (h + 1) / 2),
@@ -156,6 +157,61 @@ struct.MdVideo
 			error is h264.error;
 		;;
 	[end: n]
+
+	# Whether nothing decoded later needs a packet's picture, so a player that's behind can pass it over: H.264's
+	# and HEVC's say so in their packets. (False for the others', which may have such pictures too.)
+	[Spare: ptr<MdPacket> pk: 0; : bln]
+		# (with v_in_order a picture's time is from how many packets there have been)
+		if m.v_in_order or (pk.flags & MdMedia.KEY) is not 0 return false;
+		int len: 0;
+		if codec is MdMedia.CODEC_H264
+			len is h264.nal_len;
+		;;
+		elif codec is MdMedia.CODEC_HEVC
+			len is hevc.nal_len;
+		;;
+		else
+			return false;
+		;;
+		ptr<u8> d: (m.VideoBytes: pk);
+		u32 n: pk.size;
+		u32 pos: 0;
+		while true
+			# (each unit: after its length, or a start code)
+			u32 stop: n;
+			if len > 0
+				if pos + len as u32 + 2 > n return false;
+				u32 size: 0;
+				while int k: 0; k < len; k++;
+					size is (size << 8) | d:(pos + k as u32);
+				;;
+				pos++ len as u32;
+				if size < 2 or size > n - pos return false;
+				stop is pos + size;
+			;;
+			else
+				while pos + 5 <= n and not (d:pos is 0 and d:(pos + 1) is 0 and d:(pos + 2) is 1)
+					pos++;
+				;;
+				if pos + 5 > n return false;
+				pos++ 3;
+				stop is pos;
+			;;
+			# (a picture's first slice says it; a parameter set before it is needed)
+			if codec is MdMedia.CODEC_H264
+				int type: d:pos & 31;
+				if type is 1 return (d:pos & 0x60) is 0;
+				if type <= 5 or type is 7 or type is 8 return false;
+			;;
+			else
+				int type: (d:pos >> 1) & 63;
+				# (one of a lower sub-layer than the highest may be needed by the higher ones)
+				if type < 32 return type <= 14 and type % 2 is 0 and (d:(pos + 1) & 7) as int >= hevc.own.sub_layers;
+				if type <= 34 return false;
+			;;
+			pos is stop;
+		;;
+	[end: false]
 
 	# the first of in_order, taken
 	[Waited]

@@ -1,0 +1,282 @@
+# A Matroska file's sound kept in time with its pictures (MdMedia's OutOfStep and InStep): with some of it
+# missing, there's silence as long and the rest is where its times say; and laced (several frames to a block,
+# as mkvmerge puts them, only the first having a time), a seek is to where it says it is. The files are made
+# here, in memory, from an MP3's frames.
+use medialib;
+use memory.mem;
+use user.wholefile;
+
+phi.TestMediaGaps:Library
+{
+	const int FRAMES: 72;
+	ptr<u8> mp3: 0;
+	u32 mp3_n: 0;
+	u32 frame_at: 0;            # its first frame
+	int samples: 0;
+	int rate: 0;
+	ptr<u8> file: 0;            # the Matroska file
+	u32 n: 0;
+	ptr<i16> whole: 0;          # its sound with nothing missing, mixed to two
+	ptr<i16> all: 0;            # and a changed one's
+	int count: 0;
+
+	[SuiteMain]
+		call MediaLib.Start;
+		str path: 'tests/media/t-rex-roar.mp3';
+		int size: (WholeFile.Size: path);
+		if size <= 0
+			log 'no ' path '\n';
+			return;
+		;;
+		mp3 is new u8[size];
+		mp3_n is (OS.ReadFile: path mp3 size) as u32;
+		while frame_at + 4 < mp3_n and not (MdMp3.Header: mp3 + frame_at)
+			frame_at++;
+		;;
+		samples is MdMp3.h_samples;
+		rate is MdMp3.h_rate;
+		file is new u8[mp3_n + 65536];
+		whole is new i16[FRAMES * samples * 2 + 65536];
+		all is new i16[FRAMES * samples * 2 + 65536];
+
+		call Make: 1 0 0 (-1);
+		ptr<MdMedia> m: (Opened);
+		call Read: m whole;
+		int total: count;
+		log 'whole: ' FRAMES ' frames of ' samples ', ' rate ' Hz: ' total ' samples\n';
+		call MdMedia.Close: m;
+
+		call Make: 1 20 45 (-1);
+		m is (Opened);
+		call Read: m all;
+		log 'frames 20 to 44 missing: ' count ' samples';
+		call Silence;
+		call Same: 'from frame 55 on' 55;
+		# (sought past what's missing, and to where there's nothing: from the last frame before it)
+		call m.SeekAudio: (60 as i64) * samples as i64 * 1000000 / rate as i64;
+		call From: m 66;
+		call m.SeekAudio: (30 as i64) * samples as i64 * 1000000 / rate as i64;
+		call From: m 55;
+		call MdMedia.Close: m;
+
+		call Make: 8 0 0 (-1);
+		m is (Opened);
+		call Read: m all;
+		log 'laced by 8: ' count ' samples';
+		call Same: 'all of it' 0;
+		while int k: 40; k < 48; k++;
+			call m.SeekAudio: (k as i64) * samples as i64 * 1000000 / rate as i64 + 3000;
+			call From: m k + 6;
+		;;
+		call MdMedia.Close: m;
+
+		call Make: 1 0 0 30 3600000;
+		m is (Opened);
+		call Read: m all;
+		log 'one block\'s time an hour on: ' count ' samples';
+		call Same: 'all of it' 0;
+		call MdMedia.Close: m;
+
+		call Make: 1 0 0 60 (-1200);
+		m is (Opened);
+		call Read: m all;
+		log 'one block\'s time 1.2 seconds back: ' count ' samples';
+		call Same: 'all of it' 0;
+		call MdMedia.Close: m;
+
+		# (all of them from there on: there's more sound than time, and what's too much is dropped)
+		call Make: 1 0 0 40 (-400) true;
+		m is (Opened);
+		call Read: m all;
+		log 'every block\'s 0.4 seconds back from frame 40 on: ' count ' samples';
+		call Same: 'from frame 60 on' 60;
+		call MdMedia.Close: m;
+		free mp3;
+		free file;
+		free whole;
+		free all;
+	[end]
+
+	[Opened: : ptr<MdMedia>]
+		ptr<MdMedia> m: (MdMedia.Open: file n);
+		if m is 0
+			log 'refused: ' MdMedia.error '\n';
+			exit 1;
+		;;
+	[end: m]
+
+	[Read: ptr<MdMedia> m: 0; ptr<i16> to_: 0;]
+		count is 0;
+		while (m.ReadAudio) > 0 and count + m.frames <= FRAMES * samples + 32768
+			call Mem.Copy: (to_ as ptr<u8>) + count * 4 (addr m.pcm) as ptr<u8> (m.frames * 4) as u32;
+			count++ m.frames;
+		;;
+	[end]
+
+	# the longest silence in what was read
+	[Silence]
+		int best: 0;
+		int where_: 0;
+		int run: 0;
+		while int i: 0; i < count; i++;
+			if all:(i * 2) is 0 and all:(i * 2 + 1) is 0
+				run++;
+				if run > best
+					best is run;
+					where_ is i + 1 - run;
+				;;
+			;;
+			else
+				run is 0;
+			;;
+		;;
+		log ', ' best ' of silence from ' where_;
+	[end]
+
+	# Whether what was read is the end of the whole's, from a frame on (an MP3's bits can be kept from frames
+	# before, so where it starts again takes a few). Lined up by their ends: Matroska's times are whole
+	# milliseconds, so what's after silence starts that near to where it would.
+	[Same: str what: ''; int frame: 0;]
+		int off: FRAMES * samples - count;
+		int apart: 0;
+		while int i: 0; i < count; i++;
+			if i + off >= frame * samples
+				int d: all:(i * 2) - whole:((i + off) * 2);
+				if d < 0
+					d is 0 - d;
+				;;
+				if d > apart
+					apart is d;
+				;;
+			;;
+		;;
+		log '; ' what ' the largest difference is ' apart '\n';
+	[end]
+
+	# after a seek: where it says it is, where it is by how much is left, and whether it's the whole's sound
+	[From: ptr<MdMedia> m: 0; int frame: 0;]
+		int got: (m.ReadAudio);
+		int says: ((m.audio_us * rate as i64 + 500000) / 1000000) as int;
+		count is 0;
+		while got > 0 and count + got <= FRAMES * samples
+			call Mem.Copy: (all as ptr<u8>) + count * 4 (addr m.pcm) as ptr<u8> (got * 4) as u32;
+			count++ got;
+			got is (m.ReadAudio);
+		;;
+		log '  sought: at ' says ', and by what\'s left at ' FRAMES * samples - count;
+		call Same: 'and then' frame;
+	[end]
+
+	# ---------------------------------------------------------------- a Matroska file
+
+	[U8: int v: 0;]
+		file:n is v as u8;
+		n++;
+	[end]
+
+	[Bytes: ptr<int> v: 0; int count_: 0;]
+		while int i: 0; i < count_; i++;
+			call U8: v:i;
+		;;
+	[end]
+
+	[Text: str t: '';]
+		while int i: 0; i < t.len; i++;
+			call U8: t:i as int;
+		;;
+	[end]
+
+	[U32: u32 v: 0;]
+		call U8: (v >> 24) as int;
+		call U8: ((v >> 16) & 255) as int;
+		call U8: ((v >> 8) & 255) as int;
+		call U8: (v & 255) as int;
+	[end]
+
+	# the frames, laced to a block (1: not), those from gap to gap_end left out, and the time of the block
+	# with frame wrong in it (or all from there on) by milliseconds more
+	[Make: int laced: 1; int gap: 0; int gap_end: 0; int wrong: -1; int by: 0; bln on: false;]
+		n is 0;
+		int head: 0x1A 0x45 0xDF 0xA3 0x8B 0x42 0x82 0x88;
+		call Bytes: addr head 8;
+		call Text: 'matroska';
+		# Segment (as long as it is), Info: a TimestampScale of a millisecond
+		int segment: 0x18 0x53 0x80 0x67 0x01 0xFF 0xFF 0xFF 0xFF 0xFF 0xFF 0xFF 0x15 0x49 0xA9 0x66 0x87 0x2A 0xD7 0xB1 0x83 0x0F 0x42 0x40;
+		call Bytes: addr segment 24;
+		# Tracks, one: number 1, sound, A_MPEG/L3, its rate and channels
+		int track: 0x16 0x54 0xAE 0x6B 0x9E 0xAE 0x9C 0xD7 0x81 0x01 0x83 0x81 0x02 0x86 0x89;
+		call Bytes: addr track 15;
+		call Text: 'A_MPEG/L3';
+		call U8: 0xE1;
+		call U8: 0x89;
+		call U8: 0xB5;
+		call U8: 0x84;
+		f32 r: rate as f32;
+		ptr<u32> r_bits: addr r as ptr<u32>;
+		call U32: r_bits:0;
+		call U8: 0x9F;
+		call U8: 0x81;
+		call U8: 0x02;
+		u32 p: frame_at;
+		int k: 0;
+		while k < FRAMES
+			u32 from: p;
+			u32 sizes[8];
+			int f: 0;
+			while f < laced and k + f < FRAMES
+				if not (MdMp3.Header: mp3 + p)
+					log 'the MP3 is too short\n';
+					exit 1;
+				;;
+				sizes:f is MdMp3.h_length as u32;
+				p++ sizes:f;
+				f++;
+			;;
+			if k < gap or k >= gap_end
+				u32 ms: ((k as i64) * samples as i64 * 1000 / rate as i64) as u32;
+				if wrong >= 0 and ((wrong >= k and wrong < k + f) or (on and k > wrong))
+					ms is ms + by as u32;
+				;;
+				call Block: from p - from addr sizes f ms;
+			;;
+			k++ f;
+		;;
+	[end]
+
+	# a Cluster (as long as it is) of one SimpleBlock
+	[Block: u32 from: 0; u32 length: 0; ptr<u32> sizes: 0; int f: 1; u32 ms: 0;]
+		int cluster: 0x1F 0x43 0xB6 0x75 0x01 0xFF 0xFF 0xFF 0xFF 0xFF 0xFF 0xFF 0xE7 0x84;
+		call Bytes: addr cluster 14;
+		call U32: ms;
+		u32 lace: 0;
+		if f > 1
+			lace is 1;
+			while int i: 0; i < f - 1; i++;
+				lace++ sizes:i / 255 + 1;
+			;;
+		;;
+		call U8: 0xA3;
+		call U32: 0x10000000 | (4 + lace + length);
+		call U8: 0x81;
+		call U8: 0;
+		call U8: 0;
+		if f is 1
+			call U8: 0x80;
+		;;
+		else
+			# (Xiph's lacing: how many less one, then each size but the last in 255s and what's left)
+			call U8: 0x82;
+			call U8: f - 1;
+			while int i: 0; i < f - 1; i++;
+				u32 left: sizes:i;
+				while left >= 255
+					call U8: 255;
+					left is left - 255;
+				;;
+				call U8: left as int;
+			;;
+		;;
+		call Mem.Copy: file + n mp3 + from length;
+		n++ length;
+	[end]
+}

@@ -55,6 +55,11 @@ struct.MdMedia
 	i64 lead;               # how many the file has before its first (what skip began as)
 	bln a_exact;            # (those are counted at the rate that comes out: iTunes's note)
 	i64 given;              # samples given since the start (or since a seek)
+	int run_in;             # packets still to be decoded and dropped whole: a seek's, before where it's to
+	bln a_timed;            # its packets' times are the container's own clock, which the sound is kept to
+	                        # (OutOfStep): where some of it's missing there's silence as long, and what's
+	                        # after it stays in time with the pictures
+	i64 t_said;             # (MdMedia.InStep) what the container said the last packet's time was
 	ptr<u8> a_priv;         # the sound's codec data from the container (Vorbis's headers, say), in data
 	u32 a_priv_len;
 	i64 a_delay_us;         # (Opus: what to drop from the start)
@@ -147,10 +152,18 @@ struct.MdMedia
 			if held_at >= held_n and next >= packet_count return 0;
 			ptr<MdPacket> p: packets + next * sizeof MdPacket;
 			int n: 0;
+			bln before: false;      # (it's before where a seek was to: decoded for what's after it)
 			if held_at < held_n
 				call n is Held;
 			;;
 			else
+				if run_in > 0
+					run_in--;
+					before is true;
+				;;
+				elif a_timed and skip is 0
+					if (OutOfStep: p) return frames;
+				;;
 				next++;
 			;;
 			if n > 0
@@ -182,6 +195,10 @@ struct.MdMedia
 			elif codec is MdMedia.CODEC_DTS
 				call n is DecodeDts: p;
 			;;
+			if before
+				held_at is held_n;
+				continue;
+			;;
 			# what's dropped at the start, and past the end
 			int drop: 0;
 			if skip > 0
@@ -211,6 +228,46 @@ struct.MdMedia
 			;;
 		;;
 	[end: frames]
+
+	# The next packet's time against the sound there's been: if they're more than a twentieth of a second
+	# apart, some of it's missing (a recording that lost some, or one with none where it's quiet), or there's
+	# more of it than there was time for. For the first there's silence as long, up to 8192 frames of it given
+	# now (true); for the second as much is dropped (skip). Less than that is how roughly a container has its
+	# times: a millisecond in Matroska, and an encoder's first packets.
+	[OutOfStep: ptr<MdPacket> p: 0; : bln]
+		if next > 0
+			ptr<MdPacket> last: packets + (next - 1) * sizeof MdPacket;
+			if last.us is p.us return false;        # (it has no time of its own)
+		;;
+		i64 second: rate as i64;
+		i64 off: p.us * second / 1000000 - lead - given;
+		if off < 0
+			if off < 0 - second / 20 and off > 0 - second * 5 and (Believed: next off * 1000000 / second)
+				skip is 0 - off;
+			;;
+			return false;
+		;;
+		if off <= second / 20 or not (Believed: next off * 1000000 / second) return false;
+		int n: 8192;
+		if off < 8192
+			n is off as int;
+		;;
+		if total >= 0 and given + n as i64 > total return false;
+		call Mem.Fill: addr pcm as ptr<u8> 0 (n * 4) as u32;
+		audio_us is a_start_us + given * 1000000 / second;
+		given++ n as i64;
+		frames is n;
+	[end: true]
+
+	# Whether a packet's time, off microseconds out of step, isn't one damaged number: the packet after it
+	# goes on from there and not from where the sound was (or there's none yet to say).
+	[Believed: u32 k: 0; i64 off: 0; : bln]
+		if k + 1 >= packet_count return true;
+		ptr<MdPacket> p: packets + k * sizeof MdPacket;
+		ptr<MdPacket> after: p + sizeof MdPacket;
+		i64 on: after.us - p.us;
+		if off < 0 return on >= 0 and on < 0 - off;
+	[end: on >= 0 and on < 60000000]
 
 	# where a sound packet's bytes are
 	[Bytes: ptr<MdPacket> p: 0; : ptr<u8>]
@@ -460,19 +517,18 @@ struct.MdMedia
 			from--;
 		;;
 		ptr<MdPacket> pk: packets + k * sizeof MdPacket;
-		ptr<MdPacket> pf: packets + from * sizeof MdPacket;
 		i64 raw_k: pk.us * rate as i64 / 1000000;
-		i64 raw_from: pf.us * rate as i64 / 1000000;
 		next is from;
-		skip is raw_k - raw_from;
+		skip is 0;
 		if codec is MdMedia.CODEC_VORBIS and vorbis is not 0
 			# (from nothing, the packet before gives none itself)
 			call vorbis.Reset;
-			skip is 0;
 			if next > 0
 				next--;
 			;;
 		;;
+		# (those before it are dropped whole, not by how long their times say they are: there may be a gap)
+		run_in is (k - next) as int;
 		given is raw_k - lead;
 		if given < 0
 			skip is skip - given;
@@ -677,6 +733,7 @@ phi.MdMedia:Library
 				m.opus is 0;
 			;;
 		;;
+		m.a_timed is m.has_audio and (m.format is WEBM or m.format is TS or m.format is PS or (m.format is MP4 and m.codec is not CODEC_PCM));
 		call TimeSound: m;
 		if m.read_to >= m.size
 			call Finish: m;
@@ -711,6 +768,28 @@ phi.MdMedia:Library
 		;;
 	[end: true]
 
+	# Where a packet starts, in samples, for a codec whose packets say how long they are (Vorbis's, Opus's,
+	# FLAC's, ALAC's): that's counted, at_, as a container's times are rough (a millisecond in Matroska). But if
+	# the container's is more than a twentieth of a second from it, it's where the container says: some of the
+	# sound's missing before it, and what's after stays in time with the pictures.
+	[InStep: ptr<MdMedia> m: 0; u32 k: 0; i64 at_: 0; int rate: 0; : i64]
+		if not m.a_timed return at_;
+		ptr<MdPacket> p: m.packets + k * sizeof MdPacket;
+		# (of several laced in a block, only the first has a time)
+		if k > 0 and p.us is m.t_said return at_;
+		m.t_said is p.us;
+		i64 there: (Nearer: at_ p.us * rate as i64 / 1000000 rate);
+		if there is not at_ and not (m.Believed: k (there - at_) * 1000000 / rate as i64) return at_;
+	[end: there]
+
+	# of the samples counted and those a container's time comes to, the ones to go by
+	[Nearer: i64 at_: 0; i64 there: 0; int rate: 0; : i64]
+		i64 off: there - at_;
+		i64 second: rate as i64;
+		if off > second / 20 return there;
+		if off < 0 - second / 20 and off > 0 - second * 5 return there;
+	[end: at_]
+
 	# the sound packets' times from m.timed on, where its codec works them out from what's in them
 	[TimeSound: ptr<MdMedia> m: 0;]
 		if not m.has_audio return;
@@ -727,6 +806,7 @@ phi.MdMedia:Library
 			# (rounded up, so the time back in samples is the same number)
 			while u32 k: m.timed; k < m.packet_count; k++;
 				ptr<MdPacket> p: m.packets + k * sizeof MdPacket;
+				m.t_count is (InStep: m k m.t_count 48000);
 				p.us is (m.t_count * 1000000 + 47999) / 48000;
 				m.t_count++ (MdOpus.Samples: (m.Bytes: p) p.size) as i64;
 			;;

@@ -199,7 +199,7 @@ file opens with `MdSource.OpenFile`.
 | `m.VideoBytes: p` → / `m.Bytes: p` → / `MdMedia.Past: data n` → | Where a video or sound packet's bytes are (`p.pos` is a `usz`: past 4 GB, it's added as 64 bits), and `data` and `n` bytes past it |
 | `MdMedia.Close: m` | Lets it go |
 | `MdMedia` | `format` (`MdMedia.MP3`, `WAV`, `WEBM`, `OGG`, `MP4`), `duration_us` (-1 if it can't tell); sound: `has_audio`, `codec`, `rate`, `channels`; video: `has_video`, `vcodec` (`MdMedia.CODEC_VP8`, `CODEC_VP9` ...), `width`, `height`, and its packets `vpackets` (`vcount` of `MdPacket`: `pos`, `size`, `us`, `flags` with `MdMedia.KEY` for a key frame) |
-| `m.ReadAudio` → | Decodes the next sound: frames (0 at the end) into `m.pcm`, 16-bit left and right, `m.frames` of them, from `m.audio_us` |
+| `m.ReadAudio` → | Decodes the next sound: frames (0 at the end) into `m.pcm`, 16-bit left and right, `m.frames` of them, from `m.audio_us`. In Matroska, MP4 and MPEG TS and PS it keeps to the file's own times: where some of the sound's missing there's silence as long, so what's after it stays in time with the pictures (`test_media_gaps`) |
 | `m.SeekAudio: us` | The next `ReadAudio` starts at about that time |
 | `MdMedia.Decodes: codec` → | Whether medialib decodes a codec (a container's track of one it doesn't is passed over) |
 | `MdVp8.New` → / `MdVp8.Free: d` | A VP8 decoder, which keeps the frames a stream's next frames are made from |
@@ -210,6 +210,7 @@ file opens with `MdSource.OpenFile`.
 | `v.Setup: config n` → | Another setup (H.264's avcC, HEVC's hvcC, AV1's av1C) for the packets from now on, for a caller that has no `m.v_setups` (a decoder fed copies of packets on another thread): false while pictures of the one before are still to take |
 | `v.Peek` → / `v.Take` → | Whether a picture is ready (shown at `v.ahead_us`); taking it: `v.out_y`, `out_u`, `out_v`, rows `v.ys` and `v.uvs` apart, `v.w` by `v.h`, shown at `v.us`, good until the next `Decode`. Pictures come in the order they're shown. `v.bit_depth` is 8 (a byte a sample) or more (10-bit AV1; 10- and 12-bit VP9): each sample a `u16`, and `ys` and `uvs` still count bytes |
 | `v.Flush` / `v.Reset` | After the last packet (what the decoder holds back is ready) / before a seek (it goes on from a key frame; a stream that stopped at a packet it couldn't decode starts again too) |
+| `v.Spare: packet` → | Whether no other picture needs this packet's, so a player that's behind can leave it undecoded: H.264's and HEVC's packets say (false for the others', which may have such pictures too). What's left is the same to the bit (`test_spare`) |
 | `v.ToArgb: pixels` | The picture taken as `0xAARRGGBB`, by the stream's colours (BT.709 or BT.601, video or full range) |
 | `v.ArgbReady` / `v.ArgbRows: pixels row0 row1` | `ToArgb` in parts, for a big picture made BGRA on several threads: `ArgbReady` once, then `ArgbRows` for any band of rows, at once on any threads (each writes only its rows). Not for VP8 |
 | `MdSource.Media` → | An `MdMedia` for Media Source: nothing in it until its sources have had bytes. Its packets are in a store that grows (`m.data` moves: keep places, not pointers); `m.achanged` and `m.vchanged` are the first sound and video packets put in or taken out since a player last set them to `0xFFFFFFFF`, and `m.vsetup` goes up when the video's setup changes |

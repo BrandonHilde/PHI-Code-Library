@@ -15,6 +15,7 @@ struct.MdWebmMore
 	u64 audio_track;
 	u64 video_track;
 	u64 scale;
+	u64 lace_ns;
 	usz seg_end;
 	int guard;
 }
@@ -33,6 +34,7 @@ phi.MdWebm:Library
 	const u32 ID_CODEC: 0x86;
 	const u32 ID_PRIVATE: 0x63A2;
 	const u32 ID_CODEC_DELAY: 0x56AA;
+	const u32 ID_EACH: 0x23E383;        # DefaultDuration: how long a frame is
 	const u32 ID_VIDEO: 0xE0;
 	const u32 ID_WIDTH: 0xB0;
 	const u32 ID_HEIGHT: 0xBA;
@@ -62,6 +64,7 @@ phi.MdWebm:Library
 	u64 audio_track: 0;
 	u64 video_track: 0;
 	u64 scale: 1000000;         # nanoseconds a timecode unit
+	u64 lace_ns: 0;             # how long each frame of the sound is, in nanoseconds (0: it doesn't say)
 	u64 last_track: 0;          # the last block's
 	ptr<MdMedia> m: 0;
 	usz base: 0;                # where in the file the element whose blocks are read starts: their places
@@ -217,6 +220,7 @@ phi.MdWebm:Library
 				keep.audio_track is audio_track;
 				keep.video_track is video_track;
 				keep.scale is scale;
+				keep.lace_ns is lace_ns;
 				keep.seg_end is seg_end;
 				keep.guard is guard;
 				m.read_to is at_;
@@ -255,6 +259,7 @@ phi.MdWebm:Library
 		audio_track is keep.audio_track;
 		video_track is keep.video_track;
 		scale is keep.scale;
+		lace_ns is keep.lace_ns;
 		f64 none: -1.0;
 		bln ok: (Segment: m.read_to keep.seg_end keep.guard upto addr none);
 	[end]
@@ -306,6 +311,7 @@ phi.MdWebm:Library
 		u64 channels: 1;
 		u64 depth: 0;
 		u64 delay_ns: 0;
+		u64 each_ns: 0;
 		bln encoded: false;
 		while pos < stop and (Head: d stop pos)
 			if size is UNKNOWN or body as u64 + size > stop as u64 return;
@@ -326,6 +332,9 @@ phi.MdWebm:Library
 			;;
 			elif id is ID_CODEC_DELAY
 				delay_ns is (Uint: d body size);
+			;;
+			elif id is ID_EACH
+				each_ns is (Uint: d body size);
 			;;
 			elif id is ID_ENCODINGS
 				encoded is true;
@@ -378,6 +387,10 @@ phi.MdWebm:Library
 			m.a_priv is d + priv_at;
 			m.a_priv_len is priv_len;
 			m.a_delay_us is (delay_ns / 1000) as i64;
+			lace_ns is each_ns;
+			if lace_ns is 0 and codec is MdMedia.CODEC_AAC and rate >= 1.0
+				lace_ns is (1024.0 * 1000000000.0 / rate) as u64;
+			;;
 			if codec is MdMedia.CODEC_PCM
 				m.wav_big is (Is: d codec_at codec_len 'A_PCM/INT/BIG');
 				if not (m.PcmSetup: channels as int rate as int depth as int (Is: d codec_at codec_len 'A_PCM/FLOAT/IEEE'))
@@ -592,8 +605,16 @@ phi.MdWebm:Library
 		;;
 		if (pos as i64) + (total as i64) > stop as i64 return;
 		sizes:(count - 1) is stop - pos - total;
+		# (the block's time is its first frame's: each of the rest is a frame's length on)
+		u64 apart: 0;
+		if audio
+			apart is lace_ns;
+			if apart is 0 and (MdEs.Frame: m.codec d + pos sizes:0) and MdEs.f_rate > 0
+				apart is MdEs.f_samples as u64 * 1000000000 / MdEs.f_rate as u64;
+			;;
+		;;
 		while u32 k: 0; k < count; k++;
-			call Add: audio pos sizes:k us packet_flags;
+			call Add: audio pos sizes:k us + (apart * k as u64 / 1000) as i64 packet_flags;
 			pos++ sizes:k;
 		;;
 	[end]
@@ -605,6 +626,11 @@ phi.MdWebm:Library
 				m.a_start_us is us;
 			;;
 			if m.codec is MdMedia.CODEC_PCM
+				# (some missing: what's after it is where its time says)
+				i64 there: (us - m.a_start_us) * m.rate as i64 / 1000000;
+				if there - m.pcm_frames > m.rate as i64 / 20
+					m.pcm_frames is there;
+				;;
 				call m.AddPcm: base + pos len;
 				return;
 			;;

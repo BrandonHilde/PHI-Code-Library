@@ -28,6 +28,7 @@ struct.MdEs
 	ptr<MdMark> marks;
 	int mark_n;
 	int mark_room;
+	int mark_at;                # (InStep) how many of them the sound cut so far has come to
 
 	[Start: int of: 0;]
 		codec is of;
@@ -37,6 +38,7 @@ struct.MdEs
 		marks is 0;
 		mark_n is 0;
 		mark_room is 0;
+		mark_at is 0;
 	[end]
 
 	[Add: ptr<u8> p: 0; u32 size: 0; i64 us: 0;]
@@ -96,12 +98,37 @@ struct.MdEs
 		mark_n is 0;
 	[end]
 
+	# Where the frame at pos starts, in samples: as counted, or if a time was given for it that's more than a
+	# twentieth of a second from that, there. (A recording that lost some of its sound: what's after it stays in
+	# time with the pictures. A jump of a minute or more is another recording's clock, and isn't followed.)
+	[InStep: u32 pos: 0; i64 sample: 0; int rate: 0; : i64]
+		bln told: false;
+		i64 us: 0;
+		while mark_at < mark_n
+			ptr<MdMark> k: marks + mark_at * sizeof MdMark;
+			if k.pos > pos
+				break;
+			;;
+			us is k.us;
+			told is true;
+			mark_at++;
+		;;
+		if not told return sample;
+		i64 there: (us - marks:0.us) * rate as i64 / 1000000;
+		if there - sample > rate as i64 * 60 return sample;
+		if mark_at < mark_n
+			# (not if it's one damaged time: the next goes on from where the sound was)
+			i64 on: marks:mark_at.us - us;
+			if on < 0 or (there < sample and on >= (sample - there) * 1000000 / rate as i64) return sample;
+		;;
+	[end: (MdMedia.Nearer: sample there rate)]
+
 	# the sound's frames, as m's packets. What isn't a frame is passed over. False if there are none.
 	[CutSound: ptr<MdMedia> m: 0; : bln]
 		m.a_own is buf;
 		buf is 0;
 		if codec is MdMedia.CODEC_LATM
-			u32 rest: (MdLatm.Cut: m m.a_own n);
+			u32 rest: (MdLatm.Cut: m m.a_own n self);
 			n is 0;
 			m.has_audio is m.packet_count > 0;
 			m.codec is MdMedia.CODEC_AAC;
@@ -137,6 +164,7 @@ struct.MdEs
 			if MdEs.f_size > n - pos
 				break;
 			;;
+			sample is (InStep: pos sample rate);
 			call m.AddPacket: pos + MdEs.f_skip MdEs.f_size - MdEs.f_skip (MdFlac.Us: sample rate) (MdEs.Flags: codec);
 			sample++ MdEs.f_samples as i64;
 			pos++ MdEs.f_size;
